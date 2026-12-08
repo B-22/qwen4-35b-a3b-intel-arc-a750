@@ -1,0 +1,6 @@
+.git
+**/.git
+build*/
+**/build*/
+dump/
+__pycache__/

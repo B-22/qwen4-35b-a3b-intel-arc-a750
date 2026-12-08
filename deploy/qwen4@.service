@@ -1,0 +1,18 @@
+[Unit]
+Description=Qwen4 inference server (%i)
+After=network.target
+
+[Service]
+Type=exec
+User=%i
+Environment=QWEN4_SERVER_BIN=qwen4_server
+Environment="QWEN4_SERVER_ARGS=--device gpu"
+EnvironmentFile=-/etc/qwen4/%i.env
+ExecStart=/usr/bin/env ${QWEN4_SERVER_BIN} $QWEN4_SERVER_ARGS
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

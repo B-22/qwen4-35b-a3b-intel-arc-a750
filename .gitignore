@@ -1,0 +1,6 @@
+/build*/
+/dump/
+/ref_out/*
+!/ref_out/gate3_tokens.txt
+/tools/llama_ref_dump
+__pycache__/

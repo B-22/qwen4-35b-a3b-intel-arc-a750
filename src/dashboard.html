@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qwen4 推理监控</title>
+<style>
+:root{color-scheme:dark;--bg:#10151d;--panel:#19222f;--line:#344155;--muted:#aebcce;--text:#f2f6fb;--teal:#5ce0bc;--blue:#8eb9ff;--amber:#f6bf72}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1080px;margin:auto;padding:36px 22px}
+header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:24px}
+h1,h2,p{margin:0} h1{font-size:clamp(24px,4vw,36px);line-height:1.2} h2{font-size:16px}
+.meta{color:var(--muted);margin-top:8px;overflow-wrap:anywhere}
+.status{color:var(--teal);white-space:nowrap;border:1px solid var(--line);border-radius:8px;padding:4px 10px}
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+section,article{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+article{display:flex;flex-direction:column;justify-content:space-between;min-width:0}
+.value{font-size:clamp(21px,3vw,31px);font-variant-numeric:tabular-nums;margin:8px 0}
+.detail{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+progress{display:block;width:100%;height:7px;margin:10px 0;accent-color:var(--teal)}
+article:nth-child(even) progress{accent-color:var(--blue)}
+section{margin-top:12px}
+.speedHeading{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
+.speedLive{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:8px}
+.speedTable{width:100%;margin-top:8px;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.speedTable th,.speedTable td{padding:7px 4px;text-align:right}
+.speedTable th:first-child{text-align:left}
+.speedTable thead th{color:var(--muted);font-size:13px;font-weight:500}
+.speedTable tbody th,.speedTable tbody td{border-top:1px solid var(--line)}
+.speedTable tbody th{font-weight:500}
+.legend{display:flex;flex-wrap:wrap;gap:6px 16px;color:var(--muted);font-size:13px;margin:8px 0}
+.legend span::before{content:'';display:inline-block;width:10px;height:3px;margin:0 6px 3px 0;background:var(--color)}
+canvas{display:block;width:100%;height:245px}
+footer{margin-top:14px;color:var(--muted);font-size:13px}
+@media(max-width:760px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:410px){main{padding:24px 12px} article{padding:11px}}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>推理资源监控</h1><p id="model" class="meta">正在读取模型信息</p></div>
+    <span id="state" class="status" role="status">正在连接</span>
+  </header>
+  <div class="cards">
+    <article><h2>CPU</h2><p class="value" id="cpu">—</p><progress id="cpuBar" aria-label="整机 CPU 占用" max="100"></progress><p id="cpuDetail" class="detail">整机占用</p></article>
+    <article><h2>GPU</h2><p class="value" id="gpu">—</p><progress id="gpuBar" aria-label="GPU 计算引擎占用" max="100"></progress><p id="gpuDetail" class="detail">等待采样</p></article>
+    <article><h2>系统内存</h2><p class="value" id="ram">—</p><progress id="ramBar" aria-label="系统内存占用" max="100"></progress><p id="ramDetail" class="detail">等待采样</p></article>
+    <article><h2>显存</h2><p class="value" id="vram">—</p><progress id="vramBar" aria-label="推理引擎显存分配比例" max="100"></progress><p class="detail">推理引擎分配 / 设备总量</p></article>
+  </div>
+  <section aria-labelledby="speedTitle">
+    <div class="speedHeading">
+      <h2 id="speedTitle">推理速度</h2>
+      <p class="detail">tok/s · Prefill 只计未命中缓存的 token</p>
+    </div>
+    <div id="speedLive" hidden>
+      <div class="speedLive">
+        <div><p class="detail">Prefill</p><p id="livePrefill" class="value">—</p></div>
+        <div><p class="detail">Decode</p><p id="liveDecode" class="value">—</p></div>
+      </div>
+    </div>
+    <div id="speedHistory" hidden>
+      <table class="speedTable" aria-label="最近完成请求的平均推理速度">
+        <thead><tr><th scope="col">最近请求</th><th scope="col">Prefill</th><th scope="col">Decode</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">1 次</th><td id="prefill1">—</td><td id="decode1">—</td></tr>
+          <tr><th scope="row">5 次 <span id="samples5" class="detail"></span></th><td id="prefill5">—</td><td id="decode5">—</td></tr>
+          <tr><th scope="row">15 次 <span id="samples15" class="detail"></span></th><td id="prefill15">—</td><td id="decode15">—</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p id="speedDetail" class="detail">等待采样</p>
+  </section>
+  <section>
+    <h2>最近 60 秒的利用率</h2>
+    <div class="legend">
+      <span style="--color:var(--teal)">整机 CPU</span>
+      <span style="--color:var(--blue)">GPU 计算</span>
+      <span style="--color:var(--amber)">GPU 拷贝</span>
+    </div>
+    <canvas id="chart" role="img" aria-label="CPU、GPU 计算和拷贝利用率的时间趋势"></canvas>
+  </section>
+  <footer id="queue"></footer>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const rate = n => n == null ? '—' : n.toFixed(1);
+const pct = n => n == null ? '—' : n.toFixed(1) + '%';
+const gib = n => n == null ? '—' : (n / 1073741824).toFixed(2) + ' GiB';
+const usage = (used,total) => used == null || !total ? null : Math.min(100, 100 * used / total);
+const peak = values => values.length ? Math.max(...values) : null;
+const history = [];
+const colors = getComputedStyle(document.documentElement);
+const series = [['cpu','--teal'],['gpu','--blue'],['copy','--amber']];
+
+function draw() {
+  const canvas = el('chart');
+  const {width:w, height:h} = canvas.getBoundingClientRect();
+  if (!w || !h) return;
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = w * ratio;
+  canvas.height = h * ratio;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(ratio, ratio);
+  const left = 44, right = w - 12, top = 14, bottom = h - 24;
+  ctx.font = '12px system-ui';
+  ctx.fillStyle = colors.getPropertyValue('--muted');
+  ctx.strokeStyle = colors.getPropertyValue('--line');
+  for (const p of [0,25,50,75,100]) {
+    const y = bottom - (bottom-top)*p/100;
+    ctx.beginPath(); ctx.moveTo(left,y); ctx.lineTo(right,y); ctx.stroke();
+    ctx.fillText(p+'%',0,y+4);
+  }
+  ctx.fillText('60 秒前',left,bottom+19);
+  ctx.fillText('现在',right-25,bottom+19);
+  const end = Date.now();
+  for (const [field,color] of series) {
+    ctx.strokeStyle = colors.getPropertyValue(color);
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    let connected = false;
+    for (const sample of history) {
+      if (sample[field] == null) { connected = false; continue; }
+      const x = left + (right-left)*Math.max(0, 1-(end-sample.at)/60000);
+      const y = bottom - (bottom-top)*sample[field]/100;
+      if (connected) ctx.lineTo(x,y); else ctx.moveTo(x,y);
+      connected = true;
+    }
+    ctx.stroke();
+  }
+}
+
+function meter(id,value) {
+  if (value == null) el(id).removeAttribute('value');
+  else el(id).value = value;
+}
+
+function showSpeed(speed) {
+  const running = Boolean(speed && speed.phase !== 'idle');
+  el('speedLive').hidden = !running;
+  el('speedHistory').hidden = !speed || running;
+  if (!speed) {
+    el('speedDetail').textContent = '速度读数不可用';
+    return;
+  }
+  if (running) {
+    el('livePrefill').textContent = rate(speed.live.prefill);
+    el('liveDecode').textContent = rate(speed.live.decode);
+    el('speedDetail').textContent = speed.phase === 'prefill' ? '正在预填充' : '正在生成';
+    return;
+  }
+  for (const windowSize of [1,5,15]) {
+    const sample = speed.averages[windowSize];
+    el('prefill'+windowSize).textContent = rate(sample.prefill);
+    el('decode'+windowSize).textContent = rate(sample.decode);
+    if (windowSize > 1) {
+      el('samples'+windowSize).textContent = sample.requests > 0 && sample.requests < windowSize ? '（已有 '+sample.requests+' 次）' : '';
+    }
+  }
+  el('speedDetail').textContent = speed.averages[1].requests ? '' : '暂无已完成请求';
+}
+
+async function update() {
+  try {
+    const response = await fetch('/metrics', {cache:'no-store', signal:AbortSignal.timeout(3000)});
+    if (!response.ok) throw new Error('HTTP '+response.status);
+    const m = await response.json();
+    const engines = Object.entries(m.gpu_engines);
+    const compute = peak(engines.filter(([key,v]) => /^(ccs|rcs)/.test(key) && v != null).map(([,v]) => v));
+    const copy = peak(engines.filter(([key,v]) => key.startsWith('bcs') && v != null).map(([,v]) => v));
+    el('model').textContent = m.model + ' · ' + (m.gpu.name || m.backend.toUpperCase());
+    el('state').textContent = m.generating ? '推理中' : '就绪';
+    showSpeed(m.speed);
+    el('queue').textContent = '排队请求 '+m.waiting_requests+' · 每秒更新';
+    el('cpu').textContent = pct(m.cpu.host_percent);
+    el('gpu').textContent = pct(compute);
+    el('cpuDetail').textContent = m.cpu.process_cores == null ? '整机占用' : '推理进程 '+m.cpu.process_cores.toFixed(2)+' 核';
+    el('gpuDetail').textContent = compute == null && copy == null ? 'GPU 利用率暂无读数' : '计算峰值 · 拷贝 '+pct(copy);
+    el('ram').textContent = gib(m.memory.used_bytes);
+    el('ramDetail').textContent = '总量 '+gib(m.memory.total_bytes)+' · 进程 '+gib(m.memory.process_rss_bytes);
+    el('vram').textContent = m.gpu.allocated_bytes == null ? '—' : gib(m.gpu.allocated_bytes)+' / '+gib(m.gpu.total_bytes);
+    meter('cpuBar',m.cpu.host_percent); meter('gpuBar',compute);
+    meter('ramBar',usage(m.memory.used_bytes,m.memory.total_bytes));
+    meter('vramBar',usage(m.gpu.allocated_bytes,m.gpu.total_bytes));
+    const at = Date.now();
+    history.push({at,cpu:m.cpu.host_percent,gpu:compute,copy});
+    while (history[0]?.at < at-60000) history.shift();
+    draw();
+  } catch {
+    el('state').textContent = '连接中断';
+    showSpeed(null);
+  } finally {
+    setTimeout(update,1000);
+  }
+}
+window.addEventListener('resize',draw);
+update();
+</script>
+</body>
+</html>
