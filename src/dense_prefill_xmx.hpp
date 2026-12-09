@@ -159,7 +159,7 @@ namespace xmx_detail {
 // accumulators). The k loop, and therefore every output's sequence of XMX mads, is the same for
 // any tiling, so all variants give bit-identical results.
 // The activations are q8_1 blocks (x_q8), or, when x_f32 is given, float rows of n_in values.
-template <GGMLType WType, int NSG_M, int NSG_N, int TM>
+template <GGMLType WType, int NSG_M, int NSG_N, int TM, typename OutT = float>
 inline void matmul_xmx_impl(
         sycl::queue & q,
         const uint8_t * w_data,
@@ -168,7 +168,7 @@ inline void matmul_xmx_impl(
         int32_t n_out,
         const BlockQ8_1 * x_q8,
         const float * x_f32,
-        float * y,
+        OutT * y,
         int32_t y_stride,
         int32_t n_tokens) {
     namespace jm = sycl::ext::oneapi::experimental::matrix;
@@ -284,11 +284,23 @@ inline void matmul_xmx_impl(
                     for (int j = 0; j < TN; ++j) {
                         const int32_t row0 = r_base + sg_n * SG_N + j * 8;
                         if (row0 >= n_out) continue;
-                        if (tok0 + 8 <= n_tokens && row0 + 8 <= n_out) {
-                            auto gp = sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                               sycl::access::decorated::no>(
-                                y + static_cast<size_t>(tok0) * y_stride + row0);
-                            jm::joint_matrix_store(sg, acc[i][j], gp, static_cast<size_t>(y_stride), jm::layout::row_major);
+                        if constexpr (std::is_same_v<OutT, float>) {
+                            if (tok0 + 8 <= n_tokens && row0 + 8 <= n_out) {
+                                auto gp = sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                                   sycl::access::decorated::no>(
+                                    y + static_cast<size_t>(tok0) * y_stride + row0);
+                                jm::joint_matrix_store(sg, acc[i][j], gp, static_cast<size_t>(y_stride), jm::layout::row_major);
+                            } else {
+                                jm::joint_matrix_store(sg, acc[i][j], c_mp, 8, jm::layout::row_major);
+                                sycl::group_barrier(sg);
+                                #pragma unroll
+                                for (int e = 0; e < 8; ++e) {
+                                    const int32_t t = tok0 + e;
+                                    const int32_t r = row0 + lane;
+                                    if (t < n_tokens && r < n_out) y[static_cast<size_t>(t) * y_stride + r] = c_mp[e * 8 + lane];
+                                }
+                                sycl::group_barrier(sg);
+                            }
                         } else {
                             jm::joint_matrix_store(sg, acc[i][j], c_mp, 8, jm::layout::row_major);
                             sycl::group_barrier(sg);
@@ -296,7 +308,7 @@ inline void matmul_xmx_impl(
                             for (int e = 0; e < 8; ++e) {
                                 const int32_t t = tok0 + e;
                                 const int32_t r = row0 + lane;
-                                if (t < n_tokens && r < n_out) y[static_cast<size_t>(t) * y_stride + r] = c_mp[e * 8 + lane];
+                                if (t < n_tokens && r < n_out) y[static_cast<size_t>(t) * y_stride + r] = static_cast<OutT>(c_mp[e * 8 + lane]);
                             }
                             sycl::group_barrier(sg);
                         }
@@ -529,6 +541,20 @@ inline void launch_matmul_q8_1_xmx(
         }
     }
     xmx_detail::matmul_xmx_impl<WType, 4, 4, 4>(q, w_data, row_bytes, n_in, n_out, x_q8, nullptr, y, y_stride, n_tokens);
+}
+
+template <GGMLType WType>
+inline void launch_matmul_q8_1_xmx_f16(
+        sycl::queue & q,
+        const uint8_t * w_data,
+        size_t row_bytes,
+        int32_t n_in,
+        int32_t n_out,
+        const BlockQ8_1 * x_q8,
+        sycl::half * y,
+        int32_t y_stride,
+        int32_t n_tokens) {
+    xmx_detail::matmul_xmx_impl<WType, 4, 4, 4, sycl::half>(q, w_data, row_bytes, n_in, n_out, x_q8, nullptr, y, y_stride, n_tokens);
 }
 
 // The same product for float activations (rows of n_in values, rounded to fp16 on the way into

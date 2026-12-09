@@ -4574,7 +4574,7 @@ struct Qwen4GpuEngine::Impl {
     }
 
     void hc_mix_gpu(
-            const float * d_res_in,
+            float * d_res_in,
             const float * w_norm,
             const uint8_t * w_down_inject,
             const uint8_t * w_up,
@@ -4582,7 +4582,9 @@ struct Qwen4GpuEngine::Impl {
             float * d_mixed_out,
             float * d_inject_out,
             int32_t n_tokens,
-            bool verify_pair = false) {
+            bool verify_pair = false,
+            const float * pending_block_out = nullptr,
+            const float * pending_inject = nullptr) {
         const bool use_pf = n_tokens > decode_scratch_rows;
         float * xn = use_pf ? d_pf_hc_xn : d_hc_xn;
         auto * xn_q8 = use_pf ? d_pf_hc_xn_q8 : d_hc_xn_q8;
@@ -4590,6 +4592,27 @@ struct Qwen4GpuEngine::Impl {
         float * lo_silu = use_pf ? d_pf_hc_lo_silu : d_hc_lo_silu;
         auto * lo_silu_q8 = use_pf ? d_pf_hc_lo_silu_q8 : d_hc_lo_silu_q8;
         float * gate = use_pf ? d_pf_hc_gate : d_hc_gate;
+        const bool use_f16 = use_pf && has_inject && !verify_pair && !fast_disabled("pfhcf16") &&
+                             gpu::xmx_matmul_wanted<GGMLType::Q6_K>(HC_DIM, n_tokens);
+        if (use_f16) {
+            auto * xn_f16   = reinterpret_cast<sycl::half *>(xn);
+            auto * gate_f16 = reinterpret_cast<sycl::half *>(gate);
+            gpu::launch_hc_combine_rmsnorm_f16(
+                q_compute, d_res_in, pending_block_out, pending_inject, w_norm, xn_f16, xn_q8, n_tokens);
+            const int32_t down_rows = HC_DOWN_INJ_ROWS;
+            gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
+                q_compute, w_down_inject, HC_DIM, down_rows, xn_q8, lo_inj, down_rows, n_tokens, false);
+            gpu::launch_hc_scale_silu_inject(
+                q_compute, lo_inj, down_rows, true, lo_silu, d_inject_out, n_tokens, lo_silu_q8);
+            const size_t up_rb = gpu::gpu_dense_row_bytes(GGMLType::Q6_K, HC_LOW_RANK);
+            gpu::launch_matmul_q8_1_xmx_f16<GGMLType::Q6_K>(
+                q_compute, w_up, up_rb, HC_LOW_RANK, HC_DIM, lo_silu_q8, gate_f16, HC_DIM, n_tokens);
+            gpu::launch_hc_stream_mix_f16(q_compute, xn_f16, gate_f16, d_mixed_out, n_tokens, d_hc_mixed_q8);
+            return;
+        }
+        if (pending_block_out) {
+            gpu::launch_hc_combine_add(q_compute, d_res_in, pending_block_out, pending_inject, n_tokens);
+        }
         gpu::launch_grouped_rmsnorm(
             q_compute, d_res_in, w_norm, xn, n_tokens * HC_MULT, HC_MULT, D_MODEL, xn_q8);
         const int32_t down_rows = has_inject ? HC_DOWN_INJ_ROWS : HC_LOW_RANK;
@@ -6577,7 +6600,10 @@ struct Qwen4GpuEngine::Impl {
                     pending_extra_add = nullptr;
                 } else {
                     hc_mix_gpu(d_res_hc, dl.hc_attn_norm, dl.hc_attn_down_inject, dl.hc_attn_up,
-                               true, d_hc_mixed, d_hc_inject, n_tokens, verify_pair);
+                               true, d_hc_mixed, d_hc_inject, n_tokens, verify_pair,
+                               has_pending_combine ? d_block_out : nullptr,
+                               has_pending_combine ? d_hc_inject : nullptr);
+                    has_pending_combine = false;
                 }
             });
             trace.mark(q_compute, "hc_a", il);
@@ -6659,9 +6685,9 @@ struct Qwen4GpuEngine::Impl {
                                     dl.hc_ffn_norm, dl.hc_ffn_down_inject, dl.hc_ffn_up,
                                     true, d_hc_mixed, d_hc_mixed_q8, d_hc_inject, n_tokens);
                 } else {
-                    gpu::launch_hc_combine_add(q_compute, d_res_hc, d_block_out, d_hc_inject, n_tokens);
                     hc_mix_gpu(d_res_hc, dl.hc_ffn_norm, dl.hc_ffn_down_inject, dl.hc_ffn_up,
-                               true, d_hc_mixed, d_hc_inject, n_tokens, verify_pair);
+                               true, d_hc_mixed, d_hc_inject, n_tokens, verify_pair,
+                               d_block_out, d_hc_inject);
                 }
             });
             trace.mark(q_compute, "hc_f", il);
@@ -6732,9 +6758,13 @@ struct Qwen4GpuEngine::Impl {
                 if (has_dbg && il == 0) {
                     dump_gpu_f32_tensor(q_compute, h_io_stage, h_io_bytes, dbg, "ffn_out-0", d_block_out, D_MODEL, n_tokens, 1);
                 }
-                prof_sync(st.prof_pf_hc_ms, [&]() {
-                    gpu::launch_hc_combine_add(q_compute, d_res_hc, d_block_out, d_hc_inject, n_tokens);
-                });
+                if (!has_dbg && il + 1 < N_LAYERS && il + 1 != PLE_LAYER && !fast_disabled("pfhcf16")) {
+                    has_pending_combine = true;
+                } else {
+                    prof_sync(st.prof_pf_hc_ms, [&]() {
+                        gpu::launch_hc_combine_add(q_compute, d_res_hc, d_block_out, d_hc_inject, n_tokens);
+                    });
+                }
             }
 
             if (has_dbg && (il == 0 || il == 1 || il == 2 || il == 3 || il == 39)) {

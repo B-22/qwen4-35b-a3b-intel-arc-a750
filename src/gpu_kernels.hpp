@@ -1855,6 +1855,114 @@ inline void launch_swiglu_quantize_q8_1_batch(
         });
 }
 
+
+// Prefill fused HC combine_add (optional) + grouped RMSNorm -> FP16 xn + Q8_1 xn_q8.
+// Halves xn VRAM bandwidth (134MB -> 67MB) and eliminates separate launch_hc_combine_add.
+inline void launch_hc_combine_rmsnorm_f16(
+        sycl::queue & q,
+        float * res_hc,
+        const float * block_out,   // optional: if non-null, res_hc += block_out * inject
+        const float * inject,      // [n_tokens][HC_MULT] when block_out != nullptr
+        const float * w_norm,      // [HC_MULT][D_MODEL]
+        sycl::half * dst_f16,      // [n_tokens][HC_DIM]
+        BlockQ8_1 * dst_q8,        // [n_tokens][HC_DIM / 32]
+        int32_t n_tokens) {
+    const int32_t n_groups_total = n_tokens * HC_MULT;
+    const size_t n_wgs = static_cast<size_t>((n_groups_total + SGS_PER_WG - 1) / SGS_PER_WG);
+    q.parallel_for(
+        sycl::nd_range<1>(n_wgs * WG_SIZE, WG_SIZE),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+            auto sg = item.get_sub_group();
+            const int32_t g = static_cast<int32_t>(item.get_global_id(0)) / SG_SIZE;
+            if (g >= n_groups_total) return;
+            const int lid = static_cast<int>(sg.get_local_id()[0]);
+            const int32_t t = g / HC_MULT;
+            const int32_t s = g % HC_MULT;
+
+            float * xg = res_hc + static_cast<size_t>(g) * D_MODEL;
+            const float * wg = w_norm + static_cast<size_t>(s) * D_MODEL;
+            sycl::half * df = dst_f16 + static_cast<size_t>(g) * D_MODEL;
+
+            float sum_sq = 0.0f;
+            if (block_out) {
+                const float * bo = block_out + static_cast<size_t>(t) * D_MODEL;
+                const float inj = 2.0f * sigmoid_dev(inject[static_cast<size_t>(t) * HC_MULT + s]);
+                constexpr int N4 = D_MODEL / 4;
+                sycl::float4 * xg4 = reinterpret_cast<sycl::float4 *>(xg);
+                const sycl::float4 * bo4 = reinterpret_cast<const sycl::float4 *>(bo);
+                for (int32_t i4 = lid; i4 < N4; i4 += SG_SIZE) {
+                    sycl::float4 v = xg4[i4] + bo4[i4] * inj;
+                    xg4[i4] = v;
+                    sum_sq = sycl::fma(v.x(), v.x(), sum_sq);
+                    sum_sq = sycl::fma(v.y(), v.y(), sum_sq);
+                    sum_sq = sycl::fma(v.z(), v.z(), sum_sq);
+                    sum_sq = sycl::fma(v.w(), v.w(), sum_sq);
+                }
+            } else {
+                constexpr int N4 = D_MODEL / 4;
+                const sycl::float4 * xg4 = reinterpret_cast<const sycl::float4 *>(xg);
+                for (int32_t i4 = lid; i4 < N4; i4 += SG_SIZE) {
+                    const sycl::float4 v = xg4[i4];
+                    sum_sq = sycl::fma(v.x(), v.x(), sum_sq);
+                    sum_sq = sycl::fma(v.y(), v.y(), sum_sq);
+                    sum_sq = sycl::fma(v.z(), v.z(), sum_sq);
+                    sum_sq = sycl::fma(v.w(), v.w(), sum_sq);
+                }
+            }
+            sum_sq = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+            const float inv = sycl::rsqrt(sum_sq / static_cast<float>(D_MODEL) + RMS_EPS);
+
+            constexpr int32_t nb32 = D_MODEL >> 5; // 64
+            for (int32_t blk = 0; blk < nb32; ++blk) {
+                const int32_t i0 = blk * 32 + lid * 2;
+                const sycl::float2 xv = *reinterpret_cast<const sycl::float2 *>(xg + i0);
+                const sycl::float2 wv = *reinterpret_cast<const sycl::float2 *>(wg + i0);
+                const float v0 = (xv.x() * inv) * wv.x();
+                const float v1 = (xv.y() * inv) * wv.y();
+                *reinterpret_cast<sycl::half2 *>(df + i0) = sycl::half2(static_cast<sycl::half>(v0), static_cast<sycl::half>(v1));
+                quantize_block_q8_1_sg16(sg, lid, v0, v1, dst_q8 + static_cast<size_t>(g) * nb32 + blk);
+            }
+        });
+}
+
+inline void launch_hc_stream_mix_f16(
+        sycl::queue & q,
+        const sycl::half * xn_f16,
+        const sycl::half * gate_f16,
+        float * mixed_out,
+        int32_t n_tokens,
+        BlockQ8_1 * mixed_q8_out) {
+    constexpr int BLKS_PER_TOK = D_MODEL / 32; // 64
+    const int32_t total_blks = n_tokens * BLKS_PER_TOK;
+    const size_t n_wgs = static_cast<size_t>((total_blks + SGS_PER_WG - 1) / SGS_PER_WG);
+    q.parallel_for(
+        sycl::nd_range<1>(n_wgs * WG_SIZE, WG_SIZE),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+            auto sg = item.get_sub_group();
+            const int32_t gs = static_cast<int32_t>(item.get_global_id(0)) / SG_SIZE;
+            if (gs >= total_blks) return;
+            const int lid = static_cast<int>(sg.get_local_id()[0]);
+            const int32_t t   = gs / BLKS_PER_TOK;
+            const int32_t blk = gs % BLKS_PER_TOK;
+            const int32_t d0  = blk * 32 + lid * 2;
+            const sycl::half * xnt = xn_f16   + static_cast<size_t>(t) * HC_DIM;
+            const sycl::half * gt  = gate_f16 + static_cast<size_t>(t) * HC_DIM;
+            float sum0 = 0.0f, sum1 = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < HC_MULT; ++s) {
+                const int32_t off = s * D_MODEL + d0;
+                const sycl::half2 xnv = *reinterpret_cast<const sycl::half2 *>(xnt + off);
+                const sycl::half2 gv  = *reinterpret_cast<const sycl::half2 *>(gt  + off);
+                sum0 = sycl::fma(static_cast<float>(xnv.x()), sigmoid_dev(static_cast<float>(gv.x())), sum0);
+                sum1 = sycl::fma(static_cast<float>(xnv.y()), sigmoid_dev(static_cast<float>(gv.y())), sum1);
+            }
+            const float v0 = sum0 * (1.0f / static_cast<float>(HC_MULT));
+            const float v1 = sum1 * (1.0f / static_cast<float>(HC_MULT));
+            *reinterpret_cast<sycl::float2 *>(mixed_out + static_cast<size_t>(t) * D_MODEL + d0) = sycl::float2(v0, v1);
+            quantize_block_q8_1_sg16(sg, lid, v0, v1, mixed_q8_out + gs);
+        });
+}
+
 inline void launch_hc_combine_add(
         sycl::queue & q,
         float * res_hc,
