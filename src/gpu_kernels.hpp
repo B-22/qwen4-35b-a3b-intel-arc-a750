@@ -1861,17 +1861,24 @@ inline void launch_hc_combine_add(
         const float * block_out,
         const float * inject,
         int32_t n_tokens) {
-    const int32_t total = n_tokens * HC_DIM;
+    // float4 vectorized: 1 thread processes 4 consecutive dims across all HC_MULT streams
+    constexpr int D4 = D_MODEL / 4;
+    const int32_t total = n_tokens * D4;
     const size_t global = static_cast<size_t>((total + WG_SIZE - 1) / WG_SIZE) * WG_SIZE;
     q.parallel_for(sycl::nd_range<1>(global, WG_SIZE), [=](sycl::nd_item<1> item) {
         const int32_t idx = static_cast<int32_t>(item.get_global_id(0));
         if (idx >= total) return;
-        const int32_t t = idx / HC_DIM;
-        const int32_t rem = idx % HC_DIM;
-        const int32_t s = rem / D_MODEL;
-        const int32_t d = rem % D_MODEL;
-        const float w = 2.0f * sigmoid_dev(inject[t * HC_MULT + s]);
-        res_hc[idx] = sycl::fma(w, block_out[t * D_MODEL + d], res_hc[idx]);
+        const int32_t t = idx / D4;
+        const int32_t d4 = idx % D4;
+        const sycl::float4 b = reinterpret_cast<const sycl::float4 *>(block_out + static_cast<size_t>(t) * D_MODEL)[d4];
+        const float * inj = inject + static_cast<size_t>(t) * HC_MULT;
+        sycl::float4 * rbase = reinterpret_cast<sycl::float4 *>(res_hc + static_cast<size_t>(t) * HC_DIM);
+        #pragma unroll
+        for (int s = 0; s < HC_MULT; ++s) {
+            const float w = 2.0f * sigmoid_dev(inj[s]);
+            sycl::float4 & dst = rbase[s * D4 + d4];
+            dst = sycl::fma(sycl::float4(w), b, dst);
+        }
     });
 }
 
