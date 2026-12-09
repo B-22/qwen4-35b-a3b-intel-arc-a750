@@ -5,94 +5,212 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Qwen4 推理监控</title>
 <style>
-:root{color-scheme:dark;--bg:#10151d;--panel:#19222f;--line:#344155;--muted:#aebcce;--text:#f2f6fb;--teal:#5ce0bc;--blue:#8eb9ff;--amber:#f6bf72}
+:root{color-scheme:light;--bg:#ffffff;--panel:#f4f7fa;--panel2:#eaf0f6;--line:#d5dee9;--muted:#5b6b7e;--text:#15202b;--teal:#0b8f72;--blue:#2b63c4;--amber:#b87614;--red:#c93b3b}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#10151d;--panel:#19222f;--panel2:#202c3d;--line:#344155;--muted:#aebcce;--text:#f2f6fb;--teal:#5ce0bc;--blue:#8eb9ff;--amber:#f6bf72;--red:#f87171}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#10151d;--panel:#19222f;--panel2:#202c3d;--line:#344155;--muted:#aebcce;--text:#f2f6fb;--teal:#5ce0bc;--blue:#8eb9ff;--amber:#f6bf72;--red:#f87171}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}
-main{max-width:1080px;margin:auto;padding:36px 22px}
-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:24px}
-h1,h2,p{margin:0} h1{font-size:clamp(24px,4vw,36px);line-height:1.2} h2{font-size:16px}
-.meta{color:var(--muted);margin-top:8px;overflow-wrap:anywhere}
-.status{color:var(--teal);white-space:nowrap;border:1px solid var(--line);border-radius:8px;padding:4px 10px}
+main{max-width:1120px;margin:auto;padding:28px 20px}
+header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:18px;flex-wrap:wrap}
+h1,h2,p{margin:0} h1{font-size:clamp(22px,3.6vw,32px);line-height:1.2} h2{font-size:15px}
+.meta{color:var(--muted);margin-top:6px;overflow-wrap:anywhere;font-size:14px}
+.badges{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.badge{font-size:12px;color:var(--muted);background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:2px 9px;font-variant-numeric:tabular-nums}
+.badge.ok{color:var(--teal);border-color:color-mix(in srgb,var(--teal) 45%,var(--line))}
+.badge.warn{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 45%,var(--line))}
+.status{color:var(--teal);white-space:nowrap;border:1px solid var(--line);border-radius:8px;padding:4px 10px;font-weight:500}
+.actions{display:flex;align-items:center;gap:8px}
+.themeBtn{color:var(--muted);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:4px 10px;font:inherit;cursor:pointer;white-space:nowrap}
+.themeBtn:hover{color:var(--text)}
 .cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
-section,article{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+section,article{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:15px}
 article{display:flex;flex-direction:column;justify-content:space-between;min-width:0}
-.value{font-size:clamp(21px,3vw,31px);font-variant-numeric:tabular-nums;margin:8px 0}
-.detail{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
-progress{display:block;width:100%;height:7px;margin:10px 0;accent-color:var(--teal)}
+.value{font-size:clamp(20px,2.8vw,29px);font-variant-numeric:tabular-nums;margin:6px 0;font-weight:600}
+.detail{font-size:12.5px;color:var(--muted);overflow-wrap:anywhere;line-height:1.45}
+progress{display:block;width:100%;height:7px;margin:8px 0;accent-color:var(--teal)}
 article:nth-child(even) progress{accent-color:var(--blue)}
 section{margin-top:12px}
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:12px}
+.grid2 section{margin-top:0}
 .speedHeading{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
 .speedLive{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:8px}
-.speedTable{width:100%;margin-top:8px;border-collapse:collapse;font-variant-numeric:tabular-nums}
-.speedTable th,.speedTable td{padding:7px 4px;text-align:right}
-.speedTable th:first-child{text-align:left}
-.speedTable thead th{color:var(--muted);font-size:13px;font-weight:500}
-.speedTable tbody th,.speedTable tbody td{border-top:1px solid var(--line)}
+.slots{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.slotPill{flex:1 1 130px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12.5px;font-variant-numeric:tabular-nums}
+.slotPill.active{border-color:var(--teal);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--teal) 35%,transparent)}
+.slotHead{display:flex;justify-content:space-between;font-weight:600;margin-bottom:2px}
+.statRow{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:10px}
+.statBox{background:var(--panel2);border-radius:8px;padding:8px 10px}
+.statBox .k{font-size:12px;color:var(--muted)}
+.statBox .v{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums;margin-top:2px}
+.speedTable,.reqTable{width:100%;margin-top:8px;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.speedTable th,.speedTable td,.reqTable th,.reqTable td{padding:6px 5px;text-align:right;font-size:13px}
+.speedTable th:first-child,.reqTable th:first-child,.reqTable td:first-child{text-align:left}
+.speedTable thead th,.reqTable thead th{color:var(--muted);font-size:12px;font-weight:500}
+.speedTable tbody th,.speedTable tbody td,.reqTable tbody td{border-top:1px solid var(--line)}
 .speedTable tbody th{font-weight:500}
+.tableWrap{overflow-x:auto}
 .legend{display:flex;flex-wrap:wrap;gap:6px 16px;color:var(--muted);font-size:13px;margin:8px 0}
 .legend span::before{content:'';display:inline-block;width:10px;height:3px;margin:0 6px 3px 0;background:var(--color)}
-canvas{display:block;width:100%;height:245px}
-footer{margin-top:14px;color:var(--muted);font-size:13px}
-@media(max-width:760px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:410px){main{padding:24px 12px} article{padding:11px}}
+canvas{display:block;width:100%;height:220px}
+footer{margin-top:14px;color:var(--muted);font-size:13px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+@media(max-width:860px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.grid2{grid-template-columns:1fr}}
+@media(max-width:460px){main{padding:20px 12px} article,section{padding:12px}.statRow{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>
 </head>
 <body>
 <main>
   <header>
-    <div><h1>推理资源监控</h1><p id="model" class="meta">正在读取模型信息</p></div>
-    <span id="state" class="status" role="status">正在连接</span>
+    <div>
+      <h1>推理资源监控</h1>
+      <p id="model" class="meta">正在读取模型信息</p>
+      <div class="badges" id="badges"></div>
+    </div>
+    <div class="actions">
+      <span id="state" class="status" role="status">正在连接</span>
+      <button id="themeBtn" class="themeBtn" type="button" title="切换浅色/深色" aria-label="切换浅色或深色主题">浅色</button>
+    </div>
   </header>
+
   <div class="cards">
-    <article><h2>CPU</h2><p class="value" id="cpu">—</p><progress id="cpuBar" aria-label="整机 CPU 占用" max="100"></progress><p id="cpuDetail" class="detail">整机占用</p></article>
-    <article><h2>GPU</h2><p class="value" id="gpu">—</p><progress id="gpuBar" aria-label="GPU 计算引擎占用" max="100"></progress><p id="gpuDetail" class="detail">等待采样</p></article>
-    <article><h2>系统内存</h2><p class="value" id="ram">—</p><progress id="ramBar" aria-label="系统内存占用" max="100"></progress><p id="ramDetail" class="detail">等待采样</p></article>
-    <article><h2>显存</h2><p class="value" id="vram">—</p><progress id="vramBar" aria-label="推理引擎显存分配比例" max="100"></progress><p class="detail">推理引擎分配 / 设备总量</p></article>
+    <article>
+      <h2>CPU</h2>
+      <p class="value" id="cpu">—</p>
+      <progress id="cpuBar" aria-label="整机 CPU 占用" max="100"></progress>
+      <p id="cpuDetail" class="detail">整机占用</p>
+    </article>
+    <article>
+      <h2>GPU</h2>
+      <p class="value" id="gpu">—</p>
+      <progress id="gpuBar" aria-label="GPU 计算引擎占用" max="100"></progress>
+      <p id="gpuDetail" class="detail">等待采样</p>
+    </article>
+    <article>
+      <h2>系统内存</h2>
+      <p class="value" id="ram">—</p>
+      <progress id="ramBar" aria-label="系统内存占用" max="100"></progress>
+      <p id="ramDetail" class="detail">等待采样</p>
+    </article>
+    <article>
+      <h2>显存 / MoE 缓存</h2>
+      <p class="value" id="vram">—</p>
+      <progress id="vramBar" aria-label="推理引擎显存分配比例" max="100"></progress>
+      <p id="vramDetail" class="detail">推理引擎分配 / 设备总量</p>
+    </article>
   </div>
-  <section aria-labelledby="speedTitle">
-    <div class="speedHeading">
-      <h2 id="speedTitle">推理速度</h2>
-      <p class="detail">tok/s · Prefill 只计未命中缓存的 token</p>
-    </div>
-    <div id="speedLive" hidden>
-      <div class="speedLive">
-        <div><p class="detail">Prefill</p><p id="livePrefill" class="value">—</p></div>
-        <div><p class="detail">Decode</p><p id="liveDecode" class="value">—</p></div>
+
+  <div class="grid2">
+    <section aria-labelledby="speedTitle">
+      <div class="speedHeading">
+        <h2 id="speedTitle">推理速度</h2>
+        <p class="detail">tok/s · Prefill 只计未命中缓存</p>
       </div>
+      <div id="speedLive" hidden>
+        <div class="speedLive">
+          <div><p class="detail">Prefill</p><p id="livePrefill" class="value">—</p></div>
+          <div><p class="detail">Decode</p><p id="liveDecode" class="value">—</p></div>
+        </div>
+      </div>
+      <div id="speedHistory">
+        <table class="speedTable">
+          <thead><tr><th>统计窗口</th><th>Prefill</th><th>Decode</th></tr></thead>
+          <tbody>
+            <tr><th>最近 1 次</th><td id="prefill1">—</td><td id="decode1">—</td></tr>
+            <tr><th>最近 5 次<span id="samples5" class="detail"></span></th><td id="prefill5">—</td><td id="decode5">—</td></tr>
+            <tr><th>最近 15 次<span id="samples15" class="detail"></span></th><td id="prefill15">—</td><td id="decode15">—</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p id="speedDetail" class="detail" style="margin-top:6px"></p>
+    </section>
+
+    <section aria-labelledby="sessionTitle">
+      <div class="speedHeading">
+        <h2 id="sessionTitle">会话、上下文与并发槽位</h2>
+        <p id="ctxSummary" class="detail">—</p>
+      </div>
+      <progress id="ctxBar" aria-label="当前上下文占用" max="100"></progress>
+      <div class="statRow">
+        <div class="statBox"><div class="k">累计请求</div><div class="v" id="totReq">0</div></div>
+        <div class="statBox"><div class="k">前缀缓存命中</div><div class="v" id="prefixHit">—</div></div>
+        <div class="statBox"><div class="k">累计生成</div><div class="v" id="totGen">0</div></div>
+      </div>
+      <div class="slots" id="slotList"></div>
+    </section>
+  </div>
+
+  <section aria-labelledby="chartTitle">
+    <div class="speedHeading">
+      <h2 id="chartTitle">近 60 秒利用率</h2>
+      <p id="hwSummary" class="detail"></p>
     </div>
-    <div id="speedHistory" hidden>
-      <table class="speedTable" aria-label="最近完成请求的平均推理速度">
-        <thead><tr><th scope="col">最近请求</th><th scope="col">Prefill</th><th scope="col">Decode</th></tr></thead>
-        <tbody>
-          <tr><th scope="row">1 次</th><td id="prefill1">—</td><td id="decode1">—</td></tr>
-          <tr><th scope="row">5 次 <span id="samples5" class="detail"></span></th><td id="prefill5">—</td><td id="decode5">—</td></tr>
-          <tr><th scope="row">15 次 <span id="samples15" class="detail"></span></th><td id="prefill15">—</td><td id="decode15">—</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p id="speedDetail" class="detail">等待采样</p>
-  </section>
-  <section>
-    <h2>最近 60 秒的利用率</h2>
     <div class="legend">
-      <span style="--color:var(--teal)">整机 CPU</span>
+      <span style="--color:var(--teal)">CPU</span>
       <span style="--color:var(--blue)">GPU 计算</span>
       <span style="--color:var(--amber)">GPU 拷贝</span>
     </div>
-    <canvas id="chart" role="img" aria-label="CPU、GPU 计算和拷贝利用率的时间趋势"></canvas>
+    <canvas id="chart"></canvas>
   </section>
-  <footer id="queue"></footer>
+
+  <section aria-labelledby="recentTitle">
+    <div class="speedHeading">
+      <h2 id="recentTitle">最近请求记录</h2>
+      <p class="detail">仅记录 token 与速度元数据，不保存正文</p>
+    </div>
+    <div class="tableWrap">
+      <table class="reqTable">
+        <thead>
+          <tr><th>时间</th><th>模式</th><th>提示</th><th>命中</th><th>生成</th><th>Prefill</th><th>Decode</th><th>耗时</th><th>状态</th></tr>
+        </thead>
+        <tbody id="recentBody">
+          <tr><td colspan="9" class="detail" style="text-align:center;padding:12px">暂无已完成请求</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    <span id="queue">正在等待采样</span>
+    <span id="uptime"></span>
+  </footer>
 </main>
 <script>
 const el = id => document.getElementById(id);
-const rate = n => n == null ? '—' : n.toFixed(1);
 const pct = n => n == null ? '—' : n.toFixed(1) + '%';
+const rate = n => n == null ? '—' : n.toFixed(1);
 const gib = n => n == null ? '—' : (n / 1073741824).toFixed(2) + ' GiB';
 const usage = (used,total) => used == null || !total ? null : Math.min(100, 100 * used / total);
 const peak = values => values.length ? Math.max(...values) : null;
+const fmtInt = n => n == null ? '—' : Number(n).toLocaleString('zh-CN');
+const fmtUptime = s => {
+  if (s == null) return '';
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return '已运行 ' + (d ? d + '天 ' : '') + (h ? h + '小时 ' : '') + m + '分钟';
+};
+const fmtTime = iso => {
+  if (!iso) return '—';
+  try { return new Date(iso).toLocaleTimeString('zh-CN', {hour12:false}); } catch { return iso; }
+};
 const history = [];
-const colors = getComputedStyle(document.documentElement);
+let colors = getComputedStyle(document.documentElement);
 const series = [['cpu','--teal'],['gpu','--blue'],['copy','--amber']];
+
+function applyTheme(theme) {
+  if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+  else delete document.documentElement.dataset.theme;
+  colors = getComputedStyle(document.documentElement);
+  el('themeBtn').textContent = document.documentElement.dataset.theme === 'dark' ? '浅色' : '深色';
+  draw();
+}
+(function initTheme() {
+  let saved = null;
+  try { saved = localStorage.getItem('qwen4-theme'); } catch {}
+  applyTheme(saved === 'light' || saved === 'dark' ? saved : (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+  el('themeBtn').addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    applyTheme(next);
+    try { localStorage.setItem('qwen4-theme', next); } catch {}
+  });
+})();
 
 function draw() {
   const canvas = el('chart');
@@ -147,7 +265,7 @@ function showSpeed(speed) {
   if (running) {
     el('livePrefill').textContent = rate(speed.live.prefill);
     el('liveDecode').textContent = rate(speed.live.decode);
-    el('speedDetail').textContent = speed.phase === 'prefill' ? '正在预填充' : '正在生成';
+    el('speedDetail').textContent = speed.phase === 'prefill' ? '正在预填充…' : '正在生成…';
     return;
   }
   for (const windowSize of [1,5,15]) {
@@ -155,10 +273,33 @@ function showSpeed(speed) {
     el('prefill'+windowSize).textContent = rate(sample.prefill);
     el('decode'+windowSize).textContent = rate(sample.decode);
     if (windowSize > 1) {
-      el('samples'+windowSize).textContent = sample.requests > 0 && sample.requests < windowSize ? '（已有 '+sample.requests+' 次）' : '';
+      el('samples'+windowSize).textContent = sample.requests > 0 && sample.requests < windowSize ? '（'+sample.requests+'次）' : '';
     }
   }
   el('speedDetail').textContent = speed.averages[1].requests ? '' : '暂无已完成请求';
+}
+
+function renderRecent(list) {
+  const body = el('recentBody');
+  if (!list || !list.length) {
+    body.innerHTML = '<tr><td colspan="9" class="detail" style="text-align:center;padding:12px">暂无已完成请求</td></tr>';
+    return;
+  }
+  body.innerHTML = list.map(r => {
+    const mode = (r.stream ? '流式' : '非流') + (r.thinking ? '+思考' : '');
+    const sec = r.elapsed_ms != null ? (r.elapsed_ms / 1000).toFixed(2) + 's' : '—';
+    return '<tr>' +
+      '<td>' + fmtTime(r.ts) + '</td>' +
+      '<td>' + mode + '</td>' +
+      '<td>' + fmtInt(r.prompt_tokens) + '</td>' +
+      '<td>' + fmtInt(r.cached_tokens) + '</td>' +
+      '<td>' + fmtInt(r.completion_tokens) + '</td>' +
+      '<td>' + rate(r.prefill_tps) + '</td>' +
+      '<td>' + rate(r.decode_tps) + '</td>' +
+      '<td>' + sec + '</td>' +
+      '<td>' + (r.finish || '—') + '</td>' +
+    '</tr>';
+  }).join('');
 }
 
 async function update() {
@@ -166,20 +307,72 @@ async function update() {
     const response = await fetch('/metrics', {cache:'no-store', signal:AbortSignal.timeout(3000)});
     if (!response.ok) throw new Error('HTTP '+response.status);
     const m = await response.json();
-    const engines = Object.entries(m.gpu_engines);
+    const engines = Object.entries(m.gpu_engines || {});
     const compute = peak(engines.filter(([key,v]) => /^(ccs|rcs)/.test(key) && v != null).map(([,v]) => v));
     const copy = peak(engines.filter(([key,v]) => key.startsWith('bcs') && v != null).map(([,v]) => v));
+    const hw = m.gpu_hw || {};
+    const s = m.session || {};
+    const auth = m.auth || {};
+
     el('model').textContent = m.model + ' · ' + (m.gpu.name || m.backend.toUpperCase());
-    el('state').textContent = m.generating ? '推理中' : '就绪';
+    el('state').textContent = m.generating ? (m.speed?.phase === 'prefill' ? '预填充中' : '生成中') : '就绪';
+
+    const badges = [];
+    if (s.max_ctx) badges.push('<span class="badge">上下文 ' + Math.round(s.max_ctx/1024) + 'K · batch ' + s.batch + '</span>');
+    badges.push('<span class="badge ' + (s.mtp_enabled ? 'ok' : '') + '">MTP ' + (s.mtp_enabled ? '开启' : '关闭') + '</span>');
+    if (s.cache_slots_total) badges.push('<span class="badge">并发缓存槽位 ' + (s.cache_slots_used||0) + '/' + s.cache_slots_total + '</span>');
+    badges.push('<span class="badge ' + (auth.enabled ? 'ok' : 'warn') + '">API Key ' +
+      (auth.enabled ? (auth.exempt_local ? '已启用(内网免密)' : '已启用') : '未启用') + '</span>');
+    el('badges').innerHTML = badges.join('');
+
     showSpeed(m.speed);
-    el('queue').textContent = '排队请求 '+m.waiting_requests+' · 每秒更新';
+    el('queue').textContent = '排队请求 ' + m.waiting_requests + ' · 每秒更新';
+    el('uptime').textContent = fmtUptime(m.uptime_sec);
+
     el('cpu').textContent = pct(m.cpu.host_percent);
+    el('cpuDetail').textContent = m.cpu.process_cores == null ? '整机占用' : '推理进程 ' + m.cpu.process_cores.toFixed(2) + ' 核';
     el('gpu').textContent = pct(compute);
-    el('cpuDetail').textContent = m.cpu.process_cores == null ? '整机占用' : '推理进程 '+m.cpu.process_cores.toFixed(2)+' 核';
-    el('gpuDetail').textContent = compute == null && copy == null ? 'GPU 利用率暂无读数' : '计算峰值 · 拷贝 '+pct(copy);
+    const gpuBits = [];
+    if (copy != null) gpuBits.push('拷贝 ' + pct(copy));
+    if (hw.freq_mhz != null) gpuBits.push(hw.freq_mhz + ' MHz');
+    if (hw.power_w != null) gpuBits.push(hw.power_w.toFixed(0) + ' W');
+    el('gpuDetail').textContent = gpuBits.length ? gpuBits.join(' · ') : (compute == null ? 'GPU 利用率暂无读数' : '计算引擎峰值');
+
+    const hwBits = [];
+    if (hw.temp_pkg_c != null) hwBits.push('核心 ' + hw.temp_pkg_c.toFixed(0) + '°C');
+    if (hw.temp_vram_c != null) hwBits.push('显存 ' + hw.temp_vram_c.toFixed(0) + '°C');
+    if (hw.power_w != null) hwBits.push('功耗 ' + hw.power_w.toFixed(1) + (hw.power_cap_w ? '/' + hw.power_cap_w.toFixed(0) : '') + 'W');
+    if (hw.fan_rpm != null) hwBits.push('风扇 ' + hw.fan_rpm + ' RPM');
+    el('hwSummary').textContent = hwBits.join(' · ');
+
     el('ram').textContent = gib(m.memory.used_bytes);
-    el('ramDetail').textContent = '总量 '+gib(m.memory.total_bytes)+' · 进程 '+gib(m.memory.process_rss_bytes);
-    el('vram').textContent = m.gpu.allocated_bytes == null ? '—' : gib(m.gpu.allocated_bytes)+' / '+gib(m.gpu.total_bytes);
+    el('ramDetail').textContent = '总量 ' + gib(m.memory.total_bytes) + ' · 进程 ' + gib(m.memory.process_rss_bytes);
+    el('vram').textContent = m.gpu.allocated_bytes == null ? '—' : gib(m.gpu.allocated_bytes) + ' / ' + gib(m.gpu.total_bytes);
+    const moePct = s.moe_total > 0 ? (100 * s.moe_hits / s.moe_total).toFixed(1) + '%' : '—';
+    el('vramDetail').textContent = s.vram_cache_slots
+      ? 'MoE 显存命中 ' + moePct + ' · ' + fmtInt(s.vram_cache_slots) + ' 专家槽'
+      : '推理引擎分配 / 设备总量';
+
+    if (s.max_ctx) {
+      el('ctxSummary').textContent = fmtInt(s.active_context_tokens) + ' / ' + fmtInt(s.max_ctx) + ' tokens';
+      meter('ctxBar', usage(s.active_context_tokens, s.max_ctx));
+    }
+    el('totReq').textContent = fmtInt(s.total_requests || 0);
+    el('prefixHit').textContent = s.total_prompt_tokens > 0
+      ? (100 * s.total_cached_tokens / s.total_prompt_tokens).toFixed(1) + '%' : '—';
+    el('totGen').textContent = fmtInt(s.total_completion_tokens || 0);
+
+    if (Array.isArray(s.slots)) {
+      el('slotList').innerHTML = s.slots.map(sl =>
+        '<div class="slotPill' + (sl.active ? ' active' : '') + '">' +
+          '<div class="slotHead"><span>槽位 #' + (sl.id + 1) + '</span><span>' + (sl.active ? '活跃' : (sl.tokens > 0 ? '热缓存' : '空闲')) + '</span></div>' +
+          '<div class="detail">' + fmtInt(sl.tokens) + ' tok · ' + sl.checkpoints + ' 检查点</div>' +
+        '</div>'
+      ).join('');
+    }
+
+    renderRecent(m.recent_requests);
+
     meter('cpuBar',m.cpu.host_percent); meter('gpuBar',compute);
     meter('ramBar',usage(m.memory.used_bytes,m.memory.total_bytes));
     meter('vramBar',usage(m.gpu.allocated_bytes,m.gpu.total_bytes));

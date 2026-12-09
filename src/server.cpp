@@ -15,6 +15,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <deque>
+#include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
@@ -545,6 +548,82 @@ const char * finish_reason(const GenerateResult & result, const ChatOutput & out
     return result.finish == FinishReason::length ? "length" : "stop";
 }
 
+// Best-effort per-request usage log: one JSON line per completed request, written to
+// $HOME/logs/qwen4-usage-YYYYMM.jsonl. Never records prompt or completion text.
+// All failures are swallowed so logging can never break an inference request.
+std::mutex usage_log_mutex;
+std::deque<json> recent_requests;
+
+void log_usage(const std::string & model, bool streamed, bool thinking,
+               const GenerateResult & result, const std::string & finish,
+               double elapsed_ms, const InferenceSpeed & speed) {
+    try {
+        const char * home = std::getenv("HOME");
+        if (!home || !*home) return;
+        std::time_t now = std::time(nullptr);
+        std::tm utc{};
+        gmtime_r(&now, &utc);
+        char ts[32], month[16];
+        std::strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &utc);
+        std::strftime(month, sizeof(month), "%Y%m", &utc);
+        const std::string path = std::string(home) + "/logs/qwen4-usage-" + month + ".jsonl";
+        const auto & last = speed.averages.front();
+        json entry = {
+            {"ts", ts},
+            {"model", model},
+            {"stream", streamed},
+            {"thinking", thinking},
+            {"finish", finish},
+            {"prompt_tokens", result.prompt_tokens},
+            {"cached_tokens", result.cached_tokens},
+            {"completion_tokens", result.completion_tokens},
+            {"elapsed_ms", elapsed_ms},
+            {"prefill_tps", last.prefill ? json(*last.prefill) : json(nullptr)},
+            {"decode_tps", last.decode ? json(*last.decode) : json(nullptr)}
+        };
+        std::lock_guard<std::mutex> lock(usage_log_mutex);
+        recent_requests.push_front(entry);
+        if (recent_requests.size() > 10) recent_requests.pop_back();
+        std::ofstream out(path, std::ios::app);
+        if (out) out << entry.dump() << '\n';
+    } catch (...) {
+    }
+}
+
+json recent_requests_snapshot() {
+    std::lock_guard<std::mutex> lock(usage_log_mutex);
+    json arr = json::array();
+    for (const auto & item : recent_requests) arr.push_back(item);
+    return arr;
+}
+
+bool is_local_direct_request(const httplib::Request & req) {
+    if (req.has_header("X-Forwarded-For") || req.has_header("X-Real-IP") || req.has_header("CF-Connecting-IP")) {
+        return false;
+    }
+    std::string ip = req.remote_addr;
+    if (ip.rfind("::ffff:", 0) == 0) ip = ip.substr(7);
+    if (ip == "::1" || ip == "localhost" || ip.rfind("127.", 0) == 0 ||
+        ip.rfind("10.", 0) == 0 || ip.rfind("192.168.", 0) == 0) {
+        return true;
+    }
+    if (ip.rfind("172.", 0) == 0) {
+        const auto dot = ip.find('.', 4);
+        if (dot != std::string::npos) {
+            const int b = std::atoi(ip.substr(4, dot - 4).c_str());
+            if (b >= 16 && b <= 31) return true;
+        }
+    }
+    if (ip.rfind("100.", 0) == 0) {
+        const auto dot = ip.find('.', 4);
+        if (dot != std::string::npos) {
+            const int b = std::atoi(ip.substr(4, dot - 4).c_str());
+            if (b >= 64 && b <= 127) return true; // Tailscale CGNAT 100.64.0.0/10
+        }
+    }
+    return false;
+}
+
 bool send_event(httplib::DataSink & sink, const std::string & data) {
     const std::string frame = "data: " + data + "\n\n";
     return sink.write(frame.data(), frame.size());
@@ -579,6 +658,7 @@ void stream_chat(ServeSession & session, const ChatMarkers & marker, ChatRequest
                     call["index"] = index;
                     return chunk({{"tool_calls", json::array({std::move(call)})}});
                 });
+            const auto gen_start = Clock::now();
             const auto result = session.generate(
                 req.prompt, req.generate, [&](int32_t id) { return output.token(id); },
                 [&] {
@@ -590,6 +670,11 @@ void stream_chat(ServeSession & session, const ChatMarkers & marker, ChatRequest
                     }
                     return output.connected;
                 });
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - gen_start).count();
+            log_usage(base.value("model", std::string()), true, req.thinking, result,
+                      result.finish == FinishReason::cancelled ? "cancelled"
+                                                               : finish_reason(result, output),
+                      elapsed_ms, session.inference_speed());
             if (result.finish == FinishReason::cancelled || !output.finish(result.finish)) return false;
             if (!chunk(json::object(), finish_reason(result, output))) return false;
             if (req.include_usage) {
@@ -661,6 +746,7 @@ ServerOptions parse_options(int argc, char ** argv) {
         else if (option == "--threads") opts.inference.threads = parse_int(value, option, 1, INT32_MAX);
         else if (option == "--qsa-ctx") opts.inference.qsa_ctx = parse_int(value, option, 1, DEFAULT_MAX_CTX);
         else if (option == "--vram-cache-mb") opts.inference.vram_cache_mb = parse_int(value, option, 0, INT32_MAX);
+        else if (option == "--cache-slots") opts.inference.cache_slots = static_cast<size_t>(parse_int(value, option, 1, 16));
         else throw std::runtime_error("unknown option " + std::string(option));
     }
     const auto & device = opts.inference.device;
@@ -691,15 +777,26 @@ int main(int argc, char ** argv) {
         server.set_tcp_nodelay(true);
         server.set_payload_max_length(8u << 20);
         const char * key = std::getenv("QWEN4_API_KEY");
-        if (key && *key) {
-            server.set_pre_routing_handler([bearer = std::string("Bearer ") + key](const auto & req, auto & res) {
-                if (req.path.starts_with("/v1/") && req.get_header_value("Authorization") != bearer) {
-                    res.set_header("WWW-Authenticate", "Bearer");
-                    reply(res, error_body(HttpError(401, "a valid API key is required", "invalid_api_key")), 401);
-                    return httplib::Server::HandlerResponse::Handled;
-                }
-                return httplib::Server::HandlerResponse::Unhandled;
-            });
+        const bool auth_enabled = (key && *key);
+        const bool auth_exempt_local = auth_enabled && std::getenv("QWEN4_API_KEY_EXEMPT_LOCAL") != nullptr &&
+                                       std::string_view(std::getenv("QWEN4_API_KEY_EXEMPT_LOCAL")) != "0";
+        if (auth_enabled) {
+            server.set_pre_routing_handler(
+                [raw_key = std::string(key), bearer = std::string("Bearer ") + key, auth_exempt_local](
+                    const auto & req, auto & res) {
+                    if (!req.path.starts_with("/v1/")) return httplib::Server::HandlerResponse::Unhandled;
+                    if (auth_exempt_local && is_local_direct_request(req)) {
+                        return httplib::Server::HandlerResponse::Unhandled;
+                    }
+                    const auto auth = req.get_header_value("Authorization");
+                    const auto xkey = req.get_header_value("x-api-key");
+                    if (auth != bearer && xkey != raw_key) {
+                        res.set_header("WWW-Authenticate", "Bearer");
+                        reply(res, error_body(HttpError(401, "a valid API key is required", "invalid_api_key")), 401);
+                        return httplib::Server::HandlerResponse::Handled;
+                    }
+                    return httplib::Server::HandlerResponse::Unhandled;
+                });
         }
         server.set_error_handler([](const auto &, auto & res) {
             if (res.body.empty()) {
@@ -737,6 +834,33 @@ int main(int argc, char ** argv) {
                                 {"averages", std::move(averages)}};
             metrics["generating"] = speed.phase != InferencePhase::idle;
             metrics["waiting_requests"] = session.waiting_requests();
+            metrics["uptime_sec"] = std::max<int64_t>(0, std::time(nullptr) - started);
+            metrics["auth"] = {{"enabled", auth_enabled}, {"exempt_local", auth_exempt_local}};
+            const auto sm = session.session_metrics();
+            json slots_json = json::array();
+            for (const auto & sl : sm.slots) {
+                slots_json.push_back({{"id", sl.id}, {"tokens", sl.tokens},
+                                      {"checkpoints", sl.checkpoints}, {"active", sl.active}});
+            }
+            metrics["session"] = {
+                {"max_ctx", sm.max_ctx},
+                {"batch", sm.batch},
+                {"mtp_enabled", sm.mtp_enabled},
+                {"cache_slots_total", sm.cache_slots_total},
+                {"cache_slots_used", sm.cache_slots_used},
+                {"active_slot", sm.active_slot},
+                {"active_context_tokens", sm.active_context_tokens},
+                {"active_checkpoints", sm.active_checkpoints},
+                {"vram_cache_slots", sm.vram_cache_slots},
+                {"moe_hits", sm.moe_hits},
+                {"moe_total", sm.moe_total},
+                {"total_requests", sm.total_requests},
+                {"total_prompt_tokens", sm.total_prompt_tokens},
+                {"total_cached_tokens", sm.total_cached_tokens},
+                {"total_completion_tokens", sm.total_completion_tokens},
+                {"slots", std::move(slots_json)}
+            };
+            metrics["recent_requests"] = recent_requests_snapshot();
             res.set_header("Cache-Control", "no-store");
             reply(res, metrics);
         });
@@ -772,9 +896,16 @@ int main(int argc, char ** argv) {
                     return;
                 }
                 ChatOutput output(session.tokenizer(), marker, chat, id);
+                using Clock = std::chrono::steady_clock;
+                const auto gen_start = Clock::now();
                 const auto result = session.generate(
                     chat.prompt, chat.generate, [&](int32_t token) { return output.token(token); },
                     [&] { return !req.is_connection_closed(); });
+                const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - gen_start).count();
+                log_usage(opts.model_id, false, chat.thinking, result,
+                          result.finish == FinishReason::cancelled ? "cancelled"
+                                                                   : finish_reason(result, output),
+                          elapsed_ms, session.inference_speed());
                 if (result.finish == FinishReason::cancelled) {
                     res.status = 499;
                     return;
