@@ -15,11 +15,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <cctype>
 #include <deque>
+#include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -597,6 +602,274 @@ json recent_requests_snapshot() {
     return arr;
 }
 
+constexpr size_t MAX_REQUEST_TRACES = 30;
+constexpr size_t MAX_TRACE_TEXT_BYTES = 262144; // 256 KiB cap per pane
+
+struct RequestTrace {
+    std::string id;
+    std::string path;
+    std::string state = "generating"; // queued, generating, completed, cancelled, error
+    std::string model_name;
+    std::string response_format = "text";
+    std::string finish;
+    bool stream = false;
+    bool thinking = false;
+    int64_t started_at = 0;
+    double started_mono_s = 0.0;
+    std::optional<double> wallclock_s;
+    std::optional<double> queue_s;
+    std::optional<double> first_token_s;
+    std::optional<double> elapsed_ms;
+    std::optional<double> prefill_tps;
+    std::optional<double> decode_tps;
+    int32_t prompt_tokens = 0;
+    int32_t cached_tokens = 0;
+    int32_t completion_tokens = 0;
+    std::string input;
+    bool input_truncated = false;
+    std::string output;
+    bool output_truncated = false;
+    std::string reasoning;
+    bool reasoning_truncated = false;
+    std::string response;
+    bool response_truncated = false;
+    std::string error_message;
+};
+
+std::mutex trace_mutex;
+std::deque<RequestTrace> request_traces;
+
+double mono_now_s() {
+    using Clock = std::chrono::steady_clock;
+    return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+}
+
+void append_capped(std::string & dst, bool & truncated, std::string_view chunk) {
+    if (truncated || chunk.empty()) return;
+    if (dst.size() >= MAX_TRACE_TEXT_BYTES) {
+        truncated = true;
+        return;
+    }
+    const size_t avail = MAX_TRACE_TEXT_BYTES - dst.size();
+    if (chunk.size() > avail) {
+        dst.append(chunk.data(), avail);
+        truncated = true;
+    } else {
+        dst.append(chunk);
+    }
+}
+
+void set_capped(std::string & dst, bool & truncated, std::string_view text) {
+    dst.clear();
+    truncated = false;
+    append_capped(dst, truncated, text);
+}
+
+void trace_create(RequestTrace trace) {
+    std::lock_guard<std::mutex> lk(trace_mutex);
+    request_traces.push_front(std::move(trace));
+    if (request_traces.size() > MAX_REQUEST_TRACES) request_traces.pop_back();
+}
+
+template <class Fn>
+void trace_update(const std::string & id, Fn && fn) {
+    std::lock_guard<std::mutex> lk(trace_mutex);
+    for (auto & t : request_traces) {
+        if (t.id == id) {
+            fn(t);
+            return;
+        }
+    }
+}
+
+json trace_summary_json(const RequestTrace & t) {
+    const bool is_active = (t.state == "queued" || t.state == "generating");
+    const std::optional<double> wall = t.wallclock_s.has_value()
+        ? t.wallclock_s
+        : (is_active ? std::optional<double>(std::max(0.0, mono_now_s() - t.started_mono_s)) : std::nullopt);
+    return {
+        {"id", t.id},
+        {"path", t.path},
+        {"state", t.state},
+        {"model_name", t.model_name},
+        {"stream", t.stream},
+        {"thinking", t.thinking},
+        {"response_format", t.response_format},
+        {"finish", t.finish},
+        {"started_at", t.started_at},
+        {"wallclock_s", wall ? json(*wall) : json(nullptr)},
+        {"queue_s", t.queue_s ? json(*t.queue_s) : json(nullptr)},
+        {"first_token_s", t.first_token_s ? json(*t.first_token_s) : json(nullptr)},
+        {"elapsed_ms", t.elapsed_ms ? json(*t.elapsed_ms) : json(nullptr)},
+        {"prefill_tps", t.prefill_tps ? json(*t.prefill_tps) : json(nullptr)},
+        {"decode_tps", t.decode_tps ? json(*t.decode_tps) : json(nullptr)},
+        {"prompt_tokens", t.prompt_tokens},
+        {"cached_tokens", t.cached_tokens},
+        {"completion_tokens", t.completion_tokens},
+        {"has_error", !t.error_message.empty()}
+    };
+}
+
+json trace_detail_json(const RequestTrace & t) {
+    json j = trace_summary_json(t);
+    j["input"] = t.input;
+    j["input_truncated"] = t.input_truncated;
+    j["output"] = t.output;
+    j["output_truncated"] = t.output_truncated;
+    j["reasoning"] = t.reasoning;
+    j["reasoning_truncated"] = t.reasoning_truncated;
+    j["response"] = t.response;
+    j["response_truncated"] = t.response_truncated;
+    j["error"] = t.error_message.empty() ? json(nullptr) : json({{"message", t.error_message}});
+    return j;
+}
+
+struct ModelCandidate {
+    std::string path;
+    std::string name;
+    uint64_t size_bytes = 0;
+};
+
+bool contains_icase(std::string_view hay, std::string_view needle) {
+    if (needle.empty()) return true;
+    auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
+                          [](char a, char b) {
+                              return std::tolower(static_cast<unsigned char>(a)) ==
+                                     std::tolower(static_cast<unsigned char>(b));
+                          });
+    return it != hay.end();
+}
+
+std::string canonical_path_str(const std::filesystem::path & path) {
+    std::error_code ec;
+    auto c = std::filesystem::weakly_canonical(path, ec);
+    return ec ? path.lexically_normal().string() : c.string();
+}
+
+std::string model_display_name(const std::filesystem::path & model_file,
+                               const std::filesystem::path & models_dir) {
+    std::error_code ec;
+    auto rel = std::filesystem::relative(model_file, models_dir, ec);
+    if (!ec && !rel.empty()) {
+        auto first = *rel.begin();
+        if (first != "." && first != ".." && rel.has_parent_path() && model_file.parent_path() != models_dir) {
+            return first.string();
+        }
+    }
+    return model_file.stem().string();
+}
+
+uint64_t model_total_size_bytes(const std::filesystem::path & model_file) {
+    std::error_code ec;
+    const auto name = model_file.filename().string();
+    const auto pos = name.find("-00001-of-");
+    if (pos == std::string::npos) {
+        const auto sz = std::filesystem::file_size(model_file, ec);
+        return ec ? 0 : sz;
+    }
+    const std::string prefix = name.substr(0, pos + 1);
+    const std::string suffix = name.substr(pos + 10);
+    uint64_t total = 0;
+    for (const auto & entry : std::filesystem::directory_iterator(model_file.parent_path(), ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const auto fn = entry.path().filename().string();
+        if (fn.rfind(prefix, 0) == 0 && fn.size() >= prefix.size() + 9 + suffix.size() &&
+            fn.find("-of-" + suffix) != std::string::npos) {
+            const auto sz = std::filesystem::file_size(entry.path(), ec);
+            if (!ec) total += sz;
+        }
+    }
+    if (total == 0) {
+        const auto sz = std::filesystem::file_size(model_file, ec);
+        return ec ? 0 : sz;
+    }
+    return total;
+}
+
+bool is_compatible_model_gguf(const std::filesystem::path & file_path) {
+    const auto ext = file_path.extension().string();
+    if (!contains_icase(ext, ".gguf") || ext.size() != 5) return false;
+    const auto fn = file_path.filename().string();
+    if (contains_icase(fn, "mmproj") || fn.rfind("mtp-", 0) == 0) return false;
+    const auto of_pos = fn.find("-of-");
+    if (of_pos != std::string::npos && fn.find("-00001-of-") == std::string::npos) return false;
+    return contains_icase(fn, "UD-IQ4_XS") || contains_icase(file_path.parent_path().filename().string(), "UD-IQ4_XS");
+}
+
+std::vector<ModelCandidate> discover_models(const std::string & models_dir_str,
+                                            const std::string & current_model_path) {
+    namespace fs = std::filesystem;
+    std::vector<ModelCandidate> out;
+    std::unordered_set<std::string> seen;
+    const fs::path models_dir(models_dir_str);
+    std::error_code ec;
+
+    auto add_file = [&](const fs::path & fp) {
+        const std::string canon = canonical_path_str(fp);
+        if (seen.count(canon)) return;
+        seen.insert(canon);
+        out.push_back({canon, model_display_name(fp, models_dir), model_total_size_bytes(fp)});
+    };
+
+    if (fs::exists(models_dir, ec) && fs::is_directory(models_dir, ec)) {
+        for (const auto & entry : fs::directory_iterator(models_dir, ec)) {
+            if (entry.is_regular_file(ec)) {
+                if (is_compatible_model_gguf(entry.path())) add_file(entry.path());
+            } else if (entry.is_directory(ec)) {
+                std::error_code sub_ec;
+                for (const auto & sub : fs::directory_iterator(entry.path(), sub_ec)) {
+                    if (sub.is_regular_file(sub_ec) && is_compatible_model_gguf(sub.path())) {
+                        add_file(sub.path());
+                    }
+                }
+            }
+        }
+    }
+
+    if (!current_model_path.empty()) {
+        const std::string cur_canon = canonical_path_str(current_model_path);
+        if (!seen.count(cur_canon) && fs::exists(cur_canon, ec)) {
+            add_file(cur_canon);
+        }
+    }
+
+    std::sort(out.begin(), out.end(), [](const ModelCandidate & a, const ModelCandidate & b) {
+        return a.name < b.name;
+    });
+    return out;
+}
+
+std::string read_active_model_override(const char * state_file) {
+    if (!state_file || !*state_file) return {};
+    std::ifstream in(state_file);
+    if (!in) return {};
+    std::string line;
+    std::getline(in, line);
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
+        line.pop_back();
+    }
+    if (line.empty()) return {};
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(line, ec)) return {};
+    return line;
+}
+
+void write_active_model_override(const char * state_file, const std::string & model_path) {
+    if (!state_file || !*state_file) return;
+    std::error_code ec;
+    const std::filesystem::path target(state_file);
+    if (target.has_parent_path()) {
+        std::filesystem::create_directories(target.parent_path(), ec);
+    }
+    const std::filesystem::path tmp = target.string() + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return;
+        out << model_path << '\n';
+    }
+    std::filesystem::rename(tmp, target, ec);
+}
+
 bool is_local_direct_request(const httplib::Request & req) {
     if (req.has_header("X-Forwarded-For") || req.has_header("X-Real-IP") || req.has_header("CF-Connecting-IP")) {
         return false;
@@ -629,16 +902,27 @@ bool send_event(httplib::DataSink & sink, const std::string & data) {
     return sink.write(frame.data(), frame.size());
 }
 
-void stream_chat(ServeSession & session, const ChatMarkers & marker, ChatRequest req, json base,
+void stream_chat(std::shared_ptr<ServeSession> session, std::shared_ptr<const ChatMarkers> marker,
+                 std::shared_ptr<std::shared_lock<std::shared_mutex>> session_lock,
+                 ChatRequest req, json base, std::string trace_id, double req_start_mono,
                  httplib::Response & res) {
     res.set_header("Cache-Control", "no-cache");
     res.set_header("X-Accel-Buffering", "no");
     base["object"] = "chat.completion.chunk";
     res.set_chunked_content_provider("text/event-stream", [
-            &session, &marker, req = std::move(req), base = std::move(base)
+            session = std::move(session), marker = std::move(marker), session_lock = std::move(session_lock),
+            req = std::move(req), base = std::move(base), trace_id = std::move(trace_id), req_start_mono
         ](size_t, httplib::DataSink & sink) {
         using Clock = std::chrono::steady_clock;
         auto last_event = Clock::now();
+        std::string acc_content;
+        bool acc_content_trunc = false;
+        std::string acc_reasoning;
+        bool acc_reasoning_trunc = false;
+        json acc_tool_calls = json::array();
+        bool first_tok_seen = false;
+        std::optional<double> first_tok_s;
+
         auto chunk = [&](json delta, json finish = nullptr) {
             auto event = base;
             event["choices"] = json::array({{
@@ -650,17 +934,40 @@ void stream_chat(ServeSession & session, const ChatMarkers & marker, ChatRequest
         };
         try {
             if (!chunk({{"role", "assistant"}, {"content", ""}})) return false;
-            ChatOutput output(session.tokenizer(), marker, req, base["id"].get<std::string>(),
+            ChatOutput output(session->tokenizer(), *marker, req, base["id"].get<std::string>(),
                 [&](const std::string & text, bool thinking) {
+                    if (!first_tok_seen && !text.empty()) {
+                        first_tok_seen = true;
+                        first_tok_s = std::max(0.0, mono_now_s() - req_start_mono);
+                    }
+                    if (thinking) append_capped(acc_reasoning, acc_reasoning_trunc, text);
+                    else append_capped(acc_content, acc_content_trunc, text);
                     return chunk({{thinking ? "reasoning_content" : "content", text}});
                 },
                 [&](json call, size_t index) {
+                    if (!first_tok_seen) {
+                        first_tok_seen = true;
+                        first_tok_s = std::max(0.0, mono_now_s() - req_start_mono);
+                    }
                     call["index"] = index;
+                    if (acc_tool_calls.size() < 64) acc_tool_calls.push_back(call);
                     return chunk({{"tool_calls", json::array({std::move(call)})}});
                 });
             const auto gen_start = Clock::now();
-            const auto result = session.generate(
-                req.prompt, req.generate, [&](int32_t id) { return output.token(id); },
+            const double queue_s = std::max(0.0, mono_now_s() - req_start_mono);
+            trace_update(trace_id, [&](RequestTrace & t) {
+                t.state = "generating";
+                t.queue_s = queue_s;
+            });
+            const auto result = session->generate(
+                req.prompt, req.generate, [&](int32_t id) {
+                    if (!first_tok_seen) {
+                        first_tok_seen = true;
+                        first_tok_s = std::max(0.0, mono_now_s() - req_start_mono);
+                        trace_update(trace_id, [&](RequestTrace & t) { t.first_token_s = first_tok_s; });
+                    }
+                    return output.token(id);
+                },
                 [&] {
                     if (!output.connected || !sink.is_writable()) return false;
                     if (Clock::now() - last_event >= std::chrono::seconds(15)) {
@@ -671,10 +978,49 @@ void stream_chat(ServeSession & session, const ChatMarkers & marker, ChatRequest
                     return output.connected;
                 });
             const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - gen_start).count();
-            log_usage(base.value("model", std::string()), true, req.thinking, result,
-                      result.finish == FinishReason::cancelled ? "cancelled"
-                                                               : finish_reason(result, output),
-                      elapsed_ms, session.inference_speed());
+            const auto speed = session->inference_speed();
+            const auto fin = result.finish == FinishReason::cancelled
+                ? std::string("cancelled")
+                : std::string(finish_reason(result, output));
+            log_usage(base.value("model", std::string()), true, req.thinking, result, fin, elapsed_ms, speed);
+
+            json resp_summary = {
+                {"id", base.value("id", std::string())},
+                {"object", "chat.completion"},
+                {"created", base.value("created", 0)},
+                {"model", base.value("model", std::string())},
+                {"choices", json::array({{
+                    {"index", 0},
+                    {"message", {
+                        {"role", "assistant"},
+                        {"content", acc_content.empty() && !acc_tool_calls.empty() ? json(nullptr) : json(acc_content)}
+                    }},
+                    {"finish_reason", fin}
+                }})},
+                {"usage", usage(result)}
+            };
+            if (!acc_reasoning.empty()) resp_summary["choices"][0]["message"]["reasoning_content"] = acc_reasoning;
+            if (!acc_tool_calls.empty()) resp_summary["choices"][0]["message"]["tool_calls"] = acc_tool_calls;
+
+            const auto & last = speed.averages.front();
+            trace_update(trace_id, [&](RequestTrace & t) {
+                t.state = result.finish == FinishReason::cancelled ? "cancelled" : "completed";
+                t.finish = fin;
+                t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
+                t.first_token_s = first_tok_s;
+                t.elapsed_ms = elapsed_ms;
+                t.prefill_tps = last.prefill;
+                t.decode_tps = last.decode;
+                t.prompt_tokens = result.prompt_tokens;
+                t.cached_tokens = result.cached_tokens;
+                t.completion_tokens = result.completion_tokens;
+                t.output = acc_content;
+                t.output_truncated = acc_content_trunc;
+                t.reasoning = acc_reasoning;
+                t.reasoning_truncated = acc_reasoning_trunc;
+                set_capped(t.response, t.response_truncated, resp_summary.dump(2));
+            });
+
             if (result.finish == FinishReason::cancelled || !output.finish(result.finish)) return false;
             if (!chunk(json::object(), finish_reason(result, output))) return false;
             if (req.include_usage) {
@@ -685,6 +1031,11 @@ void stream_chat(ServeSession & session, const ChatMarkers & marker, ChatRequest
             }
         } catch (const std::exception & e) {
             std::fprintf(stderr, "Streaming inference failed: %s\n", e.what());
+            trace_update(trace_id, [&](RequestTrace & t) {
+                t.state = "error";
+                t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
+                t.error_message = e.what();
+            });
             if (!send_event(sink, serialize(error_body(HttpError(500, "inference failed", "inference_error"))))) {
                 return false;
             }
@@ -766,10 +1117,33 @@ ServerOptions parse_options(int argc, char ** argv) {
 int main(int argc, char ** argv) {
     configure_runtime_env();
     try {
-        const auto opts = parse_options(argc, argv);
-        ServeSession session(opts.inference);
-        ResourceMonitor resources(session.gpu_pci_address(), session.gpu_memory_bytes() != 0);
-        const ChatMarkers marker(session.tokenizer());
+        auto opts = parse_options(argc, argv);
+        const char * state_file = std::getenv("QWEN4_ACTIVE_MODEL_FILE");
+        if (const auto saved_model = read_active_model_override(state_file); !saved_model.empty()) {
+            opts.inference.model_path = saved_model;
+        }
+        const char * models_dir_env = std::getenv("QWEN4_MODELS_DIR");
+        const std::string models_dir = (models_dir_env && *models_dir_env)
+            ? std::string(models_dir_env)
+            : std::filesystem::path(opts.inference.model_path).parent_path().parent_path().string();
+
+        std::shared_mutex session_rw_mutex;
+        std::mutex state_mutex;
+        auto active_session = std::make_shared<ServeSession>(opts.inference);
+        auto active_markers = std::make_shared<const ChatMarkers>(active_session->tokenizer());
+        std::string active_model_path = canonical_path_str(opts.inference.model_path);
+        std::string active_model_name = model_display_name(active_model_path, models_dir);
+        std::string switch_target_name;
+        std::string switch_error;
+        std::atomic<bool> switching{false};
+        std::thread switch_thread;
+        struct ThreadJoinGuard {
+            std::thread & t;
+            ~ThreadJoinGuard() { if (t.joinable()) t.join(); }
+        } switch_join_guard{switch_thread};
+
+        ResourceMonitor resources(active_session->gpu_pci_address(), active_session->gpu_memory_bytes() != 0);
+        const std::string initial_backend = active_session->backend();
         const int64_t started = std::time(nullptr);
         std::atomic<uint64_t> request_id{0};
         httplib::Server server;
@@ -780,22 +1154,24 @@ int main(int argc, char ** argv) {
         const bool auth_enabled = (key && *key);
         const bool auth_exempt_local = auth_enabled && std::getenv("QWEN4_API_KEY_EXEMPT_LOCAL") != nullptr &&
                                        std::string_view(std::getenv("QWEN4_API_KEY_EXEMPT_LOCAL")) != "0";
+        auto authorize = [&](const httplib::Request & req, httplib::Response & res) -> bool {
+            if (!auth_enabled) return true;
+            if (auth_exempt_local && is_local_direct_request(req)) return true;
+            const auto auth = req.get_header_value("Authorization");
+            const auto xkey = req.get_header_value("x-api-key");
+            if (auth != std::string("Bearer ") + key && xkey != key) {
+                res.set_header("WWW-Authenticate", "Bearer");
+                reply(res, error_body(HttpError(401, "a valid API key is required", "invalid_api_key")), 401);
+                return false;
+            }
+            return true;
+        };
         if (auth_enabled) {
             server.set_pre_routing_handler(
-                [raw_key = std::string(key), bearer = std::string("Bearer ") + key, auth_exempt_local](
-                    const auto & req, auto & res) {
+                [&](const auto & req, auto & res) {
                     if (!req.path.starts_with("/v1/")) return httplib::Server::HandlerResponse::Unhandled;
-                    if (auth_exempt_local && is_local_direct_request(req)) {
-                        return httplib::Server::HandlerResponse::Unhandled;
-                    }
-                    const auto auth = req.get_header_value("Authorization");
-                    const auto xkey = req.get_header_value("x-api-key");
-                    if (auth != bearer && xkey != raw_key) {
-                        res.set_header("WWW-Authenticate", "Bearer");
-                        reply(res, error_body(HttpError(401, "a valid API key is required", "invalid_api_key")), 401);
-                        return httplib::Server::HandlerResponse::Handled;
-                    }
-                    return httplib::Server::HandlerResponse::Unhandled;
+                    return authorize(req, res) ? httplib::Server::HandlerResponse::Unhandled
+                                               : httplib::Server::HandlerResponse::Handled;
                 });
         }
         server.set_error_handler([](const auto &, auto & res) {
@@ -807,60 +1183,303 @@ int main(int argc, char ** argv) {
         server.Get("/", [](const auto &, auto & res) {
             res.set_content(qwen4_dashboard, "text/html; charset=utf-8");
         });
+        server.Get("/api/models", [&](const auto &, auto & res) {
+            std::string cur_path;
+            std::string cur_name;
+            std::string tgt_name;
+            std::string err;
+            bool loaded = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex);
+                cur_path = active_model_path;
+                cur_name = active_model_name;
+                tgt_name = switch_target_name;
+                err = switch_error;
+                loaded = static_cast<bool>(active_session);
+            }
+            const auto candidates = discover_models(models_dir, cur_path);
+            json list = json::array();
+            for (const auto & item : candidates) {
+                list.push_back({
+                    {"path", item.path},
+                    {"name", item.name},
+                    {"size_bytes", item.size_bytes},
+                    {"active", item.path == cur_path}
+                });
+            }
+            res.set_header("Cache-Control", "no-store");
+            reply(res, {
+                {"models", std::move(list)},
+                {"active_path", cur_path},
+                {"active_name", cur_name},
+                {"loaded", loaded},
+                {"switching", switching.load()},
+                {"target_name", tgt_name},
+                {"error", err}
+            });
+        });
+        auto start_model_task = [&](const std::string & target_path, const std::string & target_name, bool unload_only, httplib::Response & res) {
+            bool expected = false;
+            if (!switching.compare_exchange_strong(expected, true)) {
+                reply(res, error_body(HttpError(409, "a model operation is already in progress", "switch_in_progress")), 409);
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(state_mutex);
+                switch_target_name = target_name;
+                switch_error.clear();
+            }
+            if (switch_thread.joinable()) switch_thread.join();
+            switch_thread = std::thread([&, target_path, target_name, unload_only]() {
+                std::string old_path;
+                bool had_session = false;
+                try {
+                    std::unique_lock<std::shared_mutex> wlock(session_rw_mutex);
+                    std::shared_ptr<ServeSession> old_session;
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex);
+                        old_path = active_model_path;
+                        had_session = static_cast<bool>(active_session);
+                        old_session = std::move(active_session);
+                        active_markers.reset();
+                    }
+                    old_session.reset();
+
+                    if (unload_only) {
+                        std::lock_guard<std::mutex> lk(state_mutex);
+                        switch_target_name.clear();
+                        switch_error.clear();
+                        std::fprintf(stderr, "Unloaded active model %s\n", old_path.c_str());
+                    } else {
+                        ServeOptions next_opts = opts.inference;
+                        next_opts.model_path = target_path;
+                        auto next_session = std::make_shared<ServeSession>(next_opts);
+                        auto next_markers = std::make_shared<const ChatMarkers>(next_session->tokenizer());
+                        {
+                            std::lock_guard<std::mutex> lk(state_mutex);
+                            active_session = std::move(next_session);
+                            active_markers = std::move(next_markers);
+                            active_model_path = target_path;
+                            active_model_name = target_name;
+                            switch_target_name.clear();
+                            switch_error.clear();
+                        }
+                        write_active_model_override(state_file, target_path);
+                        std::fprintf(stderr, "Loaded active model %s (%s)\n",
+                                     target_name.c_str(), target_path.c_str());
+                    }
+                } catch (const std::exception & e) {
+                    const std::string err_msg = e.what();
+                    std::fprintf(stderr, "Model operation (%s) failed: %s\n", target_path.c_str(), err_msg.c_str());
+                    std::shared_ptr<ServeSession> fallback_session;
+                    std::shared_ptr<const ChatMarkers> fallback_markers;
+                    if (had_session && !old_path.empty() && old_path != target_path) {
+                        try {
+                            ServeOptions fallback_opts = opts.inference;
+                            fallback_opts.model_path = old_path;
+                            fallback_session = std::make_shared<ServeSession>(fallback_opts);
+                            fallback_markers = std::make_shared<const ChatMarkers>(fallback_session->tokenizer());
+                        } catch (const std::exception & fe) {
+                            std::fprintf(stderr, "Fallback reload of %s failed: %s\n", old_path.c_str(), fe.what());
+                        }
+                    }
+                    std::lock_guard<std::mutex> lk(state_mutex);
+                    if (fallback_session) {
+                        active_session = std::move(fallback_session);
+                        active_markers = std::move(fallback_markers);
+                    }
+                    switch_target_name.clear();
+                    switch_error = err_msg;
+                }
+                switching.store(false);
+            });
+            reply(res, {{"status", unload_only ? "unloading" : "loading"},
+                        {"target_path", target_path},
+                        {"target_name", target_name}}, 202);
+        };
+        server.Post("/api/model/switch", [&](const auto & req, auto & res) {
+            if (!authorize(req, res)) return;
+            std::string target_path;
+            try {
+                const auto body = json::parse(req.body);
+                if (!body.is_object() || !body.contains("path") || !body["path"].is_string()) {
+                    reply(res, error_body(HttpError(400, "missing model path", "invalid_request", "path")), 400);
+                    return;
+                }
+                const std::string raw_path = body["path"];
+                target_path = canonical_path_str(raw_path);
+            } catch (const std::exception &) {
+                reply(res, error_body(HttpError(400, "invalid JSON body", "invalid_request")), 400);
+                return;
+            }
+            std::string cur_path;
+            bool loaded = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex);
+                cur_path = active_model_path;
+                loaded = static_cast<bool>(active_session);
+            }
+            const auto candidates = discover_models(models_dir, cur_path);
+            auto it = std::find_if(candidates.begin(), candidates.end(),
+                                   [&](const ModelCandidate & c) { return c.path == target_path; });
+            if (it == candidates.end()) {
+                reply(res, error_body(HttpError(404, "requested model is not in allowed models list", "model_not_found", "path")), 404);
+                return;
+            }
+            if (loaded && target_path == cur_path && !switching.load()) {
+                reply(res, {{"status", "already_active"}, {"active_path", cur_path}, {"active_name", it->name}});
+                return;
+            }
+            start_model_task(target_path, it->name, false, res);
+        });
+        server.Post("/api/model/unload", [&](const auto & req, auto & res) {
+            if (!authorize(req, res)) return;
+            bool loaded = false;
+            std::string cur_path;
+            std::string cur_name;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex);
+                loaded = static_cast<bool>(active_session);
+                cur_path = active_model_path;
+                cur_name = active_model_name;
+            }
+            if (!loaded && !switching.load()) {
+                reply(res, {{"status", "already_unloaded"}});
+                return;
+            }
+            start_model_task(cur_path, cur_name, true, res);
+        });
+        server.Post("/api/model/load", [&](const auto & req, auto & res) {
+            if (!authorize(req, res)) return;
+            std::string cur_path;
+            std::string cur_name;
+            bool loaded = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex);
+                cur_path = active_model_path;
+                cur_name = active_model_name;
+                loaded = static_cast<bool>(active_session);
+            }
+            if (loaded && !switching.load()) {
+                reply(res, {{"status", "already_loaded"}, {"active_path", cur_path}, {"active_name", cur_name}});
+                return;
+            }
+            start_model_task(cur_path, cur_name, false, res);
+        });
+        server.Get("/api/requests", [&](const auto & req, auto & res) {
+            if (!authorize(req, res)) return;
+            res.set_header("Cache-Control", "no-store");
+            if (req.has_param("id")) {
+                const auto id = req.get_param_value("id");
+                std::lock_guard<std::mutex> lk(trace_mutex);
+                for (const auto & t : request_traces) {
+                    if (t.id == id) {
+                        reply(res, trace_detail_json(t));
+                        return;
+                    }
+                }
+                reply(res, error_body(HttpError(404, "request record not found", "not_found", "id")), 404);
+                return;
+            }
+            bool loaded = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex);
+                loaded = static_cast<bool>(active_session);
+            }
+            json arr = json::array();
+            {
+                std::lock_guard<std::mutex> lk(trace_mutex);
+                for (const auto & t : request_traces) arr.push_back(trace_summary_json(t));
+            }
+            reply(res, {{"loaded", loaded}, {"switching", switching.load()}, {"requests", std::move(arr)}});
+        });
         server.Get("/metrics", [&](const auto &, auto & res) {
             auto metrics = resources.snapshot();
-            const auto vram = session.gpu_memory_bytes();
-            metrics["gpu"] = {{"name", session.gpu_name()},
-                              {"total_bytes", vram ? json(vram) : json(nullptr)},
-                              {"allocated_bytes", vram ? json(session.vram_mib() * uint64_t(1048576)) : json(nullptr)}};
-            metrics["model"] = opts.model_id;
-            metrics["backend"] = session.backend();
-            const auto speed = session.inference_speed();
-            const auto rates = [](const InferenceRates & sample) {
-                return json{{"prefill", sample.prefill ? json(*sample.prefill) : json(nullptr)},
-                            {"decode", sample.decode ? json(*sample.decode) : json(nullptr)}};
-            };
-            json averages = json::object();
-            for (size_t i = 0; i < speed.windows.size(); ++i) {
-                const auto window = speed.windows[i];
-                auto average = rates(speed.averages[i]);
-                average["requests"] = std::min(window, speed.completed_requests);
-                averages[std::to_string(window)] = std::move(average);
+            std::shared_ptr<ServeSession> session;
+            std::string cur_path;
+            std::string cur_name;
+            std::string tgt_name;
+            std::string sw_err;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex);
+                session = active_session;
+                cur_path = active_model_path;
+                cur_name = active_model_name;
+                tgt_name = switch_target_name;
+                sw_err = switch_error;
             }
-            const char * phase = "idle";
-            if (speed.phase == InferencePhase::prefill) phase = "prefill";
-            if (speed.phase == InferencePhase::decode) phase = "decode";
-            metrics["speed"] = {{"phase", phase}, {"live", rates(speed.live)},
-                                {"averages", std::move(averages)}};
-            metrics["generating"] = speed.phase != InferencePhase::idle;
-            metrics["waiting_requests"] = session.waiting_requests();
+            const bool loaded = static_cast<bool>(session);
+            metrics["model"] = opts.model_id;
+            metrics["loaded"] = loaded;
+            metrics["model_switch"] = {
+                {"switching", switching.load()},
+                {"loaded", loaded},
+                {"active_path", cur_path},
+                {"active_name", cur_name},
+                {"target_name", tgt_name},
+                {"error", sw_err}
+            };
             metrics["uptime_sec"] = std::max<int64_t>(0, std::time(nullptr) - started);
             metrics["auth"] = {{"enabled", auth_enabled}, {"exempt_local", auth_exempt_local}};
-            const auto sm = session.session_metrics();
-            json slots_json = json::array();
-            for (const auto & sl : sm.slots) {
-                slots_json.push_back({{"id", sl.id}, {"tokens", sl.tokens},
-                                      {"checkpoints", sl.checkpoints}, {"active", sl.active}});
-            }
-            metrics["session"] = {
-                {"max_ctx", sm.max_ctx},
-                {"batch", sm.batch},
-                {"mtp_enabled", sm.mtp_enabled},
-                {"cache_slots_total", sm.cache_slots_total},
-                {"cache_slots_used", sm.cache_slots_used},
-                {"active_slot", sm.active_slot},
-                {"active_context_tokens", sm.active_context_tokens},
-                {"active_checkpoints", sm.active_checkpoints},
-                {"vram_cache_slots", sm.vram_cache_slots},
-                {"moe_hits", sm.moe_hits},
-                {"moe_total", sm.moe_total},
-                {"total_requests", sm.total_requests},
-                {"total_prompt_tokens", sm.total_prompt_tokens},
-                {"total_cached_tokens", sm.total_cached_tokens},
-                {"total_completion_tokens", sm.total_completion_tokens},
-                {"slots", std::move(slots_json)}
-            };
             metrics["recent_requests"] = recent_requests_snapshot();
+
+            if (session) {
+                const auto vram = session->gpu_memory_bytes();
+                metrics["gpu"] = {{"name", session->gpu_name()},
+                                  {"total_bytes", vram ? json(vram) : json(nullptr)},
+                                  {"allocated_bytes", vram ? json(session->vram_mib() * uint64_t(1048576)) : json(nullptr)}};
+                metrics["backend"] = session->backend();
+                const auto speed = session->inference_speed();
+                const auto rates = [](const InferenceRates & sample) {
+                    return json{{"prefill", sample.prefill ? json(*sample.prefill) : json(nullptr)},
+                                {"decode", sample.decode ? json(*sample.decode) : json(nullptr)}};
+                };
+                json averages = json::object();
+                for (size_t i = 0; i < speed.windows.size(); ++i) {
+                    const auto window = speed.windows[i];
+                    auto average = rates(speed.averages[i]);
+                    average["requests"] = std::min(window, speed.completed_requests);
+                    averages[std::to_string(window)] = std::move(average);
+                }
+                const char * phase = "idle";
+                if (speed.phase == InferencePhase::prefill) phase = "prefill";
+                if (speed.phase == InferencePhase::decode) phase = "decode";
+                metrics["speed"] = {{"phase", phase}, {"live", rates(speed.live)},
+                                    {"averages", std::move(averages)}};
+                metrics["generating"] = speed.phase != InferencePhase::idle;
+                metrics["waiting_requests"] = session->waiting_requests();
+                const auto sm = session->session_metrics();
+                json slots_json = json::array();
+                for (const auto & sl : sm.slots) {
+                    slots_json.push_back({{"id", sl.id}, {"tokens", sl.tokens},
+                                          {"checkpoints", sl.checkpoints}, {"active", sl.active}});
+                }
+                metrics["session"] = {
+                    {"max_ctx", sm.max_ctx},
+                    {"batch", sm.batch},
+                    {"mtp_enabled", sm.mtp_enabled},
+                    {"cache_slots_total", sm.cache_slots_total},
+                    {"cache_slots_used", sm.cache_slots_used},
+                    {"active_slot", sm.active_slot},
+                    {"active_context_tokens", sm.active_context_tokens},
+                    {"active_checkpoints", sm.active_checkpoints},
+                    {"vram_cache_slots", sm.vram_cache_slots},
+                    {"moe_hits", sm.moe_hits},
+                    {"moe_total", sm.moe_total},
+                    {"total_requests", sm.total_requests},
+                    {"total_prompt_tokens", sm.total_prompt_tokens},
+                    {"total_cached_tokens", sm.total_cached_tokens},
+                    {"total_completion_tokens", sm.total_completion_tokens},
+                    {"slots", std::move(slots_json)}
+                };
+            } else {
+                metrics["gpu"] = {{"name", nullptr}, {"total_bytes", nullptr}, {"allocated_bytes", nullptr}};
+                metrics["backend"] = initial_backend;
+                metrics["speed"] = nullptr;
+                metrics["generating"] = false;
+                metrics["waiting_requests"] = 0;
+                metrics["session"] = json::object();
+            }
             res.set_header("Cache-Control", "no-store");
             reply(res, metrics);
         });
@@ -876,10 +1495,46 @@ int main(int argc, char ** argv) {
             else reply(res, error_body(HttpError(404, "requested model is unavailable", "model_not_found")), 404);
         });
         server.Post("/v1/chat/completions", [&](const auto & req, auto & res) {
+            const auto now = std::time(nullptr);
+            const double req_start_mono = mono_now_s();
+            const auto id = "chatcmpl-" + std::to_string(started) + "-" + std::to_string(++request_id);
+            RequestTrace initial_trace;
+            initial_trace.id = id;
+            initial_trace.path = req.path;
+            initial_trace.state = "queued";
+            initial_trace.started_at = now;
+            initial_trace.started_mono_s = req_start_mono;
+            set_capped(initial_trace.input, initial_trace.input_truncated, req.body);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex);
+                initial_trace.model_name = active_model_name;
+            }
+            trace_create(std::move(initial_trace));
+
             try {
-                auto chat = parse_request(req.body, opts.model_id, opts.inference.max_ctx, session.tokenizer(), marker);
-                // Debug: QWEN4_DUMP_PROMPT=<path> writes the prompt token IDs as CSV for the CLI
-                // (qwen4_engine --tokens-file ... --save-state ...).
+                if (switching.load()) {
+                    throw HttpError(503, "model is currently switching or loading", "model_switching");
+                }
+                auto session_lock = std::make_shared<std::shared_lock<std::shared_mutex>>(session_rw_mutex);
+                std::shared_ptr<ServeSession> session;
+                std::shared_ptr<const ChatMarkers> marker;
+                std::string cur_model_name;
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex);
+                    session = active_session;
+                    marker = active_markers;
+                    cur_model_name = active_model_name;
+                }
+                if (switching.load() || !session || !marker) {
+                    throw HttpError(503, "model is currently unloaded or switching", "model_unavailable");
+                }
+                auto chat = parse_request(req.body, opts.model_id, opts.inference.max_ctx, session->tokenizer(), *marker);
+                trace_update(id, [&](RequestTrace & t) {
+                    t.model_name = cur_model_name;
+                    t.stream = chat.stream;
+                    t.thinking = chat.thinking;
+                    t.prompt_tokens = static_cast<int32_t>(chat.prompt.tokens.size());
+                });
                 if (const char * dump = std::getenv("QWEN4_DUMP_PROMPT")) {
                     if (std::FILE * f = std::fopen(dump, "w")) {
                         for (size_t i = 0; i < chat.prompt.tokens.size(); ++i) {
@@ -888,51 +1543,100 @@ int main(int argc, char ** argv) {
                         std::fclose(f);
                     }
                 }
-                const auto now = std::time(nullptr);
-                const auto id = "chatcmpl-" + std::to_string(started) + "-" + std::to_string(++request_id);
                 json base = {{"id", id}, {"created", now}, {"model", opts.model_id}};
                 if (chat.stream) {
-                    stream_chat(session, marker, std::move(chat), std::move(base), res);
+                    stream_chat(std::move(session), std::move(marker), std::move(session_lock),
+                                std::move(chat), std::move(base), id, req_start_mono, res);
                     return;
                 }
-                ChatOutput output(session.tokenizer(), marker, chat, id);
+                ChatOutput output(session->tokenizer(), *marker, chat, id);
                 using Clock = std::chrono::steady_clock;
                 const auto gen_start = Clock::now();
-                const auto result = session.generate(
-                    chat.prompt, chat.generate, [&](int32_t token) { return output.token(token); },
+                trace_update(id, [&](RequestTrace & t) {
+                    t.state = "generating";
+                    t.queue_s = std::max(0.0, mono_now_s() - req_start_mono);
+                });
+                bool first_tok_seen = false;
+                std::optional<double> first_tok_s;
+                const auto result = session->generate(
+                    chat.prompt, chat.generate, [&](int32_t token) {
+                        if (!first_tok_seen) {
+                            first_tok_seen = true;
+                            first_tok_s = std::max(0.0, mono_now_s() - req_start_mono);
+                            trace_update(id, [&](RequestTrace & t) { t.first_token_s = first_tok_s; });
+                        }
+                        return output.token(token);
+                    },
                     [&] { return !req.is_connection_closed(); });
                 const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - gen_start).count();
-                log_usage(opts.model_id, false, chat.thinking, result,
-                          result.finish == FinishReason::cancelled ? "cancelled"
-                                                                   : finish_reason(result, output),
-                          elapsed_ms, session.inference_speed());
+                const auto speed = session->inference_speed();
+                const auto fin = result.finish == FinishReason::cancelled
+                    ? std::string("cancelled")
+                    : std::string(finish_reason(result, output));
+                log_usage(opts.model_id, false, chat.thinking, result, fin, elapsed_ms, speed);
                 if (result.finish == FinishReason::cancelled) {
+                    trace_update(id, [&](RequestTrace & t) {
+                        t.state = "cancelled";
+                        t.finish = "cancelled";
+                        t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
+                        t.elapsed_ms = elapsed_ms;
+                        t.prompt_tokens = result.prompt_tokens;
+                        t.cached_tokens = result.cached_tokens;
+                        t.completion_tokens = result.completion_tokens;
+                    });
                     res.status = 499;
                     return;
                 }
                 output.finish(result.finish);
-                json message = {{"role", "assistant"}, {"content", std::move(output.content)}};
+                json message = {{"role", "assistant"}, {"content", output.content}};
                 if (!output.tool_calls.empty()) {
                     if (message["content"] == "") message["content"] = nullptr;
                     message["tool_calls"] = output.tool_calls;
                 }
-                if (!output.reasoning.empty()) message["reasoning_content"] = std::move(output.reasoning);
+                if (!output.reasoning.empty()) message["reasoning_content"] = output.reasoning;
                 base["object"] = "chat.completion";
                 base["choices"] = json::array({{
-                    {"index", 0}, {"message", std::move(message)}, {"finish_reason", finish_reason(result, output)}
+                    {"index", 0}, {"message", std::move(message)}, {"finish_reason", fin}
                 }});
                 base["usage"] = usage(result);
-                reply(res, base);
+                const std::string body_str = serialize(base);
+                const auto & last = speed.averages.front();
+                trace_update(id, [&](RequestTrace & t) {
+                    t.state = "completed";
+                    t.finish = fin;
+                    t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
+                    t.first_token_s = first_tok_s;
+                    t.elapsed_ms = elapsed_ms;
+                    t.prefill_tps = last.prefill;
+                    t.decode_tps = last.decode;
+                    t.prompt_tokens = result.prompt_tokens;
+                    t.cached_tokens = result.cached_tokens;
+                    t.completion_tokens = result.completion_tokens;
+                    set_capped(t.output, t.output_truncated, output.content);
+                    set_capped(t.reasoning, t.reasoning_truncated, output.reasoning);
+                    set_capped(t.response, t.response_truncated, body_str);
+                });
+                res.set_content(body_str, "application/json; charset=utf-8");
             } catch (const HttpError & e) {
+                trace_update(id, [&](RequestTrace & t) {
+                    t.state = "error";
+                    t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
+                    t.error_message = e.what();
+                });
                 reply(res, error_body(e), e.status);
             } catch (const std::exception & e) {
                 std::fprintf(stderr, "Inference failed: %s\n", e.what());
+                trace_update(id, [&](RequestTrace & t) {
+                    t.state = "error";
+                    t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
+                    t.error_message = e.what();
+                });
                 reply(res, error_body(HttpError(500, "inference failed", "inference_error")), 500);
             }
         });
         if (!server.bind_to_port(opts.host, opts.port)) throw std::runtime_error("could not bind the HTTP port");
         std::fprintf(stderr, "Qwen4 server listening on %s:%d with model %s (%s, context %d)\n",
-                     opts.host.c_str(), opts.port, opts.model_id.c_str(), session.backend(),
+                     opts.host.c_str(), opts.port, opts.model_id.c_str(), initial_backend.c_str(),
                      opts.inference.max_ctx);
         return server.listen_after_bind() ? 0 : 1;
     } catch (const std::exception & e) {
