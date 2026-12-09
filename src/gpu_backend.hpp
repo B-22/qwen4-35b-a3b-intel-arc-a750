@@ -17,7 +17,7 @@ struct GpuOptions {
     // QSA K/V rows per trunk layer in VRAM, limited by max_ctx and the 32K stage cap.
     // Sparse GPU decode reads the remaining rows from pinned host pages.
     int32_t qsa_ctx = DEFAULT_QSA_CTX;
-    size_t vram_cache_mb = 4480;
+    size_t vram_cache_mb = 6144;
     bool profile = false;
     // Device-timestamp timeline (event profiling on barrier markers, no extra syncs).
     bool trace = false;
@@ -142,6 +142,10 @@ public:
     void reset_state(Qwen4State & host_state);
     Qwen4PrefixState save_prefix(const Qwen4State & host_state);
     void restore_prefix(Qwen4State & host_state, const Qwen4PrefixState & prefix);
+    void save_pooled_k(const Qwen4State & host_state,
+                       std::array<std::vector<uint16_t>, N_QSA_LAYERS> & out);
+    void restore_pooled_k(const Qwen4State & host_state,
+                          const std::array<std::vector<uint16_t>, N_QSA_LAYERS> & in);
     // Debug snapshots of the trunk after a prompt: device recurrent state, pooled indexer keys,
     // raw tail keys, the host KV cache and the expert-cache residency. Loading one replaces
     // the prompt prefill when iterating on decode.

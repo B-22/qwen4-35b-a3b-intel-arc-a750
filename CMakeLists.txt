@@ -92,7 +92,7 @@ if(QWEN4_ENABLE_SYCL)
     add_library(qwen4_gpu OBJECT src/gpu_backend.cpp)
     target_include_directories(qwen4_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_options(qwen4_gpu PRIVATE ${ENGINE_COMPILE_FLAGS} ${SYCL_AOT_COMP_FLAGS})
-    target_link_libraries(qwen4_gpu PUBLIC qwen4_core)
+    target_link_libraries(qwen4_gpu PUBLIC qwen4_core ze_loader)
 
     foreach(QWEN4_APP IN ITEMS qwen4_engine qwen4_server)
         target_compile_definitions(${QWEN4_APP} PRIVATE QWEN4_ENABLE_SYCL)

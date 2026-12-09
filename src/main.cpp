@@ -108,7 +108,7 @@ int main(int argc, char ** argv) {
     std::string save_state_path;
     std::string load_state_path;
     std::string device_mode = "auto";
-    size_t vram_cache_mb = 4480;
+    size_t vram_cache_mb = 6144;
     bool use_profile = false;
     bool use_trace = false;
     std::string routing_dump_path;
