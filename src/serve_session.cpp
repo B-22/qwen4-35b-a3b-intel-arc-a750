@@ -410,11 +410,14 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
                 if (!draft_res_.empty()) {
                     capture.mtp_prev = residuals_.data();
                     capture.mtp_res = draft_res_.data();
+                    capture.mtp_qsa = &s.draft->mutable_qsa_state();
+                    capture.mtp_pos = s.draft->position();
                 }
             }
             forward(next, count, s.state.n_pos + count == size ? logits_.data() : nullptr, capture);
             if (s.draft) {
-                if (capture.mtp_res_filled) s.draft->forward_prefill(draft_res_.data(), count);
+                if (capture.mtp_qsa_filled) s.draft->set_position(s.draft->position() + count);
+                else if (capture.mtp_res_filled) s.draft->forward_prefill(draft_res_.data(), count);
                 else s.draft->forward(next, residuals_.data(), count);
                 std::copy_n(residuals_.data() + static_cast<size_t>(count) * HC_DIM,
                             HC_DIM, residuals_.data());

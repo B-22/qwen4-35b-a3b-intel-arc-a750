@@ -3221,6 +3221,70 @@ inline void launch_deltanet_conv_recurrent_t2(
 // QSA GPU Preparation & Indexer Pool/Scoring Kernels
 // ============================================================================
 
+// MTP prefill helper: RMSNorm + imRoPE on K [n_tokens, N_KV_HEADS * HEAD_DIM] and pack K/V to FP16.
+inline void launch_mtp_kv_rope_fp16(
+        sycl::queue & q,
+        const float * k_raw,
+        const float * v_raw,
+        const float * k_norm_w,
+        uint16_t * k_fp16_out,
+        uint16_t * v_fp16_out,
+        int32_t start_pos,
+        int32_t n_tokens) {
+    constexpr int HEADS_PER_TOK = N_KV_HEADS * 2;
+    const int32_t total_heads = n_tokens * HEADS_PER_TOK;
+    const size_t n_wgs = static_cast<size_t>((total_heads + SGS_PER_WG - 1) / SGS_PER_WG);
+    const float theta_scale = sycl::pow(ROPE_FREQ_BASE, -2.0f / static_cast<float>(ROPE_DIM));
+    q.parallel_for(
+        sycl::nd_range<1>(n_wgs * WG_SIZE, WG_SIZE),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+            auto sg = item.get_sub_group();
+            const int32_t gh = static_cast<int32_t>(item.get_global_id(0)) / SG_SIZE;
+            if (gh >= total_heads) return;
+            const int lid = static_cast<int>(sg.get_local_id()[0]);
+            const int32_t t = gh / HEADS_PER_TOK;
+            const int32_t h = gh % HEADS_PER_TOK;
+            const int32_t pos = start_pos + t;
+            if (h < N_KV_HEADS) {
+                const float * ksrc = k_raw + (static_cast<size_t>(t) * N_KV_HEADS + h) * HEAD_DIM;
+                uint16_t * kdst = k_fp16_out + (static_cast<size_t>(t) * N_KV_HEADS + h) * HEAD_DIM;
+                float v[16];
+                float sq = 0.0f;
+                for (int c = 0; c < 16; ++c) {
+                    const float val = ksrc[c * SG_SIZE + lid];
+                    v[c] = val;
+                    sq = sycl::fma(val, val, sq);
+                }
+                sq = sycl::reduce_over_group(sg, sq, sycl::plus<float>());
+                const float inv = sycl::rsqrt(sq / static_cast<float>(HEAD_DIM) + RMS_EPS);
+                for (int c = 0; c < 16; ++c) {
+                    v[c] = (v[c] * inv) * k_norm_w[c * SG_SIZE + lid];
+                }
+                for (int p_blk = 0; p_blk < 2; ++p_blk) {
+                    const int pair_idx = p_blk * SG_SIZE + lid;
+                    const float theta = static_cast<float>(pos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
+                    const float cs = sycl::cos(theta);
+                    const float sn = sycl::sin(theta);
+                    const float x0 = v[p_blk];
+                    const float x1 = v[p_blk + 2];
+                    v[p_blk]     = x0 * cs - x1 * sn;
+                    v[p_blk + 2] = x0 * sn + x1 * cs;
+                }
+                for (int c = 0; c < 16; ++c) {
+                    kdst[c * SG_SIZE + lid] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(v[c]));
+                }
+            } else {
+                const int32_t vh = h - N_KV_HEADS;
+                const float * vsrc = v_raw + (static_cast<size_t>(t) * N_KV_HEADS + vh) * HEAD_DIM;
+                uint16_t * vdst = v_fp16_out + (static_cast<size_t>(t) * N_KV_HEADS + vh) * HEAD_DIM;
+                for (int c = 0; c < 16; ++c) {
+                    const int d = c * SG_SIZE + lid;
+                    vdst[d] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(vsrc[d]));
+                }
+            }
+        });
+}
+
 inline void launch_qsa_qkv_rope_pack(
         sycl::queue & q,
         const float * q_full,

@@ -1265,8 +1265,9 @@ inline void launch_qsa_host_cache_fill(
             sycl::nd_range<1>(static_cast<size_t>(fill_wgs) * FILL_WG, FILL_WG),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
                 const int32_t pos0 = pos_dev[0];
-                // All committed blocks are still in VRAM stage: skip SLM setup, barriers, and block scans.
-                if (pos0 < kv.stage_rows + IDX_KPOOL) return;
+                // All committed blocks are still in VRAM (stage + grow pages): skip SLM setup, barriers, and block scans.
+                const int32_t vrows = kv.vram_rows_dev ? *kv.vram_rows_dev : kv.stage_rows;
+                if (pos0 < vrows + IDX_KPOOL) return;
                 auto grp = item.get_group();
                 const int wg  = static_cast<int>(item.get_group(0));
                 const int tid = static_cast<int>(item.get_local_id(0));
