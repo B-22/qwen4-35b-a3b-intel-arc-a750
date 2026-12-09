@@ -2696,7 +2696,7 @@ struct Qwen4GpuEngine::Impl {
         d_cpu_moe_out      = uf(u.u_cpu_out);
         d_tok_list         = ui(u.u_tok_list);
         d_slot_list        = ui(u.u_slot_list);
-        d_tok_exp          = uf(u.u_tok_exp);
+        d_tok_exp          = reinterpret_cast<sycl::half *>(base + u.u_tok_exp);
         d_pf_shexp_gate    = uf(u.u_pf_sh_gate);
         d_pf_shexp_up      = uf(u.u_pf_sh_up);
         d_pf_shexp_out     = uf(u.u_pf_sh_out);
@@ -2875,7 +2875,7 @@ struct Qwen4GpuEngine::Impl {
     float *   d_cpu_moe_out      = nullptr;
     int32_t * d_tok_list         = nullptr;
     int32_t * d_slot_list        = nullptr;
-    float *   d_tok_exp          = nullptr;
+    sycl::half * d_tok_exp       = nullptr;
 
     // Strata dynamic cache metadata
     std::vector<SlotMeta> slots;
@@ -4040,12 +4040,13 @@ struct Qwen4GpuEngine::Impl {
                 1024, (UB * N_EXPERTS_USED + gpu::MOE_PREFILL_TM - 1) / gpu::MOE_PREFILL_TM + N_EXPERTS);
 
             size_t u_hc = 0;
-            o.u_pf_hc_xn        = push_u(u_hc, static_cast<size_t>(UB) * HC_DIM * sizeof(float));
+            const size_t hc_elem_b = (!for_decode && !fast_disabled("pfhcf16")) ? sizeof(sycl::half) : sizeof(float);
+            o.u_pf_hc_xn        = push_u(u_hc, static_cast<size_t>(UB) * HC_DIM * hc_elem_b);
             o.u_pf_hc_xn_q8     = push_u(u_hc, static_cast<size_t>(UB) * (HC_DIM / 32) * sizeof(gpu::BlockQ8_1));
             o.u_pf_hc_lo_inj    = push_u(u_hc, static_cast<size_t>(UB) * HC_DOWN_INJ_ROWS * sizeof(float));
             o.u_pf_hc_lo_silu   = push_u(u_hc, static_cast<size_t>(UB) * HC_LOW_RANK * sizeof(float));
             o.u_pf_hc_lo_silu_q8 = push_u(u_hc, static_cast<size_t>(UB) * (HC_LOW_RANK / 32) * sizeof(gpu::BlockQ8_1));
-            o.u_pf_hc_gate      = push_u(u_hc, static_cast<size_t>(UB) * HC_DIM * sizeof(float));
+            o.u_pf_hc_gate      = push_u(u_hc, static_cast<size_t>(UB) * HC_DIM * hc_elem_b);
 
             size_t u_ple = 0;
             const size_t ple_rows = static_cast<size_t>(for_decode ? decode_rows : std::max<int32_t>(decode_rows, std::min<int32_t>(UB, PLE_PF_CHUNK)));
@@ -4067,22 +4068,23 @@ struct Qwen4GpuEngine::Impl {
 
             size_t u_qsa = 0;
             constexpr int32_t QSA_QKV_TOTAL = N_Q_HEADS * HEAD_DIM * 2 + 2 * N_KV_HEADS * HEAD_DIM;
-            o.u_qsa_q        = push_u(u_qsa, static_cast<size_t>(UB) * N_Q_HEADS * HEAD_DIM * sizeof(float));
-            o.u_qsa_gate     = push_u(u_qsa, static_cast<size_t>(UB) * N_Q_HEADS * HEAD_DIM * sizeof(float));
-            o.u_idx_q        = push_u(u_qsa, static_cast<size_t>(UB) * IDX_HEADS * IDX_DIM * sizeof(float));
-            o.u_idx_k_raw    = push_u(u_qsa, static_cast<size_t>(UB) * IDX_DIM * sizeof(float));
+            const size_t qsa_ub = for_decode ? static_cast<size_t>(UB) : std::min<size_t>(static_cast<size_t>(UB), 4096);
+            o.u_qsa_q        = push_u(u_qsa, qsa_ub * N_Q_HEADS * HEAD_DIM * sizeof(float));
+            o.u_qsa_gate     = push_u(u_qsa, qsa_ub * N_Q_HEADS * HEAD_DIM * sizeof(float));
+            o.u_idx_q        = push_u(u_qsa, qsa_ub * IDX_HEADS * IDX_DIM * sizeof(float));
+            o.u_idx_k_raw    = push_u(u_qsa, qsa_ub * IDX_DIM * sizeof(float));
             o.u_idx_qk_raw   = push_u(u_qsa, static_cast<size_t>(IDX_HEADS + 1) * IDX_DIM * sizeof(float));
             const size_t qsa_d2h_bytes = 2 * static_cast<size_t>(N_Q_HEADS) * HEAD_DIM * sizeof(float)
                                        + 2 * static_cast<size_t>(N_KV_HEADS) * HEAD_DIM * sizeof(uint16_t);
             o.u_qsa_d2h_pkg   = push_u(u_qsa, qsa_d2h_bytes);
-            o.u_qsa_k_scratch = push_u(u_qsa, static_cast<size_t>(UB) * N_KV_HEADS * HEAD_DIM * sizeof(uint16_t));
-            o.u_qsa_v_scratch = push_u(u_qsa, static_cast<size_t>(UB) * N_KV_HEADS * HEAD_DIM * sizeof(uint16_t));
+            o.u_qsa_k_scratch = push_u(u_qsa, qsa_ub * N_KV_HEADS * HEAD_DIM * sizeof(uint16_t));
+            o.u_qsa_v_scratch = push_u(u_qsa, qsa_ub * N_KV_HEADS * HEAD_DIM * sizeof(uint16_t));
             size_t u_qsa_p1 = u_qsa, u_qsa_p2 = u_qsa;
-            o.u_qsa_qkv_raw   = push_u(u_qsa_p1, static_cast<size_t>(UB) * QSA_QKV_TOTAL * sizeof(float));
+            o.u_qsa_qkv_raw   = push_u(u_qsa_p1, qsa_ub * QSA_QKV_TOTAL * sizeof(float));
             (void)push_u(u_qsa_p2, static_cast<size_t>(decode_rows) * QSA_QKV_TOTAL * sizeof(float));
             o.u_idx_scores    = push_u(u_qsa_p2, static_cast<size_t>(u_idx_chunk) * max_blocks * sizeof(float));
-            o.u_qsa_kqv_out   = push_u(u_qsa_p2, static_cast<size_t>(UB) * N_Q_HEADS * HEAD_DIM * sizeof(float));
-            o.u_qsa_kqv_q8    = push_u(u_qsa_p2, static_cast<size_t>(UB) * (N_Q_HEADS * HEAD_DIM / 32) * sizeof(gpu::BlockQ8_1));
+            o.u_qsa_kqv_out   = push_u(u_qsa_p2, qsa_ub * N_Q_HEADS * HEAD_DIM * sizeof(float));
+            o.u_qsa_kqv_q8    = push_u(u_qsa_p2, qsa_ub * (N_Q_HEADS * HEAD_DIM / 32) * sizeof(gpu::BlockQ8_1));
             constexpr size_t PF_ROWS = static_cast<size_t>(N_KV_HEADS) * PF_ATTN_SPLITS * GQA_GROUP;
             o.u_pf_sel_pos    = push_u(u_qsa_p2, static_cast<size_t>(u_idx_chunk) * gpu::QSA_SEL_MAX * sizeof(int32_t));
             o.u_pf_sel_blk    = push_u(u_qsa_p2, static_cast<size_t>(u_idx_chunk) * IDX_TOP_BLOCKS * sizeof(int32_t));
@@ -4118,7 +4120,7 @@ struct Qwen4GpuEngine::Impl {
             o.u_pf_sh_up     = push_u(u_moe_p1, static_cast<size_t>(UB) * D_FF_SHEXP * sizeof(float));
             o.u_pf_sh_out    = push_u(u_moe_p1, static_cast<size_t>(UB) * D_MODEL * sizeof(float));
             o.u_pf_sh_hid_q8 = push_u(u_moe_p1, static_cast<size_t>(UB) * (D_FF_SHEXP / 32) * sizeof(gpu::BlockQ8_1));
-            o.u_tok_exp      = push_u(u_moe_p2, static_cast<size_t>(UB) * N_EXPERTS_USED * D_MODEL * sizeof(float));
+            o.u_tok_exp      = push_u(u_moe_p2, static_cast<size_t>(UB) * N_EXPERTS_USED * D_MODEL * sizeof(sycl::half));
             o.u_pf_cpu_out   = o.u_stage_exp[0];
             u_moe = std::max(u_moe_p1, u_moe_p2);
 
@@ -5214,7 +5216,16 @@ struct Qwen4GpuEngine::Impl {
             int32_t start_pos,
             int32_t n_tokens,
             bool verify_pair,
-            const DebugDumpOpts * dbg = nullptr) {
+            const DebugDumpOpts * dbg = nullptr,
+            int32_t tok_off = 0) {
+        static constexpr int32_t QSA_PF_CHUNK = 4096;
+        if (!verify_pair && tok_off == 0 && n_tokens > QSA_PF_CHUNK) {
+            for (int32_t t0 = 0; t0 < n_tokens; t0 += QSA_PF_CHUNK) {
+                const int32_t chunk = std::min<int32_t>(QSA_PF_CHUNK, n_tokens - t0);
+                qsa_layer_gpu(il, host_state, start_pos + t0, chunk, false, dbg, t0);
+            }
+            return;
+        }
         const auto & dl = d_layers[il];
         const int32_t qi = qsa_layer_index(il);
         const bool prof_dec = opts.profile && (n_tokens == 1);
@@ -5381,20 +5392,23 @@ struct Qwen4GpuEngine::Impl {
         constexpr int32_t KV_RAW_ROWS   = N_KV_HEADS * HEAD_DIM;
         constexpr int32_t TOTAL_QKV_ROW = Q_RAW_ROWS + 2 * KV_RAW_ROWS;
 
+        const float * hc_in = d_hc_mixed + static_cast<size_t>(tok_off) * D_MODEL;
+        const gpu::BlockQ8_1 * hc_q8_in = d_hc_mixed_q8 + static_cast<size_t>(tok_off) * (D_MODEL / 32);
+        float * blk_out_dst = d_block_out + static_cast<size_t>(tok_off) * D_MODEL;
         gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
-            q_compute, dl.attn_q, D_MODEL, TOTAL_QKV_ROW, d_hc_mixed_q8, d_qsa_qkv_raw, TOTAL_QKV_ROW, n_tokens, verify_pair);
+            q_compute, dl.attn_q, D_MODEL, TOTAL_QKV_ROW, hc_q8_in, d_qsa_qkv_raw, TOTAL_QKV_ROW, n_tokens, verify_pair);
         if (n_tokens >= 64 && !gpu::xmx_disabled()) {
             gpu::launch_matmul_f32_xmx<GGMLType::BF16>(
                 q_compute, dl.indexer_q_proj, D_MODEL, IDX_HEADS * IDX_DIM,
-                d_hc_mixed, d_idx_q, IDX_HEADS * IDX_DIM, n_tokens);
+                hc_in, d_idx_q, IDX_HEADS * IDX_DIM, n_tokens);
             gpu::launch_matmul_f32_xmx<GGMLType::BF16>(
                 q_compute, dl.indexer_k_proj, D_MODEL, IDX_DIM,
-                d_hc_mixed, d_idx_k_raw, IDX_DIM, n_tokens);
+                hc_in, d_idx_k_raw, IDX_DIM, n_tokens);
         } else {
             gpu::launch_matmul(q_compute, GGMLType::BF16, dl.indexer_q_proj, D_MODEL, IDX_HEADS * IDX_DIM,
-                               d_hc_mixed, D_MODEL, d_idx_q, IDX_HEADS * IDX_DIM, n_tokens);
+                               hc_in, D_MODEL, d_idx_q, IDX_HEADS * IDX_DIM, n_tokens);
             gpu::launch_matmul(q_compute, GGMLType::BF16, dl.indexer_k_proj, D_MODEL, IDX_DIM,
-                               d_hc_mixed, D_MODEL, d_idx_k_raw, IDX_DIM, n_tokens);
+                               hc_in, D_MODEL, d_idx_k_raw, IDX_DIM, n_tokens);
         }
 
         const size_t q_bytes  = static_cast<size_t>(n_tokens) * N_Q_HEADS * HEAD_DIM * sizeof(float);
@@ -5447,7 +5461,7 @@ struct Qwen4GpuEngine::Impl {
                 d_qsa_kqv_out, d_qsa_kqv_q8, start_pos, n_tokens);
             gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
                 q_compute, dl.attn_output, N_Q_HEADS * HEAD_DIM, D_MODEL,
-                d_qsa_kqv_q8, d_block_out, D_MODEL, n_tokens, verify_pair);
+                d_qsa_kqv_q8, blk_out_dst, D_MODEL, n_tokens, verify_pair);
             sycl::event ev_out = q_compute.ext_oneapi_submit_barrier();
             (void)ev_out.get_info<sycl::info::event::command_execution_status>();
 
@@ -5582,7 +5596,7 @@ struct Qwen4GpuEngine::Impl {
                              qi, start_pos, n_tokens, dot / std::sqrt(std::max(na * nb, 1e-300)), md, mr);
             }
             gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
-                q_compute, dl.attn_output, N_Q_HEADS * HEAD_DIM, D_MODEL, d_qsa_kqv_q8, d_block_out, D_MODEL, n_tokens, false);
+                q_compute, dl.attn_output, N_Q_HEADS * HEAD_DIM, D_MODEL, d_qsa_kqv_q8, blk_out_dst, D_MODEL, n_tokens, false);
             if (prof_pf) {
                 q_compute.wait_and_throw();
                 st.prof_pf_qsa_proj_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_a1).count();
@@ -5661,7 +5675,7 @@ struct Qwen4GpuEngine::Impl {
         const size_t kqv_q8_bytes = static_cast<size_t>(n_tokens) * KQV_BLKS * sizeof(gpu::BlockQ8_1);
         q_compute.memcpy(d_qsa_kqv_q8, h_kqv_q8_ptr, kqv_q8_bytes).wait_and_throw();
         gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
-            q_compute, dl.attn_output, N_Q_HEADS * HEAD_DIM, D_MODEL, d_qsa_kqv_q8, d_block_out, D_MODEL, n_tokens, verify_pair);
+            q_compute, dl.attn_output, N_Q_HEADS * HEAD_DIM, D_MODEL, d_qsa_kqv_q8, blk_out_dst, D_MODEL, n_tokens, verify_pair);
         if (prof_pf) {
             q_compute.wait_and_throw();
             st.prof_pf_qsa_proj_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p2).count();

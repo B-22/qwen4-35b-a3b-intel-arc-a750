@@ -141,7 +141,7 @@ inline void launch_moe_pf_gate_up(
 
 // down (Q4_K, D_FF_EXP -> D_MODEL), written to tok_exp[(tok * 8 + slot) * D_MODEL + row].
 // Grid: tiles x D_MODEL / 256 row groups.
-template <int T>
+template <int T, typename OutT = float>
 inline void launch_moe_pf_down(
         sycl::queue & q,
         const PrefillBucketTile * tiles,
@@ -149,7 +149,7 @@ inline void launch_moe_pf_down(
         const int32_t * tok_list,
         const int32_t * slot_list,
         const BlockQ8_1 * hid_q8_all,
-        float * tok_exp) {
+        OutT * tok_exp) {
     if (n_tiles <= 0) return;
     constexpr int WG = MOE_PF_WG;
     constexpr int HB = D_FF_EXP / 32;                      // 16 blocks per hidden row
@@ -244,7 +244,7 @@ inline void launch_moe_pf_down(
                 }
                 #pragma unroll
                 for (int t = 0; t < T; ++t) {
-                    if (t < tile.count) tok_exp[static_cast<size_t>(sdst[t]) * D_MODEL + row] = acc[t];
+                    if (t < tile.count) tok_exp[static_cast<size_t>(sdst[t]) * D_MODEL + row] = static_cast<OutT>(acc[t]);
                 }
             });
     });
@@ -489,7 +489,7 @@ inline void launch_moe_pf_gate_up_xmx_i8(
     });
 }
 
-template <int TM>
+template <int TM, typename OutT = float>
 inline void launch_moe_pf_down_xmx_i8(
         sycl::queue & q,
         const PrefillBucketTile * tiles,
@@ -497,7 +497,7 @@ inline void launch_moe_pf_down_xmx_i8(
         const int32_t * tok_list,
         const int32_t * slot_list,
         const BlockQ8_1 * hid_q8_all,
-        float * tok_exp) {
+        OutT * tok_exp) {
     if (n_tiles <= 0) return;
     namespace jm = sycl::ext::oneapi::experimental::matrix;
     constexpr int T       = 32 * TM;                   // 32 or 64 tokens
@@ -636,8 +636,8 @@ inline void launch_moe_pf_down_xmx_i8(
                         const int t = t_off + e;
                         if (t < tile.count) {
                             const size_t base_out = static_cast<size_t>(sdst[t]) * D_MODEL;
-                            tok_exp[base_out + row0] = acc0[mi][e];
-                            tok_exp[base_out + row1] = acc1[mi][e];
+                            tok_exp[base_out + row0] = static_cast<OutT>(acc0[mi][e]);
+                            tok_exp[base_out + row1] = static_cast<OutT>(acc1[mi][e]);
                         }
                     }
                 }

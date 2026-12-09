@@ -6129,9 +6129,10 @@ inline void launch_moe_single_exp_down_scatter_q8(
     });
 }
 
+template <typename TokExpT = float>
 inline void launch_moe_reduce_slots(
         sycl::queue & q,
-        const float * tok_exp,
+        const TokExpT * tok_exp,
         const float * top_w,
         float * block_out,
         int32_t n_tokens,
@@ -6145,12 +6146,12 @@ inline void launch_moe_reduce_slots(
         const int32_t t = idx / D_MODEL;
         const int32_t d = idx % D_MODEL;
         const float * tw = top_w + static_cast<size_t>(t) * N_EXPERTS_USED;
-        const float * te = tok_exp + static_cast<size_t>(t) * N_EXPERTS_USED * D_MODEL + d;
+        const TokExpT * te = tok_exp + static_cast<size_t>(t) * N_EXPERTS_USED * D_MODEL + d;
         const uint8_t mask = gpu_slot_mask ? gpu_slot_mask[t] : static_cast<uint8_t>(0xFFu);
         float acc = 0.0f;
         for (int k = 0; k < N_EXPERTS_USED; ++k) {
             if (mask & (1u << k)) {
-                acc = sycl::fma(tw[k], te[k * D_MODEL], acc);
+                acc = sycl::fma(tw[k], static_cast<float>(te[k * D_MODEL]), acc);
             }
         }
         if (cpu_accum) {
