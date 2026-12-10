@@ -6226,15 +6226,16 @@ struct Qwen4GpuEngine::Impl {
             }
             if (!uncached_m.empty()) {
                 std::sort(uncached_m.begin(), uncached_m.end(), std::greater<int32_t>());
-                // Empirical cost model (ms) on Arc A750 (PCIe 4.0 x16 + INT8 XMX) vs Ryzen 5 7500F AVX-512:
+                // Empirical cost model (ms) calibrated with PFDBG on Arc A750 + Ryzen 5 7500F AVX-512:
+                // previous 0.025+0.0042*m underestimated CPU cost by ~2.5x, leaving 3.0s cpu_tail on 15K prefill.
                 double t_cpu = 0.0;
-                for (int32_t m : uncached_m) t_cpu += 0.025 + 0.0042 * static_cast<double>(m);
+                for (int32_t m : uncached_m) t_cpu += 0.060 + 0.0105 * static_cast<double>(m);
                 double t_gpu = 0.0;
                 size_t split = 0;
                 while (split < uncached_m.size() && uncached_m[split] >= 16) {
                     const double m = static_cast<double>(uncached_m[split]);
                     const double g_cost = 0.080 + 0.0006 * m;
-                    const double c_cost = 0.025 + 0.0042 * m;
+                    const double c_cost = 0.060 + 0.0105 * m;
                     if (t_gpu + g_cost > t_cpu - c_cost && split > 0) break;
                     t_gpu += g_cost;
                     t_cpu -= c_cost;

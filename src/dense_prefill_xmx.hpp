@@ -32,7 +32,7 @@ inline void decode_sub32(const uint8_t * row_ptr, int32_t kb32, sycl::half (&w)[
     if constexpr (WType == GGMLType::Q8_0) {
         const uint8_t * blk = row_ptr + static_cast<size_t>(kb32) * 36;
         const float d = f16_at(blk);
-        #pragma unroll
+        #pragma unroll 1
         for (int i = 0; i < 8; ++i) {
             const uint32_t q = *reinterpret_cast<const uint32_t *>(blk + 4 + i * 4);
             #pragma unroll
@@ -578,5 +578,6 @@ inline void launch_matmul_f32_xmx(
         xmx_detail::matmul_xmx_impl<WType, 1, 4, 4>(q, w_data, row_bytes, n_in, n_out, nullptr, x, y, y_stride, n_rows);
     }
 }
+
 
 } // namespace qwen4::gpu
