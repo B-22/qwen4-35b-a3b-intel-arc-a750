@@ -60,19 +60,33 @@ public:
         if (best < 0) throw std::runtime_error("the model returned no finite token scores");
         if (options_.temperature == 0.0) return best;
 
-        candidates_.resize(VOCAB_SIZE);
-#pragma omp parallel for schedule(static)
-        for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
-            const double value = adjusted(id);
-            const double weight = std::isfinite(value)
-                ? std::exp((value - maximum) / options_.temperature) : 0.0;
-            candidates_[id] = {weight, id};
-        }
-        const auto positive_end = std::remove_if(candidates_.begin(), candidates_.end(),
-                                                  [](const auto & token) { return token.weight == 0.0; });
-        std::span<WeightedToken> tokens(candidates_.begin(), positive_end);
+        // Threshold filter: exp(-28) = 6.9e-13 (< 1.7e-7 even summed over all 248,320 vocab).
+        // Avoids 248K exp() calls, 4 MB remove_if, and 248K partial_sort per call.
+        const double inv_temp = 1.0 / options_.temperature;
+        const double thresh = maximum - 28.0 * options_.temperature;
+        candidates_.clear();
         double total = 0.0;
-        for (const auto & token : tokens) total += token.weight;
+        if (counts_.empty()) {
+            const float thresh_f = static_cast<float>(thresh);
+            for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
+                const float v = logits[id];
+                if (v >= thresh_f && std::isfinite(v)) {
+                    const double w = std::exp((static_cast<double>(v) - maximum) * inv_temp);
+                    candidates_.push_back({w, id});
+                    total += w;
+                }
+            }
+        } else {
+            for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
+                const double value = adjusted(id);
+                if (value >= thresh && std::isfinite(value)) {
+                    const double w = std::exp((value - maximum) * inv_temp);
+                    candidates_.push_back({w, id});
+                    total += w;
+                }
+            }
+        }
+        std::span<WeightedToken> tokens(candidates_.data(), candidates_.size());
         if (options_.top_p < 1.0) {
             const auto higher = [](const auto & a, const auto & b) {
                 if (a.weight != b.weight) return a.weight > b.weight;
@@ -136,19 +150,33 @@ public:
             support.push_back(best);
             return;
         }
-        candidates_.resize(VOCAB_SIZE);
-#pragma omp parallel for schedule(static)
-        for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
-            const double value = adjusted(id);
-            const double weight = std::isfinite(value)
-                ? std::exp((value - maximum) / options_.temperature) : 0.0;
-            candidates_[id] = {weight, id};
-        }
-        const auto positive_end = std::remove_if(candidates_.begin(), candidates_.end(),
-                                                 [](const auto & token) { return token.weight == 0.0; });
-        std::span<WeightedToken> tokens(candidates_.begin(), positive_end);
+        // Threshold filter: exp(-28) = 6.9e-13 (< 1.7e-7 even summed over all 248,320 vocab).
+        // Avoids 248K exp() calls, 4 MB remove_if, and 248K partial_sort per call.
+        const double inv_temp = 1.0 / options_.temperature;
+        const double thresh = maximum - 28.0 * options_.temperature;
+        candidates_.clear();
         double total = 0.0;
-        for (const auto & token : tokens) total += token.weight;
+        if (counts_.empty()) {
+            const float thresh_f = static_cast<float>(thresh);
+            for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
+                const float v = logits[id];
+                if (v >= thresh_f && std::isfinite(v)) {
+                    const double w = std::exp((static_cast<double>(v) - maximum) * inv_temp);
+                    candidates_.push_back({w, id});
+                    total += w;
+                }
+            }
+        } else {
+            for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
+                const double value = adjusted(id);
+                if (value >= thresh && std::isfinite(value)) {
+                    const double w = std::exp((value - maximum) * inv_temp);
+                    candidates_.push_back({w, id});
+                    total += w;
+                }
+            }
+        }
+        std::span<WeightedToken> tokens(candidates_.data(), candidates_.size());
         if (options_.top_p < 1.0) {
             const auto higher = [](const auto & a, const auto & b) {
                 if (a.weight != b.weight) return a.weight > b.weight;
