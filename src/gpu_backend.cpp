@@ -5220,6 +5220,14 @@ struct Qwen4GpuEngine::Impl {
     void moe_hit_gate_up(const uint8_t * gate_shexp, const uint8_t * up_shexp, const gpu::DeviceHitPlan * plan,
                          const gpu::BlockQ8_1 * x_q8, gpu::BlockQ8_1 * shexp_hidden_q8, gpu::BlockQ8_1 * hit_hidden_q8) {
         if (!fast_disabled("moehit")) {
+            if constexpr (NT == 2) {
+                static const bool no_t2_reuse = std::getenv("QWEN4_NO_MOE_T2_REUSE") != nullptr;
+                if (!no_t2_reuse) {
+                    gpu::moehit::launch_shexp_and_moe_hit_gate_up_q8_t2_reuse(
+                        q_compute, gate_shexp, up_shexp, plan, x_q8, shexp_hidden_q8, hit_hidden_q8);
+                    return;
+                }
+            }
             gpu::moehit::launch_shexp_and_moe_hit_gate_up_q8_t1_fast<NT>(
                 q_compute, gate_shexp, up_shexp, plan, x_q8, shexp_hidden_q8, hit_hidden_q8);
             return;
@@ -5231,6 +5239,14 @@ struct Qwen4GpuEngine::Impl {
     void moe_hit_down(const uint8_t * down_shexp, const gpu::BlockQ8_1 * shexp_hidden_q8, const float * shexp_scale,
                       const gpu::DeviceHitPlan * plan, const gpu::BlockQ8_1 * hit_hidden_q8, float * block_out) {
         if (!fast_disabled("moehit")) {
+            if constexpr (NT == 2) {
+                static const bool no_t2_reuse = std::getenv("QWEN4_NO_MOE_T2_REUSE") != nullptr;
+                if (!no_t2_reuse) {
+                    gpu::moehit::launch_shexp_and_moe_hit_down_q8_t2_reuse(
+                        q_compute, down_shexp, shexp_hidden_q8, shexp_scale, plan, hit_hidden_q8, block_out);
+                    return;
+                }
+            }
             gpu::moehit::launch_shexp_and_moe_hit_down_q8_t1_fast<NT>(
                 q_compute, down_shexp, shexp_hidden_q8, shexp_scale, plan, hit_hidden_q8, block_out);
             return;
