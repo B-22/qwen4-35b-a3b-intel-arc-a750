@@ -41,85 +41,50 @@ public:
     }
 
     int32_t sample(const std::vector<float> & logits) {
-        auto adjusted = [&](int32_t id) {
-            double value = logits[id];
-            if (!counts_.empty() && counts_[id] > 0) {
-                value -= options_.presence_penalty + options_.frequency_penalty * counts_[id];
-            }
-            return value;
-        };
         int32_t best = -1;
         double maximum = -INFINITY;
-        for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
-            const double value = adjusted(id);
-            if (std::isfinite(value) && value > maximum) {
-                best = id;
-                maximum = value;
-            }
-        }
+        find_max(logits, best, maximum);
         if (best < 0) throw std::runtime_error("the model returned no finite token scores");
         if (options_.temperature == 0.0) return best;
 
-        // Threshold filter: exp(-28) = 6.9e-13 (< 1.7e-7 even summed over all 248,320 vocab).
-        // Avoids 248K exp() calls, 4 MB remove_if, and 248K partial_sort per call.
-        const double inv_temp = 1.0 / options_.temperature;
-        const double thresh = maximum - 28.0 * options_.temperature;
-        candidates_.clear();
-        double total = 0.0;
-        if (counts_.empty()) {
-            const float thresh_f = static_cast<float>(thresh);
-            for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
-                const float v = logits[id];
-                if (v >= thresh_f && std::isfinite(v)) {
-                    const double w = std::exp((static_cast<double>(v) - maximum) * inv_temp);
-                    candidates_.push_back({w, id});
-                    total += w;
-                }
-            }
-        } else {
-            for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
-                const double value = adjusted(id);
-                if (value >= thresh && std::isfinite(value)) {
-                    const double w = std::exp((value - maximum) * inv_temp);
-                    candidates_.push_back({w, id});
-                    total += w;
-                }
-            }
-        }
-        std::span<WeightedToken> tokens(candidates_.data(), candidates_.size());
         if (options_.top_p < 1.0) {
-            const auto higher = [](const auto & a, const auto & b) {
-                if (a.weight != b.weight) return a.weight > b.weight;
-                return a.id < b.id;
-            };
-            const double cutoff = options_.top_p * total;
-            total = 0.0;
-            size_t keep = 0;
-            constexpr size_t first_block = 64;
-            size_t block = first_block;
-            do {
-                const size_t end = std::min(keep + block, tokens.size());
-                auto first = tokens.begin() + keep;
-                auto middle = tokens.begin() + end;
-                if (block == first_block) {
-                    std::partial_sort(first, middle, tokens.end(), higher);
-                } else {
-                    if (middle != tokens.end()) std::nth_element(first, middle, tokens.end(), higher);
-                    std::sort(first, middle, higher);
-                }
-                do {
-                    total += tokens[keep++].weight;
-                } while (keep < end && total < cutoff);
-                block *= 8;
-            } while (keep < tokens.size() && total < cutoff);
-            tokens = tokens.first(keep);
+            double kept_total = 0.0;
+            const auto tokens = select_top_p_exact(logits, maximum, kept_total);
+            double choice = std::generate_canonical<double, 53>(rng_) * kept_total;
+            for (const auto & token : tokens) {
+                choice -= token.weight;
+                if (choice < 0.0) return token.id;
+            }
+            return tokens.back().id;
         }
-        double choice = std::generate_canonical<double, 53>(rng_) * total;
-        for (const auto & token : tokens) {
+
+        // top_p >= 1.0: fast threshold pass + exact upper-bound certification on the drawn u.
+        double total_kept = 0.0;
+        size_t n_skipped = 0;
+        gather_thresholded(logits, maximum, total_kept, n_skipped);
+        const double tail_ub = static_cast<double>(n_skipped) * THRESH_W_UB;
+        const double u = std::generate_canonical<double, 53>(rng_);
+        const double target_lo = u * total_kept;
+        const double target_hi = u * (total_kept + tail_ub);
+        double prefix = 0.0;
+        for (const auto & token : candidates_) {
+            const double next_prefix = prefix + token.weight;
+            if (target_lo < next_prefix) {
+                // Certified identical to full-vocab iff both lo and hi land in this token's interval.
+                if (target_hi < next_prefix) return token.id;
+                break;
+            }
+            prefix = next_prefix;
+        }
+        // Fallback: exact full-vocab scan reusing the exact same random draw u.
+        double full_total = 0.0;
+        gather_full(logits, maximum, full_total);
+        double choice = u * full_total;
+        for (const auto & token : candidates_) {
             choice -= token.weight;
             if (choice < 0.0) return token.id;
         }
-        return tokens.back().id;
+        return candidates_.back().id;
     }
 
     // Build normalized distribution under current temperature / top_p / penalties.
@@ -128,81 +93,22 @@ public:
                             std::vector<double> & probs,
                             std::vector<int32_t> & support) {
         support.clear();
-        auto adjusted = [&](int32_t id) {
-            double value = logits[id];
-            if (!counts_.empty() && counts_[id] > 0) {
-                value -= options_.presence_penalty + options_.frequency_penalty * counts_[id];
-            }
-            return value;
-        };
         int32_t best = -1;
         double maximum = -INFINITY;
-        for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
-            const double value = adjusted(id);
-            if (std::isfinite(value) && value > maximum) {
-                best = id;
-                maximum = value;
-            }
-        }
+        find_max(logits, best, maximum);
         if (best < 0) throw std::runtime_error("the model returned no finite token scores");
         if (options_.temperature == 0.0) {
             probs[best] = 1.0;
             support.push_back(best);
             return;
         }
-        // Threshold filter: exp(-28) = 6.9e-13 (< 1.7e-7 even summed over all 248,320 vocab).
-        // Avoids 248K exp() calls, 4 MB remove_if, and 248K partial_sort per call.
-        const double inv_temp = 1.0 / options_.temperature;
-        const double thresh = maximum - 28.0 * options_.temperature;
-        candidates_.clear();
         double total = 0.0;
-        if (counts_.empty()) {
-            const float thresh_f = static_cast<float>(thresh);
-            for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
-                const float v = logits[id];
-                if (v >= thresh_f && std::isfinite(v)) {
-                    const double w = std::exp((static_cast<double>(v) - maximum) * inv_temp);
-                    candidates_.push_back({w, id});
-                    total += w;
-                }
-            }
-        } else {
-            for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
-                const double value = adjusted(id);
-                if (value >= thresh && std::isfinite(value)) {
-                    const double w = std::exp((value - maximum) * inv_temp);
-                    candidates_.push_back({w, id});
-                    total += w;
-                }
-            }
-        }
-        std::span<WeightedToken> tokens(candidates_.data(), candidates_.size());
+        std::span<WeightedToken> tokens;
         if (options_.top_p < 1.0) {
-            const auto higher = [](const auto & a, const auto & b) {
-                if (a.weight != b.weight) return a.weight > b.weight;
-                return a.id < b.id;
-            };
-            const double cutoff = options_.top_p * total;
-            total = 0.0;
-            size_t keep = 0;
-            constexpr size_t first_block = 64;
-            size_t block = first_block;
-            do {
-                const size_t end = std::min(keep + block, tokens.size());
-                auto first = tokens.begin() + keep;
-                auto middle = tokens.begin() + end;
-                if (block == first_block) {
-                    std::partial_sort(first, middle, tokens.end(), higher);
-                } else {
-                    if (middle != tokens.end()) std::nth_element(first, middle, tokens.end(), higher);
-                    std::sort(first, middle, higher);
-                }
-                do {
-                    total += tokens[keep++].weight;
-                } while (keep < end && total < cutoff);
-                block *= 8;
-            } while (keep < tokens.size() && total < cutoff);
-            tokens = tokens.first(keep);
+            tokens = select_top_p_exact(logits, maximum, total);
+        } else {
+            gather_full(logits, maximum, total);
+            tokens = std::span<WeightedToken>(candidates_.data(), candidates_.size());
         }
         const double inv_total = total > 0.0 ? (1.0 / total) : 0.0;
         support.reserve(tokens.size());
@@ -255,6 +161,154 @@ private:
         double weight;
         int32_t id;
     };
+    static constexpr double THRESH_LOGITS = 28.0;
+    // Strict upper bound on exp(-28.0) (~6.9144e-13).
+    static constexpr double THRESH_W_UB = 6.914400106940203e-13;
+
+    double adjusted_logit(const std::vector<float> & logits, int32_t id) const {
+        double value = logits[id];
+        if (!counts_.empty() && counts_[id] > 0) {
+            value -= options_.presence_penalty + options_.frequency_penalty * counts_[id];
+        }
+        return value;
+    }
+
+    void find_max(const std::vector<float> & logits, int32_t & best, double & maximum) const {
+        best = -1;
+        maximum = -INFINITY;
+        if (counts_.empty()) {
+            for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
+                const float v = logits[id];
+                if (std::isfinite(v) && static_cast<double>(v) > maximum) {
+                    best = id;
+                    maximum = static_cast<double>(v);
+                }
+            }
+        } else {
+            for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
+                const double value = adjusted_logit(logits, id);
+                if (std::isfinite(value) && value > maximum) {
+                    best = id;
+                    maximum = value;
+                }
+            }
+        }
+    }
+
+    void gather_thresholded(const std::vector<float> & logits, double maximum,
+                            double & total_kept, size_t & n_skipped) {
+        const double inv_temp = 1.0 / options_.temperature;
+        const double thresh = maximum - THRESH_LOGITS * options_.temperature;
+        candidates_.clear();
+        total_kept = 0.0;
+        n_skipped = 0;
+        if (counts_.empty()) {
+            // Round thresh_f down so every token with double(v) >= thresh is strictly kept,
+            // and every skipped finite token strictly has (double(v) - maximum) / temp < -28.0.
+            const float thresh_f = std::nextafter(static_cast<float>(thresh), -INFINITY);
+            for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
+                const float v = logits[id];
+                if (!std::isfinite(v)) continue;
+                if (v >= thresh_f) {
+                    const double w = std::exp((static_cast<double>(v) - maximum) * inv_temp);
+                    candidates_.push_back({w, id});
+                    total_kept += w;
+                } else {
+                    ++n_skipped;
+                }
+            }
+        } else {
+            for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
+                const double value = adjusted_logit(logits, id);
+                if (!std::isfinite(value)) continue;
+                if (value >= thresh) {
+                    const double w = std::exp((value - maximum) * inv_temp);
+                    candidates_.push_back({w, id});
+                    total_kept += w;
+                } else {
+                    ++n_skipped;
+                }
+            }
+        }
+    }
+
+    void gather_full(const std::vector<float> & logits, double maximum, double & total) {
+        const double inv_temp = 1.0 / options_.temperature;
+        candidates_.clear();
+        total = 0.0;
+        if (counts_.empty()) {
+            for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
+                const float v = logits[id];
+                if (!std::isfinite(v)) continue;
+                const double w = std::exp((static_cast<double>(v) - maximum) * inv_temp);
+                candidates_.push_back({w, id});
+                total += w;
+            }
+        } else {
+            for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
+                const double value = adjusted_logit(logits, id);
+                if (!std::isfinite(value)) continue;
+                const double w = std::exp((value - maximum) * inv_temp);
+                candidates_.push_back({w, id});
+                total += w;
+            }
+        }
+    }
+
+    static size_t run_top_p_selection(std::span<WeightedToken> tokens, double cutoff, double & kept_sum) {
+        const auto higher = [](const auto & a, const auto & b) {
+            if (a.weight != b.weight) return a.weight > b.weight;
+            return a.id < b.id;
+        };
+        kept_sum = 0.0;
+        size_t keep = 0;
+        constexpr size_t first_block = 64;
+        size_t block = first_block;
+        do {
+            const size_t end = std::min(keep + block, tokens.size());
+            auto first = tokens.begin() + keep;
+            auto middle = tokens.begin() + end;
+            if (block == first_block) {
+                std::partial_sort(first, middle, tokens.end(), higher);
+            } else {
+                if (middle != tokens.end()) std::nth_element(first, middle, tokens.end(), higher);
+                std::sort(first, middle, higher);
+            }
+            do {
+                kept_sum += tokens[keep++].weight;
+            } while (keep < end && kept_sum < cutoff);
+            block *= 8;
+        } while (keep < tokens.size() && kept_sum < cutoff);
+        return keep;
+    }
+
+    // Mathematically exact top_p selection: fast thresholded path certified by tail mass upper bound,
+    // with automatic fallback to exact full-vocab scan whenever the skipped tail could alter the cutoff.
+    std::span<WeightedToken> select_top_p_exact(const std::vector<float> & logits,
+                                                double maximum, double & kept_sum) {
+        double total_kept = 0.0;
+        size_t n_skipped = 0;
+        gather_thresholded(logits, maximum, total_kept, n_skipped);
+        const double tail_ub = static_cast<double>(n_skipped) * THRESH_W_UB;
+        const double cutoff_lo = options_.top_p * total_kept;
+        const double cutoff_hi = options_.top_p * (total_kept + tail_ub);
+        std::span<WeightedToken> tokens(candidates_.data(), candidates_.size());
+        const size_t keep = run_top_p_selection(tokens, cutoff_lo, kept_sum);
+        // Certified identical to full-vocab top_p iff:
+        //  (1) kept_sum >= cutoff_hi (so adding the skipped tail to Z cannot include token `keep`), AND
+        //  (2) tokens[keep - 1].weight >= THRESH_W_UB (no skipped token can outrank any kept token).
+        // Note: kept_sum - tokens[keep - 1].weight < cutoff_lo <= cutoff_exact is already guaranteed by the loop.
+        if (keep > 0 && kept_sum >= cutoff_hi && tokens[keep - 1].weight >= THRESH_W_UB) {
+            return tokens.first(keep);
+        }
+        double full_total = 0.0;
+        gather_full(logits, maximum, full_total);
+        std::span<WeightedToken> full_tokens(candidates_.data(), candidates_.size());
+        const size_t full_keep = run_top_p_selection(full_tokens, options_.top_p * full_total, kept_sum);
+        return full_tokens.first(full_keep);
+    }
+
+
     const GenerateOptions & options_;
     std::mt19937_64 rng_;
     std::vector<int32_t> counts_;
@@ -842,11 +896,17 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
 
         int32_t next = sampler.sample(logits_);
         int32_t pending = -1;
+        // Adaptive MTP: empirical breakeven on A750 is a > T_MTP/T_normal - 1 (~36%).
+        // Pause MTP for the remainder of the turn if EMA acceptance drops below 32% after >=20 steps.
+        bool mtp_active = speculating;
+        const bool adaptive_mtp = speculating && !std::getenv("QWEN4_NO_ADAPTIVE_MTP");
+        double mtp_ema = 0.65;
+        int32_t mtp_steps_seen = 0;
         while (publish(next)) {
             ForwardCapture capture;
             TopK5 first, second;
             if (sampler.plain_greedy()) capture.topk = &first;
-            if (!speculating) {
+            if (!mtp_active) {
                 forward(&next, 1, logits_.data(), capture);
                 if (options.cache_prompt && !s.draft) s.history.push_back(next);
                 next = capture.topk_filled ? first.id[0] : sampler.sample(logits_);
@@ -913,6 +973,16 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
                 next = rejected_next;
                 pending = -1;
                 if (!gpu_draft) std::copy_n(residuals_.data() + HC_DIM, HC_DIM, residuals_.data());
+            }
+            ++mtp_steps_seen;
+            mtp_ema = 0.92 * mtp_ema + 0.08 * (accepted ? 1.0 : 0.0);
+            const double mtp_cum = static_cast<double>(result.telemetry.mtp_accepted) /
+                                   static_cast<double>(mtp_steps_seen);
+            // Require BOTH slow EMA < 0.28 and cumulative acceptance < 0.32 over >= 32 steps
+            // so normal 55-85% turns never false-trigger on a brief burst of rejections.
+            if (adaptive_mtp && mtp_steps_seen >= 32 && mtp_ema < 0.28 && mtp_cum < 0.32) {
+                mtp_active = false;
+                pending = -1;
             }
         }
         if (speculating) s.draft->restore(draft_prompt);

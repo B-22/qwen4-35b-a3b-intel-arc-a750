@@ -41,10 +41,13 @@ namespace qwen4::gpu { namespace fast {
 #define GEMVT2_GS_Q8_0_4096 4
 #endif
 #ifndef GEMVT2_GS_Q5_K_2048
-#define GEMVT2_GS_Q5_K_2048 1
+#define GEMVT2_GS_Q5_K_2048 2
 #endif
 #ifndef GEMVT2_GS_Q6_K_2048
 #define GEMVT2_GS_Q6_K_2048 2
+#endif
+#ifndef GEMVT2_GS_Q4_K_2048
+#define GEMVT2_GS_Q4_K_2048 2
 #endif
 #ifndef GEMVT2_WG
 #define GEMVT2_WG 128
@@ -638,6 +641,11 @@ inline void launch_matmul_q8_1_t2_fast(sycl::queue & q, const uint8_t * w, int32
     } else if constexpr (W == GGMLType::Q5_K) {
         switch (n_in) {
             case 2048: launch_gemv_t2<Dec, 2048, GEMVT2_GS_Q5_K_2048, GEMVT2_WG>(q, w, n_out, x_q8, y); return;
+            default: break;
+        }
+    } else if constexpr (W == GGMLType::Q4_K) {
+        switch (n_in) {
+            case 2048: launch_gemv_t2<Dec, 2048, GEMVT2_GS_Q4_K_2048, GEMVT2_WG>(q, w, n_out, x_q8, y); return;
             default: break;
         }
     }
