@@ -4,7 +4,6 @@
 #include "runtime_env.hpp"
 
 #include <algorithm>
-#include <sys/mman.h>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -547,14 +546,6 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
     }
     if (tel) {
         tel->prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - pf_compute_start).count();
-    }
-    if (size - reused >= 2048) {
-        const auto & shards = model_.weights().shards;
-        for (size_t si = 1; si < shards.size(); ++si) {
-            if (shards[si].addr && shards[si].size > 0) {
-                ::madvise(shards[si].addr, shards[si].size, MADV_DONTNEED);
-            }
-        }
     }
     if (effective_cache) {
         s.last_prompt_size = size;
