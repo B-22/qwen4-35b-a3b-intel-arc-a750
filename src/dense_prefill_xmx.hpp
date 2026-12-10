@@ -580,4 +580,153 @@ inline void launch_matmul_f32_xmx(
 }
 
 
+
+// FP16 XMX (8x16x8 DPAS) accelerated QSA Lightning Indexer scoring for prefill.
+// Computes scores_out[t, b] = sum_{h=0..3} max(0, dot(idx_q[t, h], pooled_k[b])) / sqrt(128).
+// Loads pooled_k (already FP16) ONCE per 32x64 tile across all 4 heads (32x less K reads, 64x less Q reads).
+// Total SLM = 16 KB (K) + 8 KB (Q) + 2 KB (C) = 26 KB -> 2 WGs/Xe-core on DG2, zero spills.
+inline void launch_qsa_indexer_score_xmx(
+        sycl::queue & q,
+        const float * idx_q_chunk,
+        const uint16_t * pooled_k,
+        float * scores_out,
+        int32_t n_tok_chunk,
+        int32_t max_nv) {
+    if (n_tok_chunk <= 0 || max_nv <= 0) return;
+    namespace jm = sycl::ext::oneapi::experimental::matrix;
+    constexpr int SG    = 8;
+    constexpr int NSG_M = 2;
+    constexpr int NSG_N = 4;
+    constexpr int TM    = 2;                  // 16 tokens per sub-group
+    constexpr int TN    = 2;                  // 16 blocks per sub-group
+    constexpr int WG    = SG * NSG_M * NSG_N; // 64 work-items
+    constexpr int SG_M  = TM * 8;             // 16
+    constexpr int SG_N  = TN * 8;             // 16
+    constexpr int WG_M  = NSG_M * SG_M;       // 32 tokens/WG
+    constexpr int WG_N  = NSG_N * SG_N;       // 64 blocks/WG
+    constexpr int A_LD  = IDX_DIM;            // 128 halves
+    constexpr int B_LD  = WG_N * 2;           // 128 halves (VNNI-2 packed [k/2][n][2])
+    const float idx_scale = 1.0f / sycl::sqrt(static_cast<float>(IDX_DIM));
+
+    const size_t n_b_wgs = static_cast<size_t>((max_nv + WG_N - 1) / WG_N);
+    const size_t n_t_wgs = static_cast<size_t>((n_tok_chunk + WG_M - 1) / WG_M);
+
+    q.submit([&](sycl::handler & h) {
+        sycl::local_accessor<sycl::half, 1> slm_k(sycl::range<1>(IDX_DIM * WG_N), h);   // 16 KB
+        sycl::local_accessor<sycl::half, 1> slm_q(sycl::range<1>(WG_M * IDX_DIM), h);   // 8 KB
+        sycl::local_accessor<float, 1>      slm_c(sycl::range<1>(NSG_M * NSG_N * 64), h); // 2 KB
+
+        h.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(n_b_wgs, n_t_wgs * WG), sycl::range<2>(1, WG)),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(SG)]] {
+                auto sg = item.get_sub_group();
+                const int tid   = static_cast<int>(item.get_local_id(1));
+                const int sg_id = tid / SG;
+                const int lane  = tid % SG;
+                const int sg_m  = sg_id / NSG_N;
+                const int sg_n  = sg_id % NSG_N;
+                const int32_t b_base = static_cast<int32_t>(item.get_group(0)) * WG_N;
+                const int32_t t_base = static_cast<int32_t>(item.get_group(1)) * WG_M;
+
+                sycl::half * k_slm = slm_k.template get_multi_ptr<sycl::access::decorated::no>().get();
+                sycl::half * q_slm = slm_q.template get_multi_ptr<sycl::access::decorated::no>().get();
+                auto a_mp = slm_q.template get_multi_ptr<sycl::access::decorated::no>();
+                auto b_mp = slm_k.template get_multi_ptr<sycl::access::decorated::no>();
+                auto c_mp = slm_c.template get_multi_ptr<sycl::access::decorated::no>() + sg_id * 64;
+
+                // 1. Load pooled_k (64 blocks x 128 FP16) ONCE into VNNI-2 slm_k
+                {
+                    const int b_l = tid; // 0..63
+                    const int32_t b = sycl::min(b_base + b_l, max_nv - 1);
+                    const sycl::half * pk = reinterpret_cast<const sycl::half *>(pooled_k + static_cast<size_t>(b) * IDX_DIM);
+                    #pragma unroll 1
+                    for (int p = 0; p < IDX_DIM / 2; p += 4) {
+                        const sycl::vec<sycl::half, 8> v = *reinterpret_cast<const sycl::vec<sycl::half, 8> *>(pk + p * 2);
+                        *reinterpret_cast<sycl::vec<sycl::half, 2> *>(k_slm + (p + 0) * B_LD + b_l * 2) = sycl::vec<sycl::half, 2>(v[0], v[1]);
+                        *reinterpret_cast<sycl::vec<sycl::half, 2> *>(k_slm + (p + 1) * B_LD + b_l * 2) = sycl::vec<sycl::half, 2>(v[2], v[3]);
+                        *reinterpret_cast<sycl::vec<sycl::half, 2> *>(k_slm + (p + 2) * B_LD + b_l * 2) = sycl::vec<sycl::half, 2>(v[4], v[5]);
+                        *reinterpret_cast<sycl::vec<sycl::half, 2> *>(k_slm + (p + 3) * B_LD + b_l * 2) = sycl::vec<sycl::half, 2>(v[6], v[7]);
+                    }
+                }
+
+                float score[TM][TN][8] = {};
+                const int q_m   = tid >> 1; // 0..31
+                const int q_hlf = tid & 1;  // 0..1 (64 floats each)
+                const int32_t q_tok = sycl::min(t_base + q_m, n_tok_chunk - 1);
+
+                #pragma unroll 1
+                for (int hd = 0; hd < IDX_HEADS; ++hd) {
+                    // 2. Load idx_q[t, hd, 0..127] -> slm_q as FP16
+                    const float * qsrc = idx_q_chunk + (static_cast<size_t>(q_tok) * IDX_HEADS + hd) * IDX_DIM + q_hlf * 64;
+                    sycl::half * qdst  = q_slm + q_m * A_LD + q_hlf * 64;
+                    #pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        const sycl::float4 f = *reinterpret_cast<const sycl::float4 *>(qsrc + i * 4);
+                        sycl::vec<sycl::half, 4> hv;
+                        hv[0] = static_cast<sycl::half>(f.x());
+                        hv[1] = static_cast<sycl::half>(f.y());
+                        hv[2] = static_cast<sycl::half>(f.z());
+                        hv[3] = static_cast<sycl::half>(f.w());
+                        *reinterpret_cast<sycl::vec<sycl::half, 4> *>(qdst + i * 4) = hv;
+                    }
+                    sycl::group_barrier(item.get_group());
+
+                    jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 8> acc[TM][TN];
+                    #pragma unroll
+                    for (int i = 0; i < TM; ++i)
+                        #pragma unroll
+                        for (int j = 0; j < TN; ++j) jm::joint_matrix_fill(sg, acc[i][j], 0.0f);
+
+                    #pragma unroll 1
+                    for (int kk = 0; kk < IDX_DIM / 16; ++kk) {
+                        jm::joint_matrix<sycl::sub_group, sycl::half, jm::use::b, 16, 8, jm::layout::ext_intel_packed> tb[TN];
+                        #pragma unroll
+                        for (int j = 0; j < TN; ++j)
+                            jm::joint_matrix_load(sg, tb[j], b_mp + (kk * 8) * B_LD + (sg_n * SG_N + j * 8) * 2, B_LD);
+                        #pragma unroll
+                        for (int i = 0; i < TM; ++i) {
+                            jm::joint_matrix<sycl::sub_group, sycl::half, jm::use::a, 8, 16, jm::layout::row_major> ta;
+                            jm::joint_matrix_load(sg, ta, a_mp + (sg_m * SG_M + i * 8) * A_LD + kk * 16, A_LD);
+                            #pragma unroll
+                            for (int j = 0; j < TN; ++j) jm::joint_matrix_mad(sg, acc[i][j], ta, tb[j], acc[i][j]);
+                        }
+                    }
+
+                    #pragma unroll
+                    for (int i = 0; i < TM; ++i) {
+                        #pragma unroll
+                        for (int j = 0; j < TN; ++j) {
+                            jm::joint_matrix_store(sg, acc[i][j], c_mp, 8, jm::layout::row_major);
+                            sycl::group_barrier(sg);
+                            #pragma unroll
+                            for (int e = 0; e < 8; ++e) {
+                                score[i][j][e] += sycl::fmax(c_mp[e * 8 + lane], 0.0f);
+                            }
+                            sycl::group_barrier(sg);
+                        }
+                    }
+                    sycl::group_barrier(item.get_group());
+                }
+
+                #pragma unroll
+                for (int i = 0; i < TM; ++i) {
+                    const int32_t tok0 = t_base + sg_m * SG_M + i * 8;
+                    if (tok0 >= n_tok_chunk) continue;
+                    #pragma unroll
+                    for (int j = 0; j < TN; ++j) {
+                        const int32_t b = b_base + sg_n * SG_N + j * 8 + lane;
+                        if (b >= max_nv) continue;
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const int32_t t = tok0 + e;
+                            if (t < n_tok_chunk) {
+                                scores_out[static_cast<size_t>(t) * max_nv + b] = score[i][j][e] * idx_scale;
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
+
 } // namespace qwen4::gpu

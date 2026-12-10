@@ -2915,6 +2915,7 @@ struct Qwen4GpuEngine::Impl {
     int32_t * d_qsa_vram_rows = nullptr;
     std::vector<uint8_t> h_kv_i8_stage;
     uint8_t * h_kv_i8_row_buf = nullptr; // N_QSA_LAYERS * 2 (tok) * 2 (K+V) * QSA_I8_ROW_BYTES pinned
+    double pf_cpu_cost_scale = 1.0;
     std::string expert_profile_path;
     uint64_t profile_counts[N_LAYERS][N_EXPERTS]{};
     uint64_t profile_last_save_fwd = 0;
@@ -5755,9 +5756,16 @@ struct Qwen4GpuEngine::Impl {
                 const int32_t cnt = std::min(idx_score_chunk, n_tokens - c0);
                 const int32_t max_nv = (start_pos + c0 + cnt) / IDX_KPOOL;
                 if (max_nv > IDX_TOP_BLOCKS) {
-                    gpu::launch_qsa_indexer_score(
-                        q_compute, d_idx_q + static_cast<size_t>(c0) * IDX_HEADS * IDX_DIM,
-                        d_qsa_pooled_k[qi], d_idx_scores, cnt, max_nv);
+                    static const bool no_idx_xmx = std::getenv("QWEN4_NO_IDX_XMX") != nullptr;
+                    if (!no_idx_xmx && cnt >= 16 && max_nv >= 2048 && !gpu::xmx_disabled()) {
+                        gpu::launch_qsa_indexer_score_xmx(
+                            q_compute, d_idx_q + static_cast<size_t>(c0) * IDX_HEADS * IDX_DIM,
+                            d_qsa_pooled_k[qi], d_idx_scores, cnt, max_nv);
+                    } else {
+                        gpu::launch_qsa_indexer_score(
+                            q_compute, d_idx_q + static_cast<size_t>(c0) * IDX_HEADS * IDX_DIM,
+                            d_qsa_pooled_k[qi], d_idx_scores, cnt, max_nv);
+                    }
                 }
                 gpu::launch_qsa_select_blocks_radix<1>(
                     q_compute, d_idx_scores, max_nv, d_pf_sel_blocks, d_pf_sel_pos, d_pf_sel_n,
@@ -6228,14 +6236,15 @@ struct Qwen4GpuEngine::Impl {
                 std::sort(uncached_m.begin(), uncached_m.end(), std::greater<int32_t>());
                 // Empirical cost model (ms) calibrated with PFDBG on Arc A750 + Ryzen 5 7500F AVX-512:
                 // previous 0.025+0.0042*m underestimated CPU cost by ~2.5x, leaving 3.0s cpu_tail on 15K prefill.
+                const double c_scale = pf_cpu_cost_scale;
                 double t_cpu = 0.0;
-                for (int32_t m : uncached_m) t_cpu += 0.060 + 0.0105 * static_cast<double>(m);
+                for (int32_t m : uncached_m) t_cpu += (0.060 + 0.0105 * static_cast<double>(m)) * c_scale;
                 double t_gpu = 0.0;
                 size_t split = 0;
                 while (split < uncached_m.size() && uncached_m[split] >= 16) {
                     const double m = static_cast<double>(uncached_m[split]);
                     const double g_cost = 0.080 + 0.0006 * m;
-                    const double c_cost = 0.060 + 0.0105 * m;
+                    const double c_cost = (0.060 + 0.0105 * m) * c_scale;
                     if (t_gpu + g_cost > t_cpu - c_cost && split > 0) break;
                     t_gpu += g_cost;
                     t_cpu -= c_cost;
@@ -6603,7 +6612,19 @@ struct Qwen4GpuEngine::Impl {
             st.pf_stream_experts += static_cast<uint64_t>(stream_plans.size());
             st.pf_stream_bytes += sb;
             st.h2d_bytes += sb;
-            st.pf_stream_ms += std::chrono::duration<double, std::milli>(tsub1 - tstr0).count();
+            const double sub_ms = std::chrono::duration<double, std::milli>(tsub1 - tstr0).count();
+            st.pf_stream_ms += sub_ms;
+            if (thresh_env <= 0 && n_tokens >= 256 && n_stream > 0 && has_cpu) {
+                static const bool no_auto_split = std::getenv("QWEN4_NO_AUTO_SPLIT") != nullptr;
+                if (!no_auto_split) {
+                    const double cpu_tail_ms = std::chrono::duration<double, std::milli>(tcpu1 - tsub1).count();
+                    if (cpu_tail_ms > 2.0) {
+                        pf_cpu_cost_scale = std::min(2.5, pf_cpu_cost_scale * 1.05);
+                    } else if (cpu_tail_ms < 0.25) {
+                        pf_cpu_cost_scale = std::max(0.4, pf_cpu_cost_scale * 0.97);
+                    }
+                }
+            }
         }
 
         for (size_t b = 0; b < host_busy.size(); ++b) {
