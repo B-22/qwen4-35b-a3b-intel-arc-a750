@@ -955,8 +955,8 @@ struct Qwen4GpuEngine::Impl {
                                 fuse_wait_last ? h_g_spins[N_LAYERS - 1] : nullptr,
                                 fuse_wait_last ? h_g_tmo[N_LAYERS - 1] : nullptr);
             }
-            mm_t1<GGMLType::Q6_K>(
-                d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits);
+            if (lm_head_q4) mm_t1<GGMLType::Q4_K>(d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits);
+            else mm_t1<GGMLType::Q6_K>(d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits);
             // Greedy decoding needs five tokens, not a megabyte of logits.
             gpu::launch_topk5_f32(q_compute, d_logits, VOCAB_SIZE, d_g_topk, G_TOPK_CHUNKS);
             q_compute.memcpy(h_g_topk, d_g_topk, static_cast<size_t>(G_TOPK_CHUNKS) * 5 * sizeof(gpu::TopKEntry));
@@ -1526,7 +1526,7 @@ struct Qwen4GpuEngine::Impl {
                             q_compute, cur_k0, cur_v0, cur_k1, cur_v1,
                             d_qsa_k_stage[qi], d_qsa_v_stage[qi],
                             d_k_step, d_k_step + N_KV_HEADS * HEAD_DIM, d_v_pos, qsa_stage_rows,
-                            d_qsa_k_pages[qi], d_qsa_v_pages[qi], d_qsa_vram_rows, kv_i8_on);
+                            d_qsa_k_pages[qi], d_qsa_v_pages[qi], d_qsa_vram_rows, kv_i8_on, kv_v4_on);
                         if (sparse) {
                             gpu::launch_qsa_indexer_score_t2(
                                 q_compute, d_idx_q, d_qsa_pooled_k[qi], d_qsa_sel_scores,
@@ -1638,7 +1638,8 @@ struct Qwen4GpuEngine::Impl {
                                 fuse_wait_last ? h_v_spins[2 * (N_LAYERS - 1)] : nullptr,
                                 fuse_wait_last ? h_v_tmo[2 * (N_LAYERS - 1)] : nullptr);
             }
-            mm_t2<GGMLType::Q6_K>(d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits);
+            if (lm_head_q4) mm_t2<GGMLType::Q4_K>(d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits);
+            else mm_t2<GGMLType::Q6_K>(d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits);
             gpu::launch_topk5_f32_t2(q_compute, d_logits, VOCAB_SIZE, d_v_topk, G_TOPK_CHUNKS);
             q_compute.memcpy(h_v_topk, d_v_topk, static_cast<size_t>(NT) * G_TOPK_CHUNKS * 5 * sizeof(gpu::TopKEntry));
             if (!qsa_gpu_off()) {
@@ -2641,6 +2642,8 @@ struct Qwen4GpuEngine::Impl {
     int32_t * d_mrope_delta = nullptr;
     std::vector<int32_t> h_mrope_tab;
     size_t d_output_bytes = 0;
+    size_t d_output_alloc_bytes = 0;
+    bool lm_head_q4 = false;
     std::vector<uint8_t> h_output_packed;
     uint8_t * d_decode_union_base = nullptr;
     struct UnionOffsets {
@@ -2725,6 +2728,67 @@ struct Qwen4GpuEngine::Impl {
         d_pf_shexp_out     = uf(u.u_pf_sh_out);
         d_pf_shexp_hidden_q8 = reinterpret_cast<gpu::BlockQ8_1 *>(base + u.u_pf_sh_hid_q8);
         d_pf_cpu_moe_out   = uf(u.u_pf_cpu_out);
+    }
+
+    static uint16_t f32_to_f16_bits(float v) noexcept {
+        const sycl::half h = static_cast<sycl::half>(v);
+        return sycl::bit_cast<uint16_t>(h);
+    }
+
+    static void convert_q6k_to_q4k(const uint8_t * src_q6k, uint8_t * dst_q4k, size_t n_blocks) {
+#pragma omp parallel for schedule(static)
+        for (size_t b = 0; b < n_blocks; ++b) {
+            float vals[256];
+            dequantize_row(GGMLType::Q6_K, src_q6k + b * 210, vals, 256);
+            uint8_t * out = dst_q4k + b * 144;
+            float sc[8], mn[8];
+            float max_sc = 0.0f, max_mn = 0.0f;
+            for (int j = 0; j < 8; ++j) {
+                float lo = vals[j * 32], hi = vals[j * 32];
+                for (int i = 1; i < 32; ++i) {
+                    const float x = vals[j * 32 + i];
+                    if (x < lo) lo = x;
+                    if (x > hi) hi = x;
+                }
+                const float m = lo < 0.0f ? -lo : 0.0f;
+                const float span = hi + m;
+                sc[j] = span / 15.0f;
+                mn[j] = m;
+                if (sc[j] > max_sc) max_sc = sc[j];
+                if (mn[j] > max_mn) max_mn = mn[j];
+            }
+            const float d_f    = max_sc / 63.0f;
+            const float dmin_f = max_mn / 63.0f;
+            const uint16_t d_h    = f32_to_f16_bits(d_f);
+            const uint16_t dmin_h = f32_to_f16_bits(dmin_f);
+            std::memcpy(out + 0, &d_h, 2);
+            std::memcpy(out + 2, &dmin_h, 2);
+            const float d_act    = static_cast<float>(sycl::bit_cast<sycl::half>(d_h));
+            const float dmin_act = static_cast<float>(sycl::bit_cast<sycl::half>(dmin_h));
+            uint8_t qsc[8], qmn[8];
+            for (int j = 0; j < 8; ++j) {
+                qsc[j] = d_act > 0.0f ? static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(sc[j] / d_act)), 0, 63)) : 0;
+                qmn[j] = dmin_act > 0.0f ? static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(mn[j] / dmin_act)), 0, 63)) : 0;
+            }
+            uint8_t * scales = out + 4;
+            for (int j = 0; j < 4; ++j) {
+                scales[j]     = static_cast<uint8_t>((qsc[j] & 63) | ((qsc[j + 4] >> 4) << 6));
+                scales[j + 4] = static_cast<uint8_t>((qmn[j] & 63) | ((qmn[j + 4] >> 4) << 6));
+                scales[j + 8] = static_cast<uint8_t>((qsc[j + 4] & 15) | ((qmn[j + 4] & 15) << 4));
+            }
+            uint8_t * qs = out + 16;
+            for (int c = 0; c < 4; ++c) {
+                const float dl0 = d_act * qsc[2 * c + 0], ml0 = dmin_act * qmn[2 * c + 0];
+                const float dl1 = d_act * qsc[2 * c + 1], ml1 = dmin_act * qmn[2 * c + 1];
+                const float inv0 = dl0 > 0.0f ? (1.0f / dl0) : 0.0f;
+                const float inv1 = dl1 > 0.0f ? (1.0f / dl1) : 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    const int q0 = std::clamp<int>(static_cast<int>(std::lround((vals[(2 * c + 0) * 32 + i] + ml0) * inv0)), 0, 15);
+                    const int q1 = std::clamp<int>(static_cast<int>(std::lround((vals[(2 * c + 1) * 32 + i] + ml1) * inv1)), 0, 15);
+                    qs[c * 32 + i] = static_cast<uint8_t>((q0 & 15) | ((q1 & 15) << 4));
+                }
+            }
+        }
     }
 
     void ensure_output_loaded() {
@@ -2843,6 +2907,7 @@ struct Qwen4GpuEngine::Impl {
     std::array<int32_t, N_QSA_LAYERS> kv_host_valid{};
     std::vector<uint8_t> qsa_page_in_vram;
     bool kv_i8_on = false;
+    bool kv_v4_on = false;
     bool kv_grow_on = false;
     int32_t kv_grow_max_pages = 10;
     int32_t qsa_vram_slabs_used = 0;
@@ -2879,6 +2944,7 @@ struct Qwen4GpuEngine::Impl {
     // Adds the block cache of layer qi to a KV source and returns it.
     gpu::QsaKvSource with_hcache(gpu::QsaKvSource kv, int32_t qi) const {
         kv.i8_pages = kv_i8_on;
+        kv.v4_pages = kv_v4_on;
         kv.vram_rows_dev = d_qsa_vram_rows;
         if (qsa_hc_blocks > 0 && !hcache_off()) {
             kv.cache_k = d_qsa_hc_k[qi];
@@ -3918,8 +3984,33 @@ struct Qwen4GpuEngine::Impl {
             d_output_hc_norm = place_f(w.output_hc_norm);
             d_output_hc_down = place(w.output_hc_down);
             d_output_hc_up   = place(w.output_hc_up);
-            d_output         = place(w.output);
-            d_output_bytes   = gpu::gpu_dense_tensor_bytes(w.output);
+            lm_head_q4 = (w.output.type == GGMLType::Q6_K) && env_int("QWEN4_LM_HEAD_Q4", 0) != 0;
+            if (lm_head_q4) {
+                off = align_up(off, 64);
+                const size_t my_off = off;
+                const size_t n_blks = (static_cast<size_t>(w.output.ne[0]) / 256) * w.output.ne[1] * w.output.ne[2];
+                d_output_bytes = n_blks * 144;
+                d_output_alloc_bytes = std::max<size_t>(d_output_bytes, size_t(316) << 20);
+                off += d_output_alloc_bytes;
+                if (do_upload) {
+                    flush_batch();
+                    h_output_packed.resize(d_output_bytes);
+                    convert_q6k_to_q4k(w.output.data, h_output_packed.data(), n_blks);
+                    size_t done = 0;
+                    while (done < d_output_bytes) {
+                        const size_t cnt = std::min(h_io_bytes, d_output_bytes - done);
+                        std::memcpy(h_io_stage, h_output_packed.data() + done, cnt);
+                        q_compute.memcpy(d_dense + my_off + done, h_io_stage, cnt).wait_and_throw();
+                        done += cnt;
+                    }
+                    batch_d_start = my_off + d_output_alloc_bytes;
+                    d_output = d_dense + my_off;
+                }
+            } else {
+                d_output             = place(w.output);
+                d_output_bytes       = gpu::gpu_dense_tensor_bytes(w.output);
+                d_output_alloc_bytes = d_output_bytes;
+            }
 
             for (int32_t il = 0; il < N_LAYERS; ++il) {
                 const auto & lw = w.layers[il];
@@ -4025,6 +4116,7 @@ struct Qwen4GpuEngine::Impl {
         // Keep a 4K FP16 stage in Pool 2 (80 MiB instead of 480 MiB), and allocate subsequent
         // 4K INT8 pages (42.5 MiB each across 10 layers) on-demand by borrowing from Pool 3 tail.
         kv_i8_on   = std::getenv("QWEN4_NO_KV_I8") == nullptr;
+        kv_v4_on   = kv_i8_on && env_int("QWEN4_KV_V4", 0) != 0;
         kv_grow_on = std::getenv("QWEN4_NO_KV_GROW") == nullptr && C > KV_PAGE_TOKENS;
         kv_grow_max_pages = env_int("QWEN4_KV_GROW_MAX_PAGES", 10);
         qsa_vram_slabs_used = 0;
@@ -4041,10 +4133,12 @@ struct Qwen4GpuEngine::Impl {
         const size_t off_qsa_vram_rows = alloc2(sizeof(int32_t));
         // Rows beyond VRAM pages are read over PCIe. Per-layer block cache shrinks 80->42.5 MiB with INT8.
         qsa_hc_blocks = static_cast<size_t>(C) > qsa_kv_slots ? qsa_hc_blocks_for(C) : 0;
-        const size_t hc_row_bytes = kv_i8_on ? gpu::QSA_I8_ROW_BYTES
-                                             : (static_cast<size_t>(N_KV_HEADS) * HEAD_DIM * sizeof(uint16_t));
-        const size_t hc_bytes = static_cast<size_t>(qsa_hc_blocks) * IDX_KPOOL * hc_row_bytes;
-        const size_t off_qsa_hc = alloc2(static_cast<size_t>(N_QSA_LAYERS) * (2 * hc_bytes + 2 * qsa_hc_blocks * sizeof(int32_t)));
+        const size_t hc_k_row_bytes = kv_i8_on ? gpu::QSA_I8_ROW_BYTES
+                                               : (static_cast<size_t>(N_KV_HEADS) * HEAD_DIM * sizeof(uint16_t));
+        const size_t hc_v_row_bytes = kv_v4_on ? gpu::QSA_V4_ROW_BYTES : hc_k_row_bytes;
+        const size_t hc_k_bytes = static_cast<size_t>(qsa_hc_blocks) * IDX_KPOOL * hc_k_row_bytes;
+        const size_t hc_v_bytes = static_cast<size_t>(qsa_hc_blocks) * IDX_KPOOL * hc_v_row_bytes;
+        const size_t off_qsa_hc = alloc2(static_cast<size_t>(N_QSA_LAYERS) * (hc_k_bytes + hc_v_bytes + 2 * qsa_hc_blocks * sizeof(int32_t)));
         // Partial buffers sized for NT=decode_rows (1 or 2) x QSA_SPLITS_MAX (64) splits.
         const size_t qsa_part_rows   = static_cast<size_t>(decode_rows) * N_KV_HEADS * gpu::QSA_SPLITS_MAX * GQA_GROUP;
         const size_t off_qsa_part_o  = alloc2(qsa_part_rows * HEAD_DIM * sizeof(float));
@@ -4191,8 +4285,8 @@ struct Qwen4GpuEngine::Impl {
 
         const bool no_head_alias = std::getenv("QWEN4_NO_HEAD_ALIAS") != nullptr;
         head_alias_on = !no_head_alias && B > decode_rows &&
-                        d_output_bytes > 0 && prefill_uoff.total_bytes <= d_output_bytes;
-        if (head_alias_on) {
+                        d_output_alloc_bytes > 0 && prefill_uoff.total_bytes <= d_output_alloc_bytes;
+        if (head_alias_on && !lm_head_q4) {
             // Keep a packed Q6_K copy of w.output in host RAM for fast ~18 ms reload after prefill.
             h_output_packed.resize(d_output_bytes);
             if (w.output.type == GGMLType::Q6_K) {
@@ -4250,10 +4344,10 @@ struct Qwen4GpuEngine::Impl {
         qsa_stage_rows = static_cast<int32_t>(qsa_kv_slots);
         if (qsa_hc_blocks > 0) {
             for (int i = 0; i < N_QSA_LAYERS; ++i) {
-                uint8_t * base = d_state_scratch + off_qsa_hc + static_cast<size_t>(i) * (2 * hc_bytes + 2 * qsa_hc_blocks * sizeof(int32_t));
+                uint8_t * base = d_state_scratch + off_qsa_hc + static_cast<size_t>(i) * (hc_k_bytes + hc_v_bytes + 2 * qsa_hc_blocks * sizeof(int32_t));
                 d_qsa_hc_k[i] = reinterpret_cast<uint16_t *>(base);
-                d_qsa_hc_v[i] = reinterpret_cast<uint16_t *>(base + hc_bytes);
-                d_qsa_hc_tags[i] = reinterpret_cast<int32_t *>(base + 2 * hc_bytes);
+                d_qsa_hc_v[i] = reinterpret_cast<uint16_t *>(base + hc_k_bytes);
+                d_qsa_hc_tags[i] = reinterpret_cast<int32_t *>(base + hc_k_bytes + hc_v_bytes);
             }
             qsa_hc_invalidate();
         }
@@ -4825,14 +4919,44 @@ struct Qwen4GpuEngine::Impl {
         }
     }
 
+    static void quantize_kv_row_v4(const uint16_t * src, uint8_t * dst) {
+        for (int h = 0; h < N_KV_HEADS; ++h) {
+            const uint16_t * sh = src + h * HEAD_DIM;
+            uint8_t * dh = dst + h * gpu::QSA_V4_HEAD_BYTES;
+            uint16_t * dsc = reinterpret_cast<uint16_t *>(dh + (HEAD_DIM / 2));
+            for (int g = 0; g < HEAD_DIM / 32; ++g) {
+                float vals[32];
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    const float v = fp16_to_fp32(sh[g * 32 + i]);
+                    vals[i] = v;
+                    const float av = std::fabs(v);
+                    if (av > amax) amax = av;
+                }
+                const float sc = amax > 0.0f ? (amax / 7.0f) : 0.0f;
+                const float inv = sc > 0.0f ? (7.0f / amax) : 0.0f;
+                dsc[g] = fp32_to_fp16(sc);
+                for (int i = 0; i < 16; ++i) {
+                    int q0 = std::clamp<int>(static_cast<int>(std::lrintf(vals[i * 2 + 0] * inv)), -7, 7) + 8;
+                    int q1 = std::clamp<int>(static_cast<int>(std::lrintf(vals[i * 2 + 1] * inv)), -7, 7) + 8;
+                    dh[g * 16 + i] = static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+                }
+            }
+        }
+    }
+
     size_t qsa_page_row_bytes() const {
         return kv_i8_on ? gpu::QSA_I8_ROW_BYTES : (static_cast<size_t>(QSA_KV_ROW) * sizeof(uint16_t));
+    }
+    size_t qsa_page_v_row_bytes() const {
+        return kv_v4_on ? gpu::QSA_V4_ROW_BYTES : qsa_page_row_bytes();
     }
 
     bool qsa_borrow_vram_page(int32_t pg) {
         if (!kv_grow_on || pg < 1 || qsa_vram_slabs_used >= kv_grow_max_pages) return false;
-        const size_t page_bytes = static_cast<size_t>(KV_PAGE_TOKENS) * qsa_page_row_bytes();
-        const size_t slab_bytes = static_cast<size_t>(N_QSA_LAYERS) * 2 * page_bytes;
+        const size_t k_page_bytes = static_cast<size_t>(KV_PAGE_TOKENS) * qsa_page_row_bytes();
+        const size_t v_page_bytes = static_cast<size_t>(KV_PAGE_TOKENS) * qsa_page_v_row_bytes();
+        const size_t slab_bytes = static_cast<size_t>(N_QSA_LAYERS) * (k_page_bytes + v_page_bytes);
         const size_t need_slots = (slab_bytes + EXP_TOTAL_BYTES - 1) / EXP_TOTAL_BYTES;
         if (slots.size() < need_slots + 512) return false;
         const size_t new_n = slots.size() - need_slots;
@@ -4858,8 +4982,8 @@ struct Qwen4GpuEngine::Impl {
         if (clock_hand >= static_cast<int32_t>(new_n)) clock_hand = 0;
 
         for (int32_t q = 0; q < N_QSA_LAYERS; ++q) {
-            auto * kp = reinterpret_cast<uint16_t *>(base + static_cast<size_t>(2 * q) * page_bytes);
-            auto * vp = reinterpret_cast<uint16_t *>(base + static_cast<size_t>(2 * q + 1) * page_bytes);
+            auto * kp = reinterpret_cast<uint16_t *>(base + static_cast<size_t>(q) * (k_page_bytes + v_page_bytes));
+            auto * vp = reinterpret_cast<uint16_t *>(base + static_cast<size_t>(q) * (k_page_bytes + v_page_bytes) + k_page_bytes);
             h_qsa_k_pages[q][pg] = kp;
             h_qsa_v_pages[q][pg] = vp;
             q_compute.memcpy(d_qsa_k_pages[q] + pg, h_qsa_k_pages[q].data() + pg, sizeof(kp));
@@ -4884,9 +5008,10 @@ struct Qwen4GpuEngine::Impl {
         if (pg < 0 || pg >= qsa_max_pages) return false;
         if (h_qsa_k_pages[qi][pg]) return true;
         if (qsa_borrow_vram_page(pg)) return true;
-        const size_t page_bytes = static_cast<size_t>(KV_PAGE_TOKENS) * qsa_page_row_bytes();
-        uint16_t * kp = reinterpret_cast<uint16_t *>(host_new<uint8_t>(page_bytes));
-        uint16_t * vp = reinterpret_cast<uint16_t *>(host_new<uint8_t>(page_bytes));
+        const size_t k_page_bytes = static_cast<size_t>(KV_PAGE_TOKENS) * qsa_page_row_bytes();
+        const size_t v_page_bytes = static_cast<size_t>(KV_PAGE_TOKENS) * qsa_page_v_row_bytes();
+        uint16_t * kp = reinterpret_cast<uint16_t *>(host_new<uint8_t>(k_page_bytes));
+        uint16_t * vp = reinterpret_cast<uint16_t *>(host_new<uint8_t>(v_page_bytes));
         if (!kp || !vp) {
             host_free(kp);
             host_free(vp);
@@ -4904,28 +5029,31 @@ struct Qwen4GpuEngine::Impl {
         const int32_t pg  = pos / KV_PAGE_TOKENS;
         const int32_t off = pos % KV_PAGE_TOKENS;
         if (!qsa_ensure_host_page(qi, pg)) return false;
-        const size_t row_bytes = qsa_page_row_bytes();
-        uint8_t * k_dst = reinterpret_cast<uint8_t *>(h_qsa_k_pages[qi][pg]) + static_cast<size_t>(off) * row_bytes;
-        uint8_t * v_dst = reinterpret_cast<uint8_t *>(h_qsa_v_pages[qi][pg]) + static_cast<size_t>(off) * row_bytes;
+        const size_t k_rb = qsa_page_row_bytes();
+        const size_t v_rb = qsa_page_v_row_bytes();
+        uint8_t * k_dst = reinterpret_cast<uint8_t *>(h_qsa_k_pages[qi][pg]) + static_cast<size_t>(off) * k_rb;
+        uint8_t * v_dst = reinterpret_cast<uint8_t *>(h_qsa_v_pages[qi][pg]) + static_cast<size_t>(off) * v_rb;
         if (qsa_page_in_vram[pg]) {
             if (kv_i8_on && h_kv_i8_row_buf) {
                 const size_t slot_idx = static_cast<size_t>(qi) * 4 + static_cast<size_t>(pos & 1) * 2;
                 uint8_t * kbuf = h_kv_i8_row_buf + (slot_idx + 0) * gpu::QSA_I8_ROW_BYTES;
                 uint8_t * vbuf = h_kv_i8_row_buf + (slot_idx + 1) * gpu::QSA_I8_ROW_BYTES;
                 quantize_kv_row_i8(k_src, kbuf);
-                quantize_kv_row_i8(v_src, vbuf);
-                q_compute.memcpy(k_dst, kbuf, row_bytes);
-                q_compute.memcpy(v_dst, vbuf, row_bytes);
+                if (kv_v4_on) quantize_kv_row_v4(v_src, vbuf);
+                else quantize_kv_row_i8(v_src, vbuf);
+                q_compute.memcpy(k_dst, kbuf, k_rb);
+                q_compute.memcpy(v_dst, vbuf, v_rb);
             } else {
-                q_compute.memcpy(k_dst, k_src, row_bytes);
-                q_compute.memcpy(v_dst, v_src, row_bytes);
+                q_compute.memcpy(k_dst, k_src, k_rb);
+                q_compute.memcpy(v_dst, v_src, v_rb);
             }
         } else if (kv_i8_on) {
             quantize_kv_row_i8(k_src, k_dst);
-            quantize_kv_row_i8(v_src, v_dst);
+            if (kv_v4_on) quantize_kv_row_v4(v_src, v_dst);
+            else quantize_kv_row_i8(v_src, v_dst);
         } else {
-            std::memcpy(k_dst, k_src, row_bytes);
-            std::memcpy(v_dst, v_src, row_bytes);
+            std::memcpy(k_dst, k_src, k_rb);
+            std::memcpy(v_dst, v_src, v_rb);
         }
         if (kv_host_valid[qi] < pos + 1) kv_host_valid[qi] = pos + 1;
         return true;
@@ -4956,43 +5084,47 @@ struct Qwen4GpuEngine::Impl {
         if (!qsa_stage_sync(host_state, qi, stage_need)) return false;
         int32_t from = std::max(qsa_stage_rows, kv_host_valid[qi]);
         if (from >= need) return true;
-        const size_t row_bytes = qsa_page_row_bytes();
+        const size_t k_rb = qsa_page_row_bytes();
+        const size_t v_rb = qsa_page_v_row_bytes();
         bool wrote_host = false;
         while (from < need) {
             const int32_t pg = from / KV_PAGE_TOKENS;
             const int32_t within = from % KV_PAGE_TOKENS;
             const int32_t count = std::min(need - from, KV_PAGE_TOKENS - within);
             if (!qsa_ensure_host_page(qi, pg)) return false;
-            uint8_t * k_dst = reinterpret_cast<uint8_t *>(h_qsa_k_pages[qi][pg]) + static_cast<size_t>(within) * row_bytes;
-            uint8_t * v_dst = reinterpret_cast<uint8_t *>(h_qsa_v_pages[qi][pg]) + static_cast<size_t>(within) * row_bytes;
-            const size_t chunk_bytes = static_cast<size_t>(count) * row_bytes;
+            uint8_t * k_dst = reinterpret_cast<uint8_t *>(h_qsa_k_pages[qi][pg]) + static_cast<size_t>(within) * k_rb;
+            uint8_t * v_dst = reinterpret_cast<uint8_t *>(h_qsa_v_pages[qi][pg]) + static_cast<size_t>(within) * v_rb;
+            const size_t k_chunk = static_cast<size_t>(count) * k_rb;
+            const size_t v_chunk = static_cast<size_t>(count) * v_rb;
             if (qsa_page_in_vram[pg]) {
                 if (kv_i8_on) {
-                    h_kv_i8_stage.resize(2 * chunk_bytes);
+                    h_kv_i8_stage.resize(k_chunk + v_chunk);
                     uint8_t * ks = h_kv_i8_stage.data();
-                    uint8_t * vs = ks + chunk_bytes;
+                    uint8_t * vs = ks + k_chunk;
                     #pragma omp parallel for schedule(static) if(count >= 64)
                     for (int32_t i = 0; i < count; ++i) {
-                        quantize_kv_row_i8(host_state.qsa[qi].k_slot(from + i), ks + static_cast<size_t>(i) * row_bytes);
-                        quantize_kv_row_i8(host_state.qsa[qi].v_slot(from + i), vs + static_cast<size_t>(i) * row_bytes);
+                        quantize_kv_row_i8(host_state.qsa[qi].k_slot(from + i), ks + static_cast<size_t>(i) * k_rb);
+                        if (kv_v4_on) quantize_kv_row_v4(host_state.qsa[qi].v_slot(from + i), vs + static_cast<size_t>(i) * v_rb);
+                        else quantize_kv_row_i8(host_state.qsa[qi].v_slot(from + i), vs + static_cast<size_t>(i) * v_rb);
                     }
-                    q_compute.memcpy(k_dst, ks, chunk_bytes);
-                    q_compute.memcpy(v_dst, vs, chunk_bytes).wait_and_throw();
+                    q_compute.memcpy(k_dst, ks, k_chunk);
+                    q_compute.memcpy(v_dst, vs, v_chunk).wait_and_throw();
                 } else {
-                    q_compute.memcpy(k_dst, host_state.qsa[qi].k_slot(from), chunk_bytes);
-                    q_compute.memcpy(v_dst, host_state.qsa[qi].v_slot(from), chunk_bytes).wait_and_throw();
+                    q_compute.memcpy(k_dst, host_state.qsa[qi].k_slot(from), k_chunk);
+                    q_compute.memcpy(v_dst, host_state.qsa[qi].v_slot(from), v_chunk).wait_and_throw();
                 }
             } else {
                 wrote_host = true;
                 if (kv_i8_on) {
                     #pragma omp parallel for schedule(static) if(count >= 64)
                     for (int32_t i = 0; i < count; ++i) {
-                        quantize_kv_row_i8(host_state.qsa[qi].k_slot(from + i), k_dst + static_cast<size_t>(i) * row_bytes);
-                        quantize_kv_row_i8(host_state.qsa[qi].v_slot(from + i), v_dst + static_cast<size_t>(i) * row_bytes);
+                        quantize_kv_row_i8(host_state.qsa[qi].k_slot(from + i), k_dst + static_cast<size_t>(i) * k_rb);
+                        if (kv_v4_on) quantize_kv_row_v4(host_state.qsa[qi].v_slot(from + i), v_dst + static_cast<size_t>(i) * v_rb);
+                        else quantize_kv_row_i8(host_state.qsa[qi].v_slot(from + i), v_dst + static_cast<size_t>(i) * v_rb);
                     }
                 } else {
-                    std::memcpy(k_dst, host_state.qsa[qi].k_slot(from), chunk_bytes);
-                    std::memcpy(v_dst, host_state.qsa[qi].v_slot(from), chunk_bytes);
+                    std::memcpy(k_dst, host_state.qsa[qi].k_slot(from), k_chunk);
+                    std::memcpy(v_dst, host_state.qsa[qi].v_slot(from), v_chunk);
                 }
             }
             from += count;
@@ -5600,6 +5732,7 @@ struct Qwen4GpuEngine::Impl {
             kv.stage_rows = qsa_stage_rows;
             kv.k_pages = d_qsa_k_pages[qi]; kv.v_pages = d_qsa_v_pages[qi];
             kv.i8_pages = kv_i8_on;
+        kv.v4_pages = kv_v4_on;
             kv.vram_rows_dev = d_qsa_vram_rows;
             constexpr size_t QROW = static_cast<size_t>(N_Q_HEADS) * HEAD_DIM;
             for (int32_t c0 = 0; c0 < n_tokens; c0 += idx_score_chunk) {
@@ -6885,8 +7018,8 @@ struct Qwen4GpuEngine::Impl {
                 dump_gpu_f32_tensor(q_compute, h_io_stage, h_io_bytes, dbg, "result_norm",
                                     d_hc_mixed, D_MODEL, n_tokens, 1);
             }
-            gpu::launch_matmul_q8_1_batch<GGMLType::Q6_K>(
-                q_compute, d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits, VOCAB_SIZE, n_tokens, true);
+            if (lm_head_q4) gpu::launch_matmul_q8_1_batch<GGMLType::Q4_K>(q_compute, d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits, VOCAB_SIZE, n_tokens, true);
+            else gpu::launch_matmul_q8_1_batch<GGMLType::Q6_K>(q_compute, d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits, VOCAB_SIZE, n_tokens, true);
             if (has_dbg) {
                 dump_gpu_f32_tensor(q_compute, h_io_stage, h_io_bytes, dbg, "result_output",
                                     d_logits, VOCAB_SIZE, n_tokens, 1);
@@ -6950,8 +7083,8 @@ struct Qwen4GpuEngine::Impl {
                 ensure_output_loaded();
             }
             const auto tl0 = std::chrono::steady_clock::now();
-            mm_t1<GGMLType::Q6_K>(
-                d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits);
+            if (lm_head_q4) mm_t1<GGMLType::Q4_K>(d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits);
+            else mm_t1<GGMLType::Q6_K>(d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits);
             if (has_dbg) {
                 dump_gpu_f32_tensor(q_compute, h_io_stage, h_io_bytes, dbg, "result_output", d_logits, VOCAB_SIZE, 1, 1);
             }
@@ -7992,7 +8125,8 @@ struct Qwen4GpuEngine::Impl {
             gpu::mtp::launch_mtp_hc_down_q5_k(
                 q_compute, md.head_down, HC_LOW_RANK, d_mtp_xn, d_mtp_lo, nullptr, false);
             gpu::mtp::launch_mtp_hc_up_mix_q5_k(q_compute, md.head_up, d_mtp_lo, d_mtp_xn, mixed, mixed_q8);
-            mm_t1<GGMLType::Q6_K>(d_output, D_MODEL, VOCAB_SIZE, mixed_q8, d_logits);
+            if (lm_head_q4) mm_t1<GGMLType::Q4_K>(d_output, D_MODEL, VOCAB_SIZE, mixed_q8, d_logits);
+            else mm_t1<GGMLType::Q6_K>(d_output, D_MODEL, VOCAB_SIZE, mixed_q8, d_logits);
             gpu::mtp::launch_mtp_argmax(q_compute, d_logits, d_mtp_argmax);
             q_compute.memcpy(h_mtp_argmax, d_mtp_argmax, gpu::mtp::ARGMAX_CHUNKS * sizeof(gpu::TopKEntry));
             if (sparse) {

@@ -152,7 +152,7 @@ void RequestStore::flush_batch(std::vector<PendingItem> & batch) {
         const auto tmp = dp.string() + ".tmp";
         size_t written_bytes = 0;
         {
-            std::string serialized = item.detail.dump();
+            std::string serialized = item.detail.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
             written_bytes = serialized.size();
             std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
             if (out) {
@@ -164,7 +164,7 @@ void RequestStore::flush_batch(std::vector<PendingItem> & batch) {
         fs::rename(tmp, dp, ec);
 
         if (idx_out) {
-            idx_out << item.summary.dump() << '\n';
+            idx_out << item.summary.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
         }
         // Replace existing entry with same id if present, otherwise push front.
         auto it = std::find_if(index_.begin(), index_.end(), [&](const IndexEntry & e) {
@@ -216,7 +216,7 @@ void RequestStore::rewrite_index_locked() {
         if (!out) return;
         // Write oldest first so subsequent appends remain chronological
         for (auto it = index_.rbegin(); it != index_.rend(); ++it) {
-            out << it->summary.dump() << '\n';
+            out << it->summary.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
         }
         out.flush();
     }

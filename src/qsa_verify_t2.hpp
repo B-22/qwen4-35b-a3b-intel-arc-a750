@@ -46,10 +46,13 @@ inline void launch_qsa_kv_fanout_t2(
         const uint16_t * const * k_pages = nullptr,
         const uint16_t * const * v_pages = nullptr,
         const int32_t * vram_rows_dev = nullptr,
-        bool i8_pages = false) {
+        bool i8_pages = false,
+        bool v4_pages = false) {
     constexpr int ROW = N_KV_HEADS * HEAD_DIM; // 512 halves = 1024 B
-    constexpr int I8_HEAD_BYTES = HEAD_DIM + (HEAD_DIM / 32) * 2; // 272 B
-    constexpr int I8_ROW_BYTES  = N_KV_HEADS * I8_HEAD_BYTES;     // 544 B
+    constexpr int I8_HEAD_BYTES = HEAD_DIM + (HEAD_DIM / 32) * 2;       // 272 B
+    constexpr int I8_ROW_BYTES  = N_KV_HEADS * I8_HEAD_BYTES;           // 544 B
+    constexpr int V4_HEAD_BYTES = (HEAD_DIM / 2) + (HEAD_DIM / 32) * 2; // 144 B
+    constexpr int V4_ROW_BYTES  = N_KV_HEADS * V4_HEAD_BYTES;           // 288 B
     q.parallel_for(
         sycl::nd_range<1>(2 * WG_SIZE, WG_SIZE),
         [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
@@ -101,9 +104,27 @@ inline void launch_qsa_kv_fanout_t2(
                                     sycl::bit_cast<uint16_t>(static_cast<sycl::half>(sc));
                             }
                         };
+                        auto quant_v4 = [&](const uint16_t * src_row, uint8_t * page_base, int h) {
+                            const uint16_t * sh = src_row + h * HEAD_DIM + g * 32;
+                            const float v0 = static_cast<float>(sycl::bit_cast<sycl::half>(sh[lid * 2 + 0]));
+                            const float v1 = static_cast<float>(sycl::bit_cast<sycl::half>(sh[lid * 2 + 1]));
+                            const float amax = sycl::reduce_over_group(
+                                sg, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)), sycl::maximum<float>());
+                            const float sc  = amax > 0.0f ? (amax / 7.0f) : 0.0f;
+                            const float inv = sc > 0.0f ? (7.0f / amax) : 0.0f;
+                            uint8_t * dh = page_base + static_cast<size_t>(off) * V4_ROW_BYTES + h * V4_HEAD_BYTES;
+                            const int q0 = sycl::clamp(static_cast<int>(sycl::rint(v0 * inv)), -7, 7) + 8;
+                            const int q1 = sycl::clamp(static_cast<int>(sycl::rint(v1 * inv)), -7, 7) + 8;
+                            dh[g * 16 + lid] = static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+                            if (lid == 0) {
+                                reinterpret_cast<uint16_t *>(dh + (HEAD_DIM / 2))[g] =
+                                    sycl::bit_cast<uint16_t>(static_cast<sycl::half>(sc));
+                            }
+                        };
                         for (int h = 0; h < N_KV_HEADS; ++h) {
                             quant_one(ks, kp, h);
-                            quant_one(vs, vp, h);
+                            if (v4_pages) quant_v4(vs, vp, h);
+                            else quant_one(vs, vp, h);
                         }
                     } else {
                         uint16_t * kd = reinterpret_cast<uint16_t *>(kp) + static_cast<size_t>(off) * ROW;
