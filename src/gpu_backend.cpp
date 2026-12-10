@@ -5749,8 +5749,12 @@ struct Qwen4GpuEngine::Impl {
             kv.stage_rows = qsa_stage_rows;
             kv.k_pages = d_qsa_k_pages[qi]; kv.v_pages = d_qsa_v_pages[qi];
             kv.i8_pages = kv_i8_on;
-        kv.v4_pages = kv_v4_on;
+            kv.v4_pages = kv_v4_on;
             kv.vram_rows_dev = d_qsa_vram_rows;
+            static const bool pf_hcache_on = std::getenv("QWEN4_NO_PF_HCACHE") == nullptr;
+            if (pf_hcache_on && qsa_hc_blocks > 0 && !hcache_off()) {
+                kv = with_hcache(kv, qi);
+            }
             constexpr size_t QROW = static_cast<size_t>(N_Q_HEADS) * HEAD_DIM;
             for (int32_t c0 = 0; c0 < n_tokens; c0 += idx_score_chunk) {
                 const int32_t cnt = std::min(idx_score_chunk, n_tokens - c0);
@@ -5770,6 +5774,11 @@ struct Qwen4GpuEngine::Impl {
                 gpu::launch_qsa_select_blocks_radix<1>(
                     q_compute, d_idx_scores, max_nv, d_pf_sel_blocks, d_pf_sel_pos, d_pf_sel_n,
                     start_pos + c0, nullptr, cnt);
+                if (kv.cache_blocks > 0) {
+                    gpu::launch_qsa_host_cache_fill_pf(
+                        q_compute, d_pf_sel_blocks, cnt, start_pos + c0, kv,
+                        d_qsa_hc_k[qi], d_qsa_hc_v[qi], d_qsa_hc_tags[qi]);
+                }
                 gpu::launch_qsa_attn_sel_v3<0, PF_ATTN_SPLITS, gpu::QSA_SPARSE_TILE>(
                     q_compute, d_qsa_q + static_cast<size_t>(c0) * QROW, nullptr, kv,
                     d_pf_sel_pos, d_pf_sel_n, d_pf_part_o, d_pf_part_ml, cnt);

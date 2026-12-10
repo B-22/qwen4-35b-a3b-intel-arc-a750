@@ -1381,4 +1381,134 @@ inline void launch_qsa_host_cache_fill(
     });
 }
 
+
+// Prefill sibling of launch_qsa_host_cache_fill: samples up to 4 evenly-spaced tokens in a
+// prefill idx_score_chunk (cnt <= 128) and pulls their selected host-page KV blocks into the
+// already-allocated VRAM hcache ONCE over PCIe before all cnt tokens run launch_qsa_attn_sel_v3.
+// Eliminates redundant PCIe reads across consecutive prefill tokens beyond the VRAM KV window
+// and leaves hcache prewarmed for the first decode step. Bit-exact with direct host-page reads.
+inline void launch_qsa_host_cache_fill_pf(
+        sycl::queue & q,
+        const int32_t * sel_blocks, // [cnt][IDX_TOP_BLOCKS]
+        int32_t cnt,
+        int32_t pos_base,
+        QsaKvSource kv,
+        uint16_t * cache_k,
+        uint16_t * cache_v,
+        int32_t * cache_tags) {
+    if (cnt <= 0) return;
+    constexpr int MAX_FILL_WGS = 64;
+    constexpr int FILL_WG = 128;
+    constexpr int WAYS = QSA_HCACHE_WAYS;
+    constexpr int WANT = 2 * QSA_HCACHE_WAYS;
+    const int32_t n_sets = kv.cache_blocks / WAYS;
+    if (n_sets <= 0) return;
+    const int32_t n_samp = std::min<int32_t>(cnt, 4);
+    const int32_t n_ent  = n_samp * IDX_TOP_BLOCKS;
+    const int32_t fill_wgs = std::min<int32_t>(n_sets, MAX_FILL_WGS);
+    const int32_t wg_mask = fill_wgs - 1;
+    const int32_t local_sets = (n_sets + fill_wgs - 1) / fill_wgs;
+    using LocalInt = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                      sycl::access::address_space::local_space>;
+    q.submit([&](sycl::handler & h) {
+        sycl::local_accessor<int32_t, 1> slm_cnt(sycl::range<1>(local_sets), h);
+        sycl::local_accessor<int32_t, 1> slm_want(sycl::range<1>(local_sets * WANT), h);
+        sycl::local_accessor<int32_t, 1> slm_jobs(sycl::range<1>(2 * local_sets * WAYS + 1), h);
+        h.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(fill_wgs) * FILL_WG, FILL_WG),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+                const int32_t pos_hi = pos_base + cnt - 1;
+                const int32_t vrows = kv.vram_rows_dev ? *kv.vram_rows_dev : kv.stage_rows;
+                if (pos_hi < vrows + IDX_KPOOL) return;
+                auto grp = item.get_group();
+                const int wg  = static_cast<int>(item.get_group(0));
+                const int tid = static_cast<int>(item.get_local_id(0));
+                int32_t * cnt_s = slm_cnt.template get_multi_ptr<sycl::access::decorated::no>().get();
+                int32_t * want  = slm_want.template get_multi_ptr<sycl::access::decorated::no>().get();
+                int32_t * jobs  = slm_jobs.template get_multi_ptr<sycl::access::decorated::no>().get();
+                const int32_t set_mask = n_sets - 1;
+                for (int i = tid; i < local_sets; i += FILL_WG) cnt_s[i] = 0;
+                if (tid == 0) jobs[2 * local_sets * WAYS] = 0;
+                sycl::group_barrier(grp);
+                for (int i = tid; i < n_ent; i += FILL_WG) {
+                    const int s_idx = i / IDX_TOP_BLOCKS;
+                    const int k_idx = i % IDX_TOP_BLOCKS;
+                    const int32_t t = (n_samp <= 1) ? 0 : (s_idx * (cnt - 1)) / (n_samp - 1);
+                    const int32_t pos_t = pos_base + t;
+                    if ((pos_t + 1) / IDX_KPOOL <= IDX_TOP_BLOCKS) continue;
+                    const int32_t b = sel_blocks[static_cast<size_t>(t) * IDX_TOP_BLOCKS + k_idx];
+                    const int32_t first = b * IDX_KPOOL;
+                    if (first < vrows || first + IDX_KPOOL > pos_t) continue;
+                    const int32_t set = b & set_mask;
+                    if ((set & wg_mask) != wg) continue;
+                    const int32_t ls = set / fill_wgs;
+                    const int32_t k = LocalInt(cnt_s[ls]).fetch_add(1);
+                    if (k < WANT) want[ls * WANT + k] = b;
+                }
+                sycl::group_barrier(grp);
+                for (int32_t ls = tid; ls < local_sets; ls += FILL_WG) {
+                    const int32_t set = ls * fill_wgs + wg;
+                    if (set >= n_sets) continue;
+                    const int32_t n = sycl::min(cnt_s[ls], WANT);
+                    if (n == 0) continue;
+                    int32_t tag[WAYS], age[WAYS];
+                    bool keep[WAYS];
+                    int32_t * ages = cache_tags + n_sets * WAYS;
+                    for (int w = 0; w < WAYS; ++w) {
+                        tag[w] = cache_tags[set * WAYS + w];
+                        age[w] = ages[set * WAYS + w];
+                        keep[w] = false;
+                        for (int k = 0; k < n; ++k) keep[w] = keep[w] || want[ls * WANT + k] == tag[w];
+                        if (keep[w]) ages[set * WAYS + w] = pos_hi;
+                    }
+                    for (int k = 0; k < n; ++k) {
+                        const int32_t b = want[ls * WANT + k];
+                        bool present = false;
+                        for (int w = 0; w < WAYS; ++w) present = present || tag[w] == b;
+                        if (present) continue;
+                        int fw = -1;
+                        for (int w = 0; w < WAYS; ++w) {
+                            if (keep[w]) continue;
+                            if (fw < 0 || (tag[w] < 0) > (tag[fw] < 0) ||
+                                ((tag[w] < 0) == (tag[fw] < 0) && age[w] < age[fw])) fw = w;
+                        }
+                        if (fw < 0) break;
+                        keep[fw] = true;
+                        tag[fw] = b;
+                        ages[set * WAYS + fw] = pos_hi;
+                        const int32_t j = LocalInt(jobs[2 * local_sets * WAYS]).fetch_add(1);
+                        jobs[2 * j] = set * WAYS + fw;
+                        jobs[2 * j + 1] = b;
+                        cache_tags[set * WAYS + fw] = -1;
+                    }
+                }
+                sycl::group_barrier(grp);
+                const int32_t n_jobs = jobs[2 * local_sets * WAYS];
+                if (n_jobs == 0) return;
+                const size_t k_row_bytes = kv.i8_pages ? QSA_I8_ROW_BYTES : (static_cast<size_t>(N_KV_HEADS) * HEAD_DIM * sizeof(uint16_t));
+                const size_t v_row_bytes = (kv.i8_pages && kv.v4_pages) ? QSA_V4_ROW_BYTES : k_row_bytes;
+                const int32_t k_u4 = static_cast<int32_t>(IDX_KPOOL * k_row_bytes / sizeof(sycl::uint4));
+                const int32_t v_u4 = static_cast<int32_t>(IDX_KPOOL * v_row_bytes / sizeof(sycl::uint4));
+                const int32_t tot_u4 = k_u4 + v_u4;
+                for (int32_t j = tid; j < n_jobs * tot_u4; j += FILL_WG) {
+                    const int32_t e = j / tot_u4;
+                    const int32_t r = j % tot_u4;
+                    const bool is_v = r >= k_u4;
+                    const int32_t u = is_v ? (r - k_u4) : r;
+                    const size_t rb = is_v ? v_row_bytes : k_row_bytes;
+                    const int32_t slot = jobs[2 * e];
+                    const int32_t first = jobs[2 * e + 1] * IDX_KPOOL;
+                    const uint8_t * page = reinterpret_cast<const uint8_t *>((is_v ? kv.v_pages : kv.k_pages)[first / KV_PAGE_TOKENS]);
+                    const sycl::uint4 * src = reinterpret_cast<const sycl::uint4 *>(
+                        page + static_cast<size_t>(first % KV_PAGE_TOKENS) * rb);
+                    sycl::uint4 * dst = reinterpret_cast<sycl::uint4 *>(
+                        reinterpret_cast<uint8_t *>(is_v ? cache_v : cache_k) + static_cast<size_t>(slot) * IDX_KPOOL * rb);
+                    dst[u] = src[u];
+                }
+                sycl::group_barrier(grp);
+                for (int32_t e = tid; e < n_jobs; e += FILL_WG) cache_tags[jobs[2 * e]] = jobs[2 * e + 1];
+            });
+    });
+}
+
 } // namespace qwen4::gpu
