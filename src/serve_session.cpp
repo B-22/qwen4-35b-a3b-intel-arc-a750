@@ -108,6 +108,120 @@ public:
         return tokens.back().id;
     }
 
+    // Build normalized distribution under current temperature / top_p / penalties.
+    // Only entries in support are written to probs; caller clears them via clear_support().
+    void build_distribution(const std::vector<float> & logits,
+                            std::vector<double> & probs,
+                            std::vector<int32_t> & support) {
+        support.clear();
+        auto adjusted = [&](int32_t id) {
+            double value = logits[id];
+            if (!counts_.empty() && counts_[id] > 0) {
+                value -= options_.presence_penalty + options_.frequency_penalty * counts_[id];
+            }
+            return value;
+        };
+        int32_t best = -1;
+        double maximum = -INFINITY;
+        for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
+            const double value = adjusted(id);
+            if (std::isfinite(value) && value > maximum) {
+                best = id;
+                maximum = value;
+            }
+        }
+        if (best < 0) throw std::runtime_error("the model returned no finite token scores");
+        if (options_.temperature == 0.0) {
+            probs[best] = 1.0;
+            support.push_back(best);
+            return;
+        }
+        candidates_.resize(VOCAB_SIZE);
+#pragma omp parallel for schedule(static)
+        for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
+            const double value = adjusted(id);
+            const double weight = std::isfinite(value)
+                ? std::exp((value - maximum) / options_.temperature) : 0.0;
+            candidates_[id] = {weight, id};
+        }
+        const auto positive_end = std::remove_if(candidates_.begin(), candidates_.end(),
+                                                 [](const auto & token) { return token.weight == 0.0; });
+        std::span<WeightedToken> tokens(candidates_.begin(), positive_end);
+        double total = 0.0;
+        for (const auto & token : tokens) total += token.weight;
+        if (options_.top_p < 1.0) {
+            const auto higher = [](const auto & a, const auto & b) {
+                if (a.weight != b.weight) return a.weight > b.weight;
+                return a.id < b.id;
+            };
+            const double cutoff = options_.top_p * total;
+            total = 0.0;
+            size_t keep = 0;
+            constexpr size_t first_block = 64;
+            size_t block = first_block;
+            do {
+                const size_t end = std::min(keep + block, tokens.size());
+                auto first = tokens.begin() + keep;
+                auto middle = tokens.begin() + end;
+                if (block == first_block) {
+                    std::partial_sort(first, middle, tokens.end(), higher);
+                } else {
+                    if (middle != tokens.end()) std::nth_element(first, middle, tokens.end(), higher);
+                    std::sort(first, middle, higher);
+                }
+                do {
+                    total += tokens[keep++].weight;
+                } while (keep < end && total < cutoff);
+                block *= 8;
+            } while (keep < tokens.size() && total < cutoff);
+            tokens = tokens.first(keep);
+        }
+        const double inv_total = total > 0.0 ? (1.0 / total) : 0.0;
+        support.reserve(tokens.size());
+        for (const auto & token : tokens) {
+            probs[token.id] = token.weight * inv_total;
+            support.push_back(token.id);
+        }
+    }
+
+    static void clear_support(std::vector<double> & probs, std::vector<int32_t> & support) {
+        for (int32_t id : support) probs[id] = 0.0;
+        support.clear();
+    }
+
+    double uniform01() { return std::generate_canonical<double, 53>(rng_); }
+
+    int32_t sample_from_support(const std::vector<double> & probs, const std::vector<int32_t> & support) {
+        double choice = uniform01();
+        for (int32_t id : support) {
+            choice -= probs[id];
+            if (choice < 0.0) return id;
+        }
+        return support.back();
+    }
+
+    // Lossless speculative rejection residual: norm(max(0, p - q)).
+    int32_t sample_residual(const std::vector<double> & p, const std::vector<int32_t> & p_support,
+                            const std::vector<double> & q) {
+        double total = 0.0;
+        for (int32_t id : p_support) {
+            const double diff = p[id] - q[id];
+            if (diff > 0.0) total += diff;
+        }
+        if (total <= 0.0) return sample_from_support(p, p_support);
+        double choice = uniform01() * total;
+        int32_t last_pos = p_support.back();
+        for (int32_t id : p_support) {
+            const double diff = p[id] - q[id];
+            if (diff > 0.0) {
+                last_pos = id;
+                choice -= diff;
+                if (choice < 0.0) return id;
+            }
+        }
+        return last_pos;
+    }
+
 private:
     struct WeightedToken {
         double weight;
@@ -562,15 +676,16 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
     return reused;
 }
 
-int32_t ServeSession::propose_on_host(const int32_t * tokens, int32_t count) {
+int32_t ServeSession::propose_on_host(const int32_t * tokens, int32_t count, float * draft_logits_out) {
     std::array<float, D_MODEL> mixed;
     slot().draft->forward(tokens, residuals_.data(), count, mixed.data());
+    float * dst = draft_logits_out ? draft_logits_out : first_logits_.data();
 #ifdef QWEN4_ENABLE_SYCL
-    if (use_gpu_) gpu_.mtp_logits(mixed.data(), first_logits_.data());
+    if (use_gpu_) gpu_.mtp_logits(mixed.data(), dst);
     else
 #endif
-        matmul_f32(model_.weights().output, mixed.data(), first_logits_.data(), 1);
-    return static_cast<int32_t>(std::max_element(first_logits_.begin(), first_logits_.end()) - first_logits_.begin());
+        matmul_f32(model_.weights().output, mixed.data(), dst, 1);
+    return static_cast<int32_t>(std::max_element(dst, dst + VOCAB_SIZE) - dst);
 }
 
 GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateOptions & options,
@@ -644,7 +759,16 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
             phase_ = InferencePhase::decode;
         }
         Sampler sampler(options);
-        const bool speculating = s.draft && options.max_tokens > 1 && sampler.plain_greedy();
+        const bool spec_greedy = sampler.plain_greedy();
+        const bool speculating = s.draft && options.max_tokens > 1 &&
+                                 (spec_greedy || !std::getenv("QWEN4_NO_SPEC_SAMPLE"));
+        std::vector<double> q_probs, p_probs;
+        std::vector<int32_t> q_support, p_support;
+        if (speculating && !spec_greedy) {
+            draft_logits_.resize(VOCAB_SIZE);
+            q_probs.assign(VOCAB_SIZE, 0.0);
+            p_probs.assign(VOCAB_SIZE, 0.0);
+        }
         bool gpu_draft = false;
 #ifdef QWEN4_ENABLE_SYCL
         bool verified_on_gpu = false;
@@ -703,29 +827,51 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
 
             const int32_t draft_input[] = {pending >= 0 ? pending : next, next};
             const int32_t draft_count = pending >= 0 ? 2 : 1;
+            float * draft_logits_ptr = spec_greedy ? nullptr : draft_logits_.data();
             int32_t proposal;
 #ifdef QWEN4_ENABLE_SYCL
             if (gpu_draft) {
                 const float * residuals = verified_on_gpu ? nullptr : residuals_.data();
-                proposal = gpu_.mtp_draft_step(draft_input, residuals, draft_count);
+                proposal = gpu_.mtp_draft_step(draft_input, residuals, draft_count, draft_logits_ptr);
                 if (proposal < 0) throw std::runtime_error("the GPU MTP draft failed");
                 verified_on_gpu = true;
             } else
 #endif
             {
-                proposal = propose_on_host(draft_input, draft_count);
+                proposal = propose_on_host(draft_input, draft_count, draft_logits_ptr);
+            }
+            if (!spec_greedy) {
+                sampler.build_distribution(draft_logits_, q_probs, q_support);
+                proposal = sampler.sample_from_support(q_probs, q_support);
             }
             const int32_t pair[] = {next, proposal};
             capture.first_logits = first_logits_.data();
             if (!gpu_draft) capture.residuals = residuals_.data() + HC_DIM;
-            capture.topk2 = &second;
+            if (spec_greedy) capture.topk2 = &second;
             forward(pair, 2, logits_.data(), capture);
             ++result.telemetry.mtp_drafted;
-            const int32_t verified = capture.topk_filled ? first.id[0] : sampler.sample(first_logits_);
-            if (proposal == verified && !std::getenv("QWEN4_MTP_FORCE_REJECT")) {
+            bool accepted = false;
+            int32_t rejected_next = -1;
+            if (spec_greedy) {
+                const int32_t verified = capture.topk_filled ? first.id[0] : sampler.sample(first_logits_);
+                accepted = (proposal == verified) && !std::getenv("QWEN4_MTP_FORCE_REJECT");
+                rejected_next = verified;
+            } else {
+                sampler.build_distribution(first_logits_, p_probs, p_support);
+                const double p_prop = p_probs[proposal];
+                const double q_prop = q_probs[proposal];
+                accepted = !std::getenv("QWEN4_MTP_FORCE_REJECT") &&
+                           (p_prop >= q_prop || sampler.uniform01() * q_prop < p_prop);
+                if (!accepted) {
+                    rejected_next = sampler.sample_residual(p_probs, p_support, q_probs);
+                }
+                Sampler::clear_support(p_probs, p_support);
+                Sampler::clear_support(q_probs, q_support);
+            }
+            if (accepted) {
                 ++result.telemetry.mtp_accepted;
                 if (!publish(proposal)) break;
-                next = capture.topk_filled ? second.id[0] : sampler.sample(logits_);
+                next = (spec_greedy && capture.topk_filled) ? second.id[0] : sampler.sample(logits_);
                 pending = proposal;
                 if (!gpu_draft) {
                     std::memmove(residuals_.data(), residuals_.data() + HC_DIM, 2 * HC_DIM * sizeof(float));
@@ -736,7 +882,7 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
                 else
 #endif
                     s.state.reject_second_token();
-                next = verified;
+                next = rejected_next;
                 pending = -1;
                 if (!gpu_draft) std::copy_n(residuals_.data() + HC_DIM, HC_DIM, residuals_.data());
             }

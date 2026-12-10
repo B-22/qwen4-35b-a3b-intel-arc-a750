@@ -189,6 +189,7 @@ private:
     Tokenizer tokenizer_;
     std::vector<float> logits_;
     std::vector<float> first_logits_;
+    std::vector<float> draft_logits_;
     std::vector<float> residuals_;
     std::vector<float> draft_res_; // a prefill chunk's draft eh_proj rows from the GPU
     int32_t gpu_draft_prefix_ = 0;
@@ -218,7 +219,7 @@ private:
     void forward(const int32_t * tokens, int32_t count, float * logits, ForwardCapture & capture);
     void forget_cache();
     int32_t prefill(const ChatPrompt & prompt, bool cache, const std::function<bool()> & alive, RequestEngineTelemetry * tel = nullptr);
-    int32_t propose_on_host(const int32_t * tokens, int32_t count);
+    int32_t propose_on_host(const int32_t * tokens, int32_t count, float * draft_logits_out = nullptr);
 };
 
 } // namespace qwen4

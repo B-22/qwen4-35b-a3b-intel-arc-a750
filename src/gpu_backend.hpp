@@ -191,7 +191,7 @@ public:
     // Pass nullptr immediately after verification to reuse its residuals on the device.
     // Returns a proposal id, -1 on failure, or -2 if the step would exceed max_ctx.
     int32_t mtp_draft_step(const int32_t * tokens, const float * residuals,
-                           int32_t n_tokens);
+                           int32_t n_tokens, float * draft_logits_out = nullptr);
 
     GpuStats stats() const;
     std::string device_name() const;

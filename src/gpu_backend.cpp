@@ -8186,7 +8186,8 @@ struct Qwen4GpuEngine::Impl {
     // One MTP draft step on the GPU: `tokens` / `n_tokens` are the draft input, `residuals` the
     // trunk residual rows (HC_DIM each, one per token row).  Returns the proposal token id, -1
     // when the step failed and -2 when the GPU draft cannot serve these positions.
-    int32_t mtp_draft_step(const int32_t * tokens, const float * residuals, int32_t n_tokens) {
+    int32_t mtp_draft_step(const int32_t * tokens, const float * residuals, int32_t n_tokens,
+                           float * draft_logits_out = nullptr) {
         if (!mtp_scratch_base || (n_tokens != 1 && n_tokens != 2)) return -1;
         if (mtp_pos_host + n_tokens > opts.max_ctx) return -2;
         mtp_promotions_wait();
@@ -8288,6 +8289,10 @@ struct Qwen4GpuEngine::Impl {
         if (b0.id < 0 || b0.id >= VOCAB_SIZE || !std::isfinite(b0.val)) {
             std::fprintf(stderr, "MTP: invalid proposal id=%d value=%g\n", b0.id, b0.val);
             return -1;
+        }
+        if (draft_logits_out) {
+            q_compute.memcpy(draft_logits_out, d_logits,
+                             static_cast<size_t>(VOCAB_SIZE) * sizeof(float)).wait_and_throw();
         }
         mtp_pos_host += n_tokens;
         mtp_stage_valid = mtp_pos_host;
@@ -8559,8 +8564,8 @@ void Qwen4GpuEngine::mtp_logits(const float * mixed, float * out_logits) {
 }
 
 int32_t Qwen4GpuEngine::mtp_draft_step(const int32_t * tokens, const float * residuals,
-                                       int32_t n_tokens) {
-    return impl_ ? impl_->mtp_draft_step(tokens, residuals, n_tokens) : -1;
+                                       int32_t n_tokens, float * draft_logits_out) {
+    return impl_ ? impl_->mtp_draft_step(tokens, residuals, n_tokens, draft_logits_out) : -1;
 }
 
 bool Qwen4GpuEngine::mtp_draft_sync(const QsaLayerState & st, int32_t pos, int32_t shared_prefix) {
