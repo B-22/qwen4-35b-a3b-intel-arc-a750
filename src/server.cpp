@@ -1,6 +1,9 @@
 #include "chat_tool_protocol.hpp"
 #include "runtime_env.hpp"
+#include "media_processor.hpp"
+#include "request_store.hpp"
 #include "resource_monitor.hpp"
+#include "vision_encoder.hpp" 
 #include "serve_session.hpp"
 #include "qwen4_dashboard.hpp"
 
@@ -237,20 +240,80 @@ private:
     }
 };
 
+struct MultimodalStats {
+    bool enabled = false;
+    int32_t images = 0;
+    int32_t videos = 0;
+    int32_t frames = 0;
+    int32_t vision_tokens = 0;
+    double video_decode_ms = 0.0;
+    double sample_ms = 0.0;
+    double preprocess_ms = 0.0;
+    double vision_encode_ms = 0.0;
+    double embed_transfer_ms = 0.0;
+};
+
+VisionEncoder g_vision_encoder;
+
+bool message_has_media(const json & messages) {
+    if (!messages.is_array()) return false;
+    for (const auto & msg : messages) {
+        if (!msg.is_object()) continue;
+        const auto * c = field(msg, "content");
+        if (!c || !c->is_array()) continue;
+        for (const auto & part : *c) {
+            if (!part.is_object()) continue;
+            const auto t = string_field(part, "type");
+            if (t == "image_url" || t == "image" || t == "video_url" || t == "video" || t == "video_frames") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 ChatPrompt make_prompt(const json & messages, const std::string & effort, const ChatTools & tools,
-                       const Tokenizer & tok, const ChatMarkers & marker, int32_t max_ctx) {
+                       const Tokenizer & tok, const ChatMarkers & marker, int32_t max_ctx,
+                       ServeSession * session = nullptr,
+                       const MediaConfig * base_media_cfg = nullptr,
+                       MultimodalStats * mm_stats = nullptr,
+                       std::shared_ptr<std::vector<std::vector<float>>> * mm_embeds_out = nullptr) {
     if (!messages.is_array() || messages.empty()) invalid("messages must be a nonempty array", "messages");
     ChatPrompt prompt;
+    const bool has_media = message_has_media(messages);
+    int32_t mrope_cur_pos = 0;
+    auto mm_embeds = has_media ? std::make_shared<std::vector<std::vector<float>>>() : nullptr;
+    if (has_media) {
+        if (!g_vision_encoder.is_loaded()) {
+            throw HttpError(400, "multimodal input requested but no mmproj vision weights are loaded (use --mmproj or QWEN4_MMPROJ)", "vision_unavailable", "messages");
+        }
+        if (!session) {
+            throw HttpError(503, "active session unavailable for vision encoding", "session_unavailable");
+        }
+        prompt.has_vision = true;
+        if (mm_stats) mm_stats->enabled = true;
+    }
+
+    auto push_text_tok = [&](int32_t id) {
+        prompt.tokens.push_back(id);
+        if (has_media) {
+            prompt.emb_overrides.push_back(nullptr);
+            prompt.mrope_pos_thw.push_back(mrope_cur_pos);
+            prompt.mrope_pos_thw.push_back(mrope_cur_pos);
+            prompt.mrope_pos_thw.push_back(mrope_cur_pos);
+            ++mrope_cur_pos;
+        }
+    };
     auto add_text = [&](const std::string & text) {
         const auto ids = tok.encode(text, false);
-        prompt.tokens.insert(prompt.tokens.end(), ids.begin(), ids.end());
+        for (int32_t id : ids) push_text_tok(id);
     };
     auto start = [&](const std::string & role) {
-        prompt.tokens.push_back(marker.start);
+        push_text_tok(marker.start);
         add_text(role + "\n");
     };
     auto end = [&] {
-        prompt.tokens.push_back(marker.end);
+        push_text_tok(marker.end);
         add_text("\n");
         if (prompt.tokens.size() >= static_cast<size_t>(max_ctx)) {
             throw HttpError(400, "prompt leaves no room for generation", "context_length_exceeded", "messages");
@@ -258,9 +321,38 @@ ChatPrompt make_prompt(const json & messages, const std::string & effort, const 
         return static_cast<int32_t>(prompt.tokens.size());
     };
 
+    auto append_visual_media = [&](const ProcessedMedia & pm, const std::vector<float> & emb_vec) {
+        const int32_t llm_h = pm.grid_h / 2;
+        const int32_t llm_w = pm.grid_w / 2;
+        const int32_t frame_seqlen = llm_h * llm_w;
+        const int32_t pad_id = pm.is_video ? VIDEO_PAD_ID : IMAGE_PAD_ID;
+        for (int32_t t = 0; t < pm.grid_t; ++t) {
+            if (pm.is_video) {
+                char ts_buf[64];
+                const double ts = (t < static_cast<int32_t>(pm.timestamps_s.size())) ? pm.timestamps_s[t] : 0.0;
+                std::snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", ts);
+                add_text(ts_buf);
+            }
+            push_text_tok(VISION_START_ID);
+            const int32_t block_base = mrope_cur_pos;
+            for (int32_t r = 0; r < llm_h; ++r) {
+                for (int32_t c = 0; c < llm_w; ++c) {
+                    const size_t tok_idx = static_cast<size_t>(t) * frame_seqlen + static_cast<size_t>(r) * llm_w + c;
+                    prompt.tokens.push_back(pad_id);
+                    prompt.emb_overrides.push_back(emb_vec.data() + tok_idx * D_MODEL);
+                    prompt.mrope_pos_thw.push_back(block_base);
+                    prompt.mrope_pos_thw.push_back(block_base + r);
+                    prompt.mrope_pos_thw.push_back(block_base + c);
+                }
+            }
+            mrope_cur_pos = block_base + std::max(llm_h, llm_w);
+            push_text_tok(VISION_END_ID);
+        }
+    };
+
     // Chat and function calls from tokenizer.chat_template in the Qwen4 GGUF. Encode
     // message body as ordinary text and insert the control tokens separately.
-    prompt.tokens.push_back(marker.start);
+    push_text_tok(marker.start);
     add_text("system\nReasoning effort is set to " + effort + "." + tools.instructions());
     int32_t system_end = end();
     int32_t previous_message_end = 0;
@@ -286,11 +378,11 @@ ChatPrompt make_prompt(const json & messages, const std::string & effort, const 
         if (!content && role != "assistant") invalid("message content is required", "messages");
         if (role == "assistant") {
             start(role);
-            prompt.tokens.push_back(marker.think);
+            push_text_tok(marker.think);
             const auto * reasoning = field(message, "reasoning_content");
             if (!reasoning) reasoning = field(message, "reasoning");
             add_text(trim(message_text(reasoning, "reasoning_content")));
-            prompt.tokens.push_back(marker.end_think);
+            push_text_tok(marker.end_think);
             add_text(trim(message_text(content, "content")));
             if (calls) {
                 for (const auto & call : *calls) {
@@ -299,14 +391,132 @@ ChatPrompt make_prompt(const json & messages, const std::string & effort, const 
                     if (id.empty() || !call_ids.insert(id).second) {
                         invalid("assistant tool call ids must be nonempty and unique", "messages");
                     }
-                    prompt.tokens.push_back(marker.tool);
+                    push_text_tok(marker.tool);
                     add_text(qwen_tool_body(function));
-                    prompt.tokens.push_back(marker.end_tool);
+                    push_text_tok(marker.end_tool);
                 }
             }
         } else {
-            prompt.tokens.push_back(marker.start);
-            add_text(role + "\n" + message_text(content, "content") + (role == "tool" ? "\n" : ""));
+            push_text_tok(marker.start);
+            add_text(role + "\n");
+            if (has_media && content && content->is_array()) {
+                MediaConfig base_cfg = base_media_cfg ? *base_media_cfg : MediaConfig{};
+                for (const auto & part : *content) {
+                    if (!part.is_object()) invalid("each content part must be an object", "content");
+                    const auto ptype = string_field(part, "type");
+                    if (ptype == "text" || ptype == "input_text") {
+                        add_text(string_field(part, "text"));
+                    } else if (ptype == "image_url" || ptype == "image") {
+                        std::string uri;
+                        MediaConfig mcfg = base_cfg;
+                        if (const auto * iu = field(part, "image_url")) {
+                            if (iu->is_string()) uri = iu->get<std::string>();
+                            else if (iu->is_object()) {
+                                uri = string_field(*iu, "url");
+                                if (const auto * mp = field(*iu, "max_pixels"); mp && mp->is_number())
+                                    mcfg.image_max_pixels = mp->get<int64_t>();
+                            }
+                        }
+                        if (uri.empty()) uri = string_field(part, "image");
+                        if (uri.empty()) uri = string_field(part, "url");
+                        if (uri.empty()) uri = string_field(part, "path");
+                        if (uri.empty()) invalid("image part missing url/path", "content");
+                        if (const auto * mp = field(part, "max_pixels"); mp && mp->is_number())
+                            mcfg.image_max_pixels = mp->get<int64_t>();
+                        ProcessedMedia pm;
+                        std::string merr;
+                        if (!process_image_input(uri, mcfg, pm, merr)) {
+                            throw HttpError(400, "image preprocessing failed: " + merr, "invalid_media", "content");
+                        }
+                        std::vector<float> emb;
+                        VisionEncodeStats vstats;
+                        if (!session->encode_vision(g_vision_encoder, pm, emb, vstats, merr)) {
+                            throw HttpError(500, "vision encoding failed: " + merr, "vision_encode_error");
+                        }
+                        mm_embeds->push_back(std::move(emb));
+                        append_visual_media(pm, mm_embeds->back());
+                        if (mm_stats) {
+                            mm_stats->images += 1;
+                            mm_stats->frames += pm.sampled_frames;
+                            mm_stats->vision_tokens += pm.total_vision_tokens();
+                            mm_stats->video_decode_ms += pm.decode_ms;
+                            mm_stats->preprocess_ms += pm.preprocess_ms;
+                            mm_stats->vision_encode_ms += vstats.encode_ms;
+                            mm_stats->embed_transfer_ms += vstats.h2d_ms + vstats.d2h_ms;
+                        }
+                    } else if (ptype == "video_url" || ptype == "video" || ptype == "video_frames") {
+                        MediaConfig mcfg = base_cfg;
+                        if (const auto * f = field(part, "fps"); f && f->is_number()) mcfg.video_fps = f->get<double>();
+                        if (const auto * mf = field(part, "max_frames"); mf && mf->is_number()) mcfg.video_max_frames = mf->get<int32_t>();
+                        if (const auto * mp = field(part, "max_pixels"); mp && mp->is_number()) mcfg.video_max_pixels = mp->get<int64_t>();
+                        if (const auto * tp = field(part, "total_pixels"); tp && tp->is_number()) mcfg.video_total_pixels = tp->get<int64_t>();
+                        if (const auto * vt = field(part, "max_vision_tokens"); vt && vt->is_number())
+                            mcfg.video_total_pixels = vt->get<int64_t>() * 1024ll;
+
+                        ProcessedMedia pm;
+                        std::string merr;
+                        bool ok = false;
+                        const json * frames_arr = nullptr;
+                        if (const auto * fa = field(part, "frames"); fa && fa->is_array()) frames_arr = fa;
+                        else if (const auto * va = field(part, "video"); va && va->is_array()) frames_arr = va;
+                        else if (const auto * vu = field(part, "video_url"); vu && vu->is_object()) {
+                            if (const auto * f = field(*vu, "fps"); f && f->is_number()) mcfg.video_fps = f->get<double>();
+                            if (const auto * mf = field(*vu, "max_frames"); mf && mf->is_number()) mcfg.video_max_frames = mf->get<int32_t>();
+                            if (const auto * mp = field(*vu, "max_pixels"); mp && mp->is_number()) mcfg.video_max_pixels = mp->get<int64_t>();
+                            if (const auto * tp = field(*vu, "total_pixels"); tp && tp->is_number()) mcfg.video_total_pixels = tp->get<int64_t>();
+                            if (const auto * fa = field(*vu, "frames"); fa && fa->is_array()) frames_arr = fa;
+                        }
+                        if (frames_arr) {
+                            std::vector<std::string> uris;
+                            for (const auto & item : *frames_arr) {
+                                if (item.is_string()) uris.push_back(item.get<std::string>());
+                                else if (item.is_object()) {
+                                    std::string u = string_field(item, "url");
+                                    if (u.empty()) u = string_field(item, "image");
+                                    if (!u.empty()) uris.push_back(u);
+                                }
+                            }
+                            ok = process_video_frames_input(uris, mcfg.video_fps, mcfg, pm, merr);
+                        } else {
+                            std::string uri;
+                            if (const auto * vu = field(part, "video_url")) {
+                                if (vu->is_string()) uri = vu->get<std::string>();
+                                else if (vu->is_object()) uri = string_field(*vu, "url");
+                            }
+                            if (uri.empty()) uri = string_field(part, "video");
+                            if (uri.empty()) uri = string_field(part, "url");
+                            if (uri.empty()) uri = string_field(part, "path");
+                            if (uri.empty()) invalid("video part missing url/path/frames", "content");
+                            ok = process_video_input(uri, mcfg, pm, merr);
+                        }
+                        if (!ok) {
+                            throw HttpError(400, "video preprocessing failed: " + merr, "invalid_media", "content");
+                        }
+                        std::vector<float> emb;
+                        VisionEncodeStats vstats;
+                        if (!session->encode_vision(g_vision_encoder, pm, emb, vstats, merr)) {
+                            throw HttpError(500, "video vision encoding failed: " + merr, "vision_encode_error");
+                        }
+                        mm_embeds->push_back(std::move(emb));
+                        append_visual_media(pm, mm_embeds->back());
+                        if (mm_stats) {
+                            mm_stats->videos += 1;
+                            mm_stats->frames += pm.sampled_frames;
+                            mm_stats->vision_tokens += pm.total_vision_tokens();
+                            mm_stats->video_decode_ms += pm.decode_ms;
+                            mm_stats->sample_ms += pm.sample_ms;
+                            mm_stats->preprocess_ms += pm.preprocess_ms;
+                            mm_stats->vision_encode_ms += vstats.encode_ms;
+                            mm_stats->embed_transfer_ms += vstats.h2d_ms + vstats.d2h_ms;
+                        }
+                    } else {
+                        invalid("unsupported content part type: " + ptype, "content");
+                    }
+                }
+                if (role == "tool") add_text("\n");
+            } else {
+                add_text(message_text(content, "content") + (role == "tool" ? "\n" : ""));
+            }
         }
         previous_message_end = message_end;
         message_end = end();
@@ -319,11 +529,11 @@ ChatPrompt make_prompt(const json & messages, const std::string & effort, const 
         if (leading_system) system_end = message_end;
     }
     start("assistant");
-    prompt.tokens.push_back(marker.think);
+    push_text_tok(marker.think);
     if (effort == "off") {
-        prompt.tokens.push_back(marker.end_think);
+        push_text_tok(marker.end_think);
         // Required tool calls in a non-thinking turn continue inside the native call tag.
-        if (tools.required) prompt.tokens.push_back(marker.tool);
+        if (tools.required) push_text_tok(marker.tool);
     }
     // Keep the first large tool result when an agent rewinds to its initial investigation,
     // plus the two most recent results. Each distinct checkpoint owns a recurrent state.
@@ -333,8 +543,14 @@ ChatPrompt make_prompt(const json & messages, const std::string & effort, const 
     std::sort(prompt.checkpoints.begin(), prompt.checkpoints.end());
     prompt.checkpoints.erase(std::unique(prompt.checkpoints.begin(), prompt.checkpoints.end()),
                              prompt.checkpoints.end());
+    if (has_media) {
+        prompt.mrope_delta = mrope_cur_pos - static_cast<int32_t>(prompt.tokens.size());
+        if (mm_embeds_out) *mm_embeds_out = std::move(mm_embeds);
+    }
     return prompt;
 }
+
+
 
 struct ChatRequest {
     ChatPrompt prompt;
@@ -344,10 +560,16 @@ struct ChatRequest {
     bool stream = false;
     bool include_usage = false;
     bool thinking = false;
+    double parse_ms = 0.0;
+    double tokenize_ms = 0.0;
+    MultimodalStats mm_stats;
+    std::shared_ptr<std::vector<std::vector<float>>> mm_embeds;
 };
 
 ChatRequest parse_request(const std::string & body, const std::string & model_id, int32_t max_ctx,
-                          const Tokenizer & tok, const ChatMarkers & marker) {
+                          const Tokenizer & tok, const ChatMarkers & marker,
+                          ServeSession * session = nullptr) {
+    const auto t_parse0 = std::chrono::steady_clock::now();
     const auto data = json::parse(body, nullptr, false);
     if (!data.is_object()) invalid("request body must be a JSON object");
     if (string_field(data, "model", model_id) != model_id) {
@@ -405,7 +627,26 @@ ChatRequest parse_request(const std::string & body, const std::string & model_id
         }
     }
 
-    req.prompt = make_prompt(*messages, effort, req.tools, tok, marker, max_ctx);
+    MediaConfig mcfg;
+    if (const auto * v = field(data, "mm_fps"); v && v->is_number()) mcfg.video_fps = v->get<double>();
+    if (const auto * v = field(data, "video_fps"); v && v->is_number()) mcfg.video_fps = v->get<double>();
+    if (const auto * v = field(data, "mm_max_frames"); v && v->is_number()) mcfg.video_max_frames = v->get<int32_t>();
+    if (const auto * v = field(data, "max_frames"); v && v->is_number()) mcfg.video_max_frames = v->get<int32_t>();
+    if (const auto * v = field(data, "mm_max_pixels"); v && v->is_number()) mcfg.image_max_pixels = mcfg.video_max_pixels = v->get<int64_t>();
+    if (const auto * v = field(data, "mm_total_pixels"); v && v->is_number()) mcfg.video_total_pixels = v->get<int64_t>();
+    if (const auto * v = field(data, "mm_max_vision_tokens"); v && v->is_number()) {
+        const int64_t px = v->get<int64_t>() * 1024ll;
+        mcfg.image_max_pixels = px;
+        mcfg.video_total_pixels = px;
+    }
+    req.parse_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_parse0).count();
+    const auto t_tok0 = std::chrono::steady_clock::now();
+    req.prompt = make_prompt(*messages, effort, req.tools, tok, marker, max_ctx,
+                             session, &mcfg, &req.mm_stats, &req.mm_embeds);
+    req.tokenize_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tok0).count()
+                      - req.mm_stats.video_decode_ms - req.mm_stats.sample_ms
+                      - req.mm_stats.preprocess_ms - req.mm_stats.vision_encode_ms;
+    if (req.tokenize_ms < 0.0) req.tokenize_ms = 0.0;
     const int32_t available = max_ctx - static_cast<int32_t>(req.prompt.tokens.size());
     if (available < 1) {
         throw HttpError(400, "prompt leaves no room for generation", "context_length_exceeded", "messages");
@@ -603,6 +844,9 @@ json recent_requests_snapshot() {
 }
 
 constexpr size_t MAX_REQUEST_TRACES = 30;
+
+std::unique_ptr<RequestStore> g_request_store;
+ResourceMonitor * g_resources_ptr = nullptr;
 constexpr size_t MAX_TRACE_TEXT_BYTES = 262144; // 256 KiB cap per pane
 
 struct RequestTrace {
@@ -634,6 +878,10 @@ struct RequestTrace {
     std::string response;
     bool response_truncated = false;
     std::string error_message;
+    std::string input_preview;
+    bool has_vision = false;
+    int32_t vision_tokens = 0;
+    json telemetry;
 };
 
 std::mutex trace_mutex;
@@ -706,7 +954,10 @@ json trace_summary_json(const RequestTrace & t) {
         {"prompt_tokens", t.prompt_tokens},
         {"cached_tokens", t.cached_tokens},
         {"completion_tokens", t.completion_tokens},
-        {"has_error", !t.error_message.empty()}
+        {"has_error", !t.error_message.empty()},
+        {"has_vision", t.has_vision},
+        {"vision_tokens", t.vision_tokens},
+        {"input_preview", t.input_preview}
     };
 }
 
@@ -721,7 +972,138 @@ json trace_detail_json(const RequestTrace & t) {
     j["response"] = t.response;
     j["response_truncated"] = t.response_truncated;
     j["error"] = t.error_message.empty() ? json(nullptr) : json({{"message", t.error_message}});
+    j["telemetry"] = t.telemetry.is_object() ? t.telemetry : json(nullptr);
     return j;
+}
+
+json build_request_telemetry(const GenerateResult & result,
+                             const ChatRequest & chat,
+                             double queue_s,
+                             std::optional<double> first_token_s,
+                             double wallclock_s,
+                             const ServeSession * session,
+                             const json & hw_snap,
+                             const json & timeseries) {
+    const auto & et = result.telemetry;
+    const int32_t new_tokens = std::max(0, result.prompt_tokens - result.cached_tokens);
+    const double pure_pf_ms = std::max(0.0, et.prefill_ms - et.save_prefix_ms);
+    const double ttft_ms = first_token_s ? (*first_token_s * 1000.0) : (et.prefill_ms + queue_s * 1000.0);
+
+    auto opt_rate = [](double num, double ms) -> json {
+        return (num > 0.0 && ms > 0.01) ? json(num / (ms / 1000.0)) : json(nullptr);
+    };
+    auto opt_gbps = [](uint64_t bytes, double ms) -> json {
+        return (bytes > 0 && ms > 0.01) ? json((static_cast<double>(bytes) / 1e9) / (ms / 1000.0)) : json(nullptr);
+    };
+    auto opt_ratio = [](uint64_t a, uint64_t b) -> json {
+        return b > 0 ? json(static_cast<double>(a) / static_cast<double>(b)) : json(nullptr);
+    };
+
+    json gpu_vram = json::object();
+    if (session && session->gpu_memory_bytes() > 0) {
+        gpu_vram["allocated_bytes"] = session->vram_mib() * uint64_t(1048576);
+        gpu_vram["total_bytes"] = session->gpu_memory_bytes();
+    } else {
+        gpu_vram["allocated_bytes"] = nullptr;
+        gpu_vram["total_bytes"] = nullptr;
+    }
+
+    const uint64_t pf_tot_exp = et.prefill_gpu_experts + et.prefill_cpu_experts;
+    const double overlap_denom = std::max(et.pf_stream_ms, et.pf_cpu_moe_ms);
+    json overlap_val = (overlap_denom > 0.01 && et.pf_stream_ms > 0.0 && et.pf_cpu_moe_ms > 0.0)
+        ? json(std::min(et.pf_stream_ms, et.pf_cpu_moe_ms) / overlap_denom)
+        : json(nullptr);
+
+    return {
+        {"telemetry_level", telemetry_level()},
+        {"hw_measured", {
+            {"gpu", hw_snap.contains("gpu_hw") ? hw_snap["gpu_hw"] : json(nullptr)},
+            {"gpu_engines", hw_snap.contains("gpu_engines") ? hw_snap["gpu_engines"] : json(nullptr)},
+            {"gpu_vram", gpu_vram},
+            {"cpu", hw_snap.contains("cpu") ? hw_snap["cpu"] : json(nullptr)},
+            {"memory", hw_snap.contains("memory") ? hw_snap["memory"] : json(nullptr)},
+            {"pcie", hw_snap.contains("pcie") ? hw_snap["pcie"] : json(nullptr)},
+        }},
+        {"engine_internal", {
+            {"prompt_tokens", result.prompt_tokens},
+            {"cached_tokens", result.cached_tokens},
+            {"new_prompt_tokens", new_tokens},
+            {"completion_tokens", result.completion_tokens},
+            {"effective_n_batch", et.effective_n_batch},
+            {"effective_n_ubatch", et.effective_n_ubatch > 0 ? json(et.effective_n_ubatch) : json(nullptr)},
+            {"moe_hits", et.moe_hits},
+            {"moe_lookups", et.moe_lookups},
+            {"moe_hit_rate", opt_ratio(et.moe_hits, et.moe_lookups)},
+            {"prefill_gpu_experts", et.prefill_gpu_experts},
+            {"prefill_cpu_experts", et.prefill_cpu_experts},
+            {"pf_stream_experts", et.pf_stream_experts},
+            {"pf_stream_bytes", et.pf_stream_bytes},
+            {"pf_stream_ms", et.pf_stream_ms},
+            {"pf_cpu_moe_ms", et.pf_cpu_moe_ms},
+            {"head_alias_restore_ms", et.head_alias_restore_ms},
+            {"kv_grow_pages", et.used_gpu ? json(et.kv_grow_pages) : json(nullptr)},
+            {"kv_grow_max_pages", et.used_gpu ? json(et.kv_grow_max_pages) : json(nullptr)},
+            {"kv_host_pages", et.used_gpu ? json(et.kv_host_pages) : json(nullptr)},
+            {"pinned_host_bytes", et.used_gpu ? json(et.pinned_host_bytes) : json(nullptr)},
+            {"h2d_bytes", et.h2d_bytes},
+            {"d2h_bytes", et.d2h_bytes},
+            {"h2d_ms", et.h2d_ms},
+            {"d2h_ms", et.d2h_ms},
+            {"mtp_drafted", et.mtp_drafted},
+            {"mtp_accepted", et.mtp_accepted},
+            {"mtp_accept_rate", opt_ratio(et.mtp_accepted, et.mtp_drafted)},
+        }},
+        {"multimodal", {
+            {"enabled", chat.mm_stats.enabled},
+            {"images", chat.mm_stats.images},
+            {"videos", chat.mm_stats.videos},
+            {"frames", chat.mm_stats.frames},
+            {"vision_tokens", chat.mm_stats.vision_tokens},
+            {"video_decode_ms", chat.mm_stats.enabled ? json(chat.mm_stats.video_decode_ms) : json(nullptr)},
+            {"sample_ms", chat.mm_stats.enabled ? json(chat.mm_stats.sample_ms) : json(nullptr)},
+            {"preprocess_ms", chat.mm_stats.enabled ? json(chat.mm_stats.preprocess_ms) : json(nullptr)},
+            {"vision_encode_ms", chat.mm_stats.enabled ? json(chat.mm_stats.vision_encode_ms) : json(nullptr)},
+            {"embed_transfer_ms", chat.mm_stats.enabled ? json(chat.mm_stats.embed_transfer_ms) : json(nullptr)},
+            {"llm_prefill_ms", chat.mm_stats.enabled ? json(et.prefill_ms) : json(nullptr)},
+        }},
+        {"lifecycle_ms", {
+            {"queue_ms", queue_s * 1000.0},
+            {"parse_ms", chat.parse_ms},
+            {"tokenize_ms", chat.tokenize_ms},
+            {"cache_match_ms", et.cache_match_ms},
+            {"prefill_ms", et.prefill_ms},
+            {"save_prefix_ms", et.save_prefix_ms},
+            {"ttft_ms", ttft_ms},
+            {"decode_ms", et.decode_ms},
+            {"wallclock_ms", wallclock_s * 1000.0},
+        }},
+        {"derived", {
+            {"pure_compute_prefill_tps", opt_rate(new_tokens, pure_pf_ms)},
+            {"effective_new_prefill_tps", opt_rate(new_tokens, et.prefill_ms)},
+            {"e2e_prefill_tps", opt_rate(new_tokens, ttft_ms)},
+            {"effective_h2d_gbps", opt_gbps(et.h2d_bytes, et.h2d_ms)},
+            {"effective_d2h_gbps", opt_gbps(et.d2h_bytes, et.d2h_ms)},
+            {"gpu_expert_ratio", opt_ratio(et.prefill_gpu_experts, pf_tot_exp)},
+            {"moe_stream_cpu_overlap", overlap_val},
+        }},
+        {"timeseries", timeseries.is_array() ? timeseries : json::array()},
+    };
+}
+
+void persist_trace_by_id(const std::string & id) {
+    if (!g_request_store || !g_request_store->is_enabled()) return;
+    json sum, det;
+    {
+        std::lock_guard<std::mutex> lk(trace_mutex);
+        for (const auto & t : request_traces) {
+            if (t.id == id) {
+                sum = trace_summary_json(t);
+                det = trace_detail_json(t);
+                break;
+            }
+        }
+    }
+    if (sum.is_object()) g_request_store->enqueue(std::move(sum), std::move(det));
 }
 
 struct ModelCandidate {
@@ -955,6 +1337,7 @@ void stream_chat(std::shared_ptr<ServeSession> session, std::shared_ptr<const Ch
                 });
             const auto gen_start = Clock::now();
             const double queue_s = std::max(0.0, mono_now_s() - req_start_mono);
+            if (g_resources_ptr) g_resources_ptr->begin_request_trace(req_start_mono);
             trace_update(trace_id, [&](RequestTrace & t) {
                 t.state = "generating";
                 t.queue_s = queue_s;
@@ -1019,7 +1402,12 @@ void stream_chat(std::shared_ptr<ServeSession> session, std::shared_ptr<const Ch
                 t.reasoning = acc_reasoning;
                 t.reasoning_truncated = acc_reasoning_trunc;
                 set_capped(t.response, t.response_truncated, resp_summary.dump(2));
+                const json ts = g_resources_ptr ? g_resources_ptr->finish_request_trace() : json::array();
+                const json hw = g_resources_ptr ? g_resources_ptr->snapshot() : json::object();
+                t.telemetry = build_request_telemetry(result, req, queue_s, first_tok_s,
+                                                      t.wallclock_s.value_or(0.0), session.get(), hw, ts);
             });
+            persist_trace_by_id(trace_id);
 
             if (result.finish == FinishReason::cancelled || !output.finish(result.finish)) return false;
             if (!chunk(json::object(), finish_reason(result, output))) return false;
@@ -1031,11 +1419,13 @@ void stream_chat(std::shared_ptr<ServeSession> session, std::shared_ptr<const Ch
             }
         } catch (const std::exception & e) {
             std::fprintf(stderr, "Streaming inference failed: %s\n", e.what());
+            if (g_resources_ptr) (void)g_resources_ptr->finish_request_trace();
             trace_update(trace_id, [&](RequestTrace & t) {
                 t.state = "error";
                 t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
                 t.error_message = e.what();
             });
+            persist_trace_by_id(trace_id);
             if (!send_event(sink, serialize(error_body(HttpError(500, "inference failed", "inference_error"))))) {
                 return false;
             }
@@ -1050,6 +1440,8 @@ struct ServerOptions {
     ServeOptions inference;
     std::string host = "127.0.0.1";
     std::string model_id = "qwen4-35b-a3b";
+    std::string mmproj_path;
+    std::string request_log_dir;
     int port = 8000;
 };
 
@@ -1098,6 +1490,8 @@ ServerOptions parse_options(int argc, char ** argv) {
         else if (option == "--qsa-ctx") opts.inference.qsa_ctx = parse_int(value, option, 1, DEFAULT_MAX_CTX);
         else if (option == "--vram-cache-mb") opts.inference.vram_cache_mb = parse_int(value, option, 0, INT32_MAX);
         else if (option == "--cache-slots") opts.inference.cache_slots = static_cast<size_t>(parse_int(value, option, 1, 16));
+        else if (option == "--mmproj") opts.mmproj_path = value;
+        else if (option == "--request-log-dir") opts.request_log_dir = value;
         else throw std::runtime_error("unknown option " + std::string(option));
     }
     const auto & device = opts.inference.device;
@@ -1143,6 +1537,35 @@ int main(int argc, char ** argv) {
         } switch_join_guard{switch_thread};
 
         ResourceMonitor resources(active_session->gpu_pci_address(), active_session->gpu_memory_bytes() != 0);
+        g_resources_ptr = &resources;
+
+        {
+            RequestStoreOptions rs_opts;
+            if (!opts.request_log_dir.empty()) rs_opts.dir = opts.request_log_dir;
+            else if (const char * env = std::getenv("QWEN4_REQUEST_LOG_DIR"); env && *env) rs_opts.dir = env;
+            else rs_opts.dir = "/mnt/models/linux/cache/qwen4/requests";
+            if (const char * env = std::getenv("QWEN4_REQUEST_LOG_MAX_COUNT"); env && *env)
+                rs_opts.max_count = static_cast<size_t>(std::max(10, std::atoi(env)));
+            if (const char * env = std::getenv("QWEN4_REQUEST_LOG_MAX_MB"); env && *env)
+                rs_opts.max_bytes = static_cast<size_t>(std::max(16, std::atoi(env))) * 1024ull * 1024ull;
+            if (const char * env = std::getenv("QWEN4_NO_REQUEST_PERSIST"); env && *env)
+                rs_opts.enabled = false;
+            g_request_store = std::make_unique<RequestStore>(rs_opts);
+        }
+
+        {
+            std::string mm_path = opts.mmproj_path;
+            if (mm_path.empty()) {
+                const char * mdir = std::getenv("QWEN4_MODELS_DIR");
+                mm_path = discover_mmproj_path(opts.inference.model_path, mdir ? mdir : "");
+            }
+            if (!mm_path.empty()) {
+                std::string verr;
+                if (!g_vision_encoder.load(mm_path, verr)) {
+                    std::fprintf(stderr, "[vision] WARN: failed to load %s: %s\n", mm_path.c_str(), verr.c_str());
+                }
+            }
+        }
         const std::string initial_backend = active_session->backend();
         const int64_t started = std::time(nullptr);
         std::atomic<uint64_t> request_id{0};
@@ -1371,27 +1794,86 @@ int main(int argc, char ** argv) {
             res.set_header("Cache-Control", "no-store");
             if (req.has_param("id")) {
                 const auto id = req.get_param_value("id");
-                std::lock_guard<std::mutex> lk(trace_mutex);
-                for (const auto & t : request_traces) {
-                    if (t.id == id) {
-                        reply(res, trace_detail_json(t));
+                {
+                    std::lock_guard<std::mutex> lk(trace_mutex);
+                    for (const auto & t : request_traces) {
+                        if (t.id == id) {
+                            reply(res, trace_detail_json(t));
+                            return;
+                        }
+                    }
+                }
+                if (g_request_store && g_request_store->is_enabled()) {
+                    if (auto det = g_request_store->get_detail(id)) {
+                        reply(res, *det);
                         return;
                     }
                 }
                 reply(res, error_body(HttpError(404, "request record not found", "not_found", "id")), 404);
                 return;
             }
+            size_t offset = 0;
+            size_t limit = 50;
+            if (req.has_param("offset")) offset = static_cast<size_t>(std::max(0, std::atoi(req.get_param_value("offset").c_str())));
+            if (req.has_param("limit")) limit = static_cast<size_t>(std::clamp(std::atoi(req.get_param_value("limit").c_str()), 1, 200));
+            const std::string state_f = req.has_param("state") ? req.get_param_value("state") : "";
+            const std::string search_q = req.has_param("q") ? req.get_param_value("q") : "";
+
             bool loaded = false;
             {
                 std::lock_guard<std::mutex> lk(state_mutex);
                 loaded = static_cast<bool>(active_session);
             }
-            json arr = json::array();
+
+            std::vector<json> active_items;
+            std::unordered_set<std::string> active_ids;
             {
                 std::lock_guard<std::mutex> lk(trace_mutex);
-                for (const auto & t : request_traces) arr.push_back(trace_summary_json(t));
+                for (const auto & t : request_traces) {
+                    if (true) {
+                        if (!state_f.empty() && state_f != "all" && t.state != state_f) continue;
+                        if (!search_q.empty() && !contains_icase(t.id, search_q) && !contains_icase(t.model_name, search_q)) continue;
+                        active_items.push_back(trace_summary_json(t));
+                        active_ids.insert(t.id);
+                    }
+                }
             }
-            reply(res, {{"loaded", loaded}, {"switching", switching.load()}, {"requests", std::move(arr)}});
+
+            json arr = json::array();
+            size_t total = active_items.size();
+            size_t storage_bytes = 0;
+            if (g_request_store && g_request_store->is_enabled()) {
+                const auto qr = g_request_store->query(0, offset + limit + active_items.size(), state_f, search_q);
+                total = active_items.size() + qr.total;
+                storage_bytes = qr.storage_bytes;
+                std::vector<json> merged = std::move(active_items);
+                for (const auto & item : qr.items) {
+                    const std::string iid = item.value("id", std::string{});
+                    if (active_ids.contains(iid)) { --total; continue; }
+                    merged.push_back(item);
+                }
+                for (size_t i = offset; i < merged.size() && arr.size() < limit; ++i) {
+                    arr.push_back(std::move(merged[i]));
+                }
+            } else {
+                for (size_t i = offset; i < active_items.size() && arr.size() < limit; ++i) {
+                    arr.push_back(std::move(active_items[i]));
+                }
+            }
+
+            reply(res, {
+                {"loaded", loaded},
+                {"switching", switching.load()},
+                {"total", total},
+                {"offset", offset},
+                {"limit", limit},
+                {"persisted", g_request_store && g_request_store->is_enabled()},
+                {"storage_bytes", storage_bytes},
+                {"storage_dir", g_request_store ? g_request_store->dir() : std::string{}},
+                {"telemetry_level", telemetry_level()},
+                {"vision_loaded", g_vision_encoder.is_loaded()},
+                {"requests", std::move(arr)}
+            });
         });
         server.Get("/metrics", [&](const auto &, auto & res) {
             auto metrics = resources.snapshot();
@@ -1422,6 +1904,18 @@ int main(int argc, char ** argv) {
             metrics["uptime_sec"] = std::max<int64_t>(0, std::time(nullptr) - started);
             metrics["auth"] = {{"enabled", auth_enabled}, {"exempt_local", auth_exempt_local}};
             metrics["recent_requests"] = recent_requests_snapshot();
+            metrics["vision"] = {
+                {"loaded", g_vision_encoder.is_loaded()},
+                {"mmproj_path", g_vision_encoder.path()},
+                {"vram_resident_bytes", 0}
+            };
+            metrics["request_store"] = {
+                {"enabled", g_request_store && g_request_store->is_enabled()},
+                {"dir", g_request_store ? g_request_store->dir() : std::string{}},
+                {"persisted_count", g_request_store ? g_request_store->persisted_count() : 0},
+                {"storage_bytes", g_request_store ? g_request_store->storage_bytes() : 0},
+                {"avg_flush_ms", g_request_store ? g_request_store->avg_flush_ms() : 0.0}
+            };
 
             if (session) {
                 const auto vram = session->gpu_memory_bytes();
@@ -1528,12 +2022,14 @@ int main(int argc, char ** argv) {
                 if (switching.load() || !session || !marker) {
                     throw HttpError(503, "model is currently unloaded or switching", "model_unavailable");
                 }
-                auto chat = parse_request(req.body, opts.model_id, opts.inference.max_ctx, session->tokenizer(), *marker);
+                auto chat = parse_request(req.body, opts.model_id, opts.inference.max_ctx, session->tokenizer(), *marker, session.get());
                 trace_update(id, [&](RequestTrace & t) {
                     t.model_name = cur_model_name;
                     t.stream = chat.stream;
                     t.thinking = chat.thinking;
                     t.prompt_tokens = static_cast<int32_t>(chat.prompt.tokens.size());
+                    t.has_vision = chat.prompt.has_vision;
+                    t.vision_tokens = chat.mm_stats.vision_tokens;
                 });
                 if (const char * dump = std::getenv("QWEN4_DUMP_PROMPT")) {
                     if (std::FILE * f = std::fopen(dump, "w")) {
@@ -1552,9 +2048,11 @@ int main(int argc, char ** argv) {
                 ChatOutput output(session->tokenizer(), *marker, chat, id);
                 using Clock = std::chrono::steady_clock;
                 const auto gen_start = Clock::now();
+                const double ns_queue_s = std::max(0.0, mono_now_s() - req_start_mono);
+                if (g_resources_ptr) g_resources_ptr->begin_request_trace(req_start_mono);
                 trace_update(id, [&](RequestTrace & t) {
                     t.state = "generating";
-                    t.queue_s = std::max(0.0, mono_now_s() - req_start_mono);
+                    t.queue_s = ns_queue_s;
                 });
                 bool first_tok_seen = false;
                 std::optional<double> first_tok_s;
@@ -1583,7 +2081,12 @@ int main(int argc, char ** argv) {
                         t.prompt_tokens = result.prompt_tokens;
                         t.cached_tokens = result.cached_tokens;
                         t.completion_tokens = result.completion_tokens;
+                        const json ts = g_resources_ptr ? g_resources_ptr->finish_request_trace() : json::array();
+                        const json hw = g_resources_ptr ? g_resources_ptr->snapshot() : json::object();
+                        t.telemetry = build_request_telemetry(result, chat, ns_queue_s, first_tok_s,
+                                                              t.wallclock_s.value_or(0.0), session.get(), hw, ts);
                     });
+                    persist_trace_by_id(id);
                     res.status = 499;
                     return;
                 }
@@ -1615,22 +2118,31 @@ int main(int argc, char ** argv) {
                     set_capped(t.output, t.output_truncated, output.content);
                     set_capped(t.reasoning, t.reasoning_truncated, output.reasoning);
                     set_capped(t.response, t.response_truncated, body_str);
+                    const json ts = g_resources_ptr ? g_resources_ptr->finish_request_trace() : json::array();
+                    const json hw = g_resources_ptr ? g_resources_ptr->snapshot() : json::object();
+                    t.telemetry = build_request_telemetry(result, chat, ns_queue_s, first_tok_s,
+                                                          t.wallclock_s.value_or(0.0), session.get(), hw, ts);
                 });
+                persist_trace_by_id(id);
                 res.set_content(body_str, "application/json; charset=utf-8");
             } catch (const HttpError & e) {
+                if (g_resources_ptr) (void)g_resources_ptr->finish_request_trace();
                 trace_update(id, [&](RequestTrace & t) {
                     t.state = "error";
                     t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
                     t.error_message = e.what();
                 });
+                persist_trace_by_id(id);
                 reply(res, error_body(e), e.status);
             } catch (const std::exception & e) {
                 std::fprintf(stderr, "Inference failed: %s\n", e.what());
+                if (g_resources_ptr) (void)g_resources_ptr->finish_request_trace();
                 trace_update(id, [&](RequestTrace & t) {
                     t.state = "error";
                     t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
                     t.error_message = e.what();
                 });
+                persist_trace_by_id(id);
                 reply(res, error_body(HttpError(500, "inference failed", "inference_error")), 500);
             }
         });

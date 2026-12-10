@@ -225,7 +225,7 @@ footer{margin-top:14px;color:var(--muted);font-size:13px;display:flex;justify-co
         <p class="detail">内存中保留最近 30 条请求（含输入、输出、思考过程与耗时分解，不写入磁盘）</p>
       </div>
       <div class="reqFilters">
-        <span id="reqCount" class="detail">0 条</span>
+        <span id="reqCount" class="detail">0 条</span> <button type="button" id="reqPrev" class="tabBtn" style="padding:2px 8px">上一页</button> <button type="button" id="reqNext" class="tabBtn" style="padding:2px 8px">下一页</button>
         <input id="reqSearch" aria-label="筛选请求" placeholder="搜索 ID / 权重名 / 状态">
         <select id="reqFilter" aria-label="请求状态筛选">
           <option value="all">全部状态</option>
@@ -268,6 +268,7 @@ footer{margin-top:14px;color:var(--muted);font-size:13px;display:flex;justify-co
             <button type="button" data-pane="reasoning" aria-selected="false">Reasoning</button>
             <button type="button" data-pane="input" aria-selected="false">Input</button>
             <button type="button" data-pane="response" aria-selected="false">Response</button>
+          <button type="button" class="tabBtn" data-pane="telemetry" aria-selected="false">全链路遥测</button>
             <button id="copyBtn" class="copyBtn" type="button">复制</button>
           </div>
           <pre id="detailContent"></pre>
@@ -530,8 +531,61 @@ function formatMaybeJson(text, rawPane) {
   return text;
 }
 
+function formatTelemetrySummary(tel) {
+  if (!tel) return '（无遥测数据：可能为历史记录或已关闭遥测）';
+  const na = (v, unit = '') => (v === null || v === undefined) ? 'N/A (unavailable)' : (typeof v === 'number' ? (Number.isInteger(v) ? v : v.toFixed(2)) + unit : String(v) + unit);
+  const pct = v => (v === null || v === undefined) ? 'N/A (unavailable)' : (v * 100).toFixed(1) + '%';
+  const mb = b => (b === null || b === undefined) ? 'N/A (unavailable)' : (b / 1048576).toFixed(1) + ' MiB';
+  const hw = tel.hw_measured || {};
+  const g = hw.gpu || {}, ge = hw.gpu_engines || {}, gv = hw.gpu_vram || {}, c = hw.cpu || {}, m = hw.memory || {}, pc = hw.pcie || {};
+  const ei = tel.engine_internal || {};
+  const mm = tel.multimodal || {};
+  const lc = tel.lifecycle_ms || {};
+  const dv = tel.derived || {};
+  const lines = [
+    '=== [1] 硬件实测 (hw_measured) ===',
+    `GPU 功耗/上限: ${na(g.power_w, ' W')} / ${na(g.power_cap_w, ' W')} | 频率: ${na(g.freq_mhz, ' MHz')} / ${na(g.freq_max_mhz, ' MHz')}`,
+    `GPU 温度 (核心/显存): ${na(g.temp_pkg_c, ' °C')} / ${na(g.temp_vram_c, ' °C')} | 降频: ${g.throttle ? JSON.stringify(g.throttle) : 'N/A (unavailable)'}`,
+    `GPU 引擎利用率: CCS=${na(ge.ccs, '%')} BCS=${na(ge.bcs, '%')} RCS=${na(ge.rcs, '%')}`,
+    `GPU 显存: ${mb(gv.allocated_bytes)} / ${mb(gv.total_bytes)} | PCIe 链路: ${na(pc.current_speed)} x${na(pc.current_width)} (max ${na(pc.max_speed)} x${na(pc.max_width)})`,
+    `CPU 整体/进程: ${na(c.host_percent, '%')} / ${na(c.process_cores, ' cores')} (${na(c.process_percent, '%')}) | 频率: ${na(c.freq_mhz, ' MHz')} | 线程数: ${na(c.process_threads)}`,
+    `系统内存/进程 RSS: ${mb(m.used_bytes)} / ${mb(m.total_bytes)} | RSS=${mb(m.process_rss_bytes)}`,
+    '',
+    '=== [2] 引擎内部统计 (engine_internal) ===',
+    `Tokens: prompt=${na(ei.prompt_tokens)}, cached=${na(ei.cached_tokens)}, new=${na(ei.new_prompt_tokens)}, completion=${na(ei.completion_tokens)}`,
+    `批大小: n_batch=${na(ei.effective_n_batch)}, effective_n_ubatch=${na(ei.effective_n_ubatch)}`,
+    `MoE 缓存命中: ${na(ei.moe_hits)} / ${na(ei.moe_lookups)} (${pct(ei.moe_hit_rate)}) | 预填专家 GPU=${na(ei.prefill_gpu_experts)} vs CPU=${na(ei.prefill_cpu_experts)}`,
+    `MoE 流式传输: ${na(ei.pf_stream_experts)} 专家, ${mb(ei.pf_stream_bytes)}, stream=${na(ei.pf_stream_ms, ' ms')}, cpu_tail=${na(ei.pf_cpu_moe_ms, ' ms')}`,
+    `KV 借页/回落: VRAM借页=${na(ei.kv_grow_pages)}/${na(ei.kv_grow_max_pages)}, 锁页回落=${na(ei.kv_host_pages)} 页 | 锁页内存=${mb(ei.pinned_host_bytes)}`,
+    `PCIe 拷贝: H2D=${mb(ei.h2d_bytes)} (${na(ei.h2d_ms, ' ms')}), D2H=${mb(ei.d2h_bytes)} (${na(ei.d2h_ms, ' ms')}) | head_alias回传=${na(ei.head_alias_restore_ms, ' ms')}`,
+    `MTP 投机解码: accepted=${na(ei.mtp_accepted)} / drafted=${na(ei.mtp_drafted)} (${pct(ei.mtp_accept_rate)})`,
+    '',
+    '=== [3] 多模态 (multimodal) ===',
+    mm.enabled
+      ? `图片=${mm.images}, 视频=${mm.videos}, 帧数=${mm.frames}, 视觉Token=${mm.vision_tokens} | 解码=${na(mm.video_decode_ms,' ms')}, 采样=${na(mm.sample_ms,' ms')}, 预处理=${na(mm.preprocess_ms,' ms')}, ViT编码=${na(mm.vision_encode_ms,' ms')}, 传输=${na(mm.embed_transfer_ms,' ms')}, LLM预填=${na(mm.llm_prefill_ms,' ms')}`
+      : '纯文本请求（未启用多模态路径）',
+    '',
+    '=== [4] 请求生命周期 (lifecycle_ms) ===',
+    `排队=${na(lc.queue_ms,' ms')} | 解析=${na(lc.parse_ms,' ms')} | 分词=${na(lc.tokenize_ms,' ms')} | 缓存匹配=${na(lc.cache_match_ms,' ms')} | 预填=${na(lc.prefill_ms,' ms')} (save_prefix=${na(lc.save_prefix_ms,' ms')}) | TTFT=${na(lc.ttft_ms,' ms')} | 解码=${na(lc.decode_ms,' ms')} | 端到端=${na(lc.wallclock_ms,' ms')}`,
+    '',
+    '=== [5] 推导指标 (derived) ===',
+    `预填速率: 纯计算=${na(dv.pure_compute_prefill_tps,' tok/s')} | 有效新增=${na(dv.effective_new_prefill_tps,' tok/s')} | 端到端=${na(dv.e2e_prefill_tps,' tok/s')}`,
+    `有效带宽: H2D=${na(dv.effective_h2d_gbps,' GB/s')} | D2H=${na(dv.effective_d2h_gbps,' GB/s')} | GPU专家占比=${pct(dv.gpu_expert_ratio)} | 流式/CPU重叠度=${pct(dv.moe_stream_cpu_overlap)}`,
+    `时间序列采样点数: ${(tel.timeseries || []).length} (level=${na(tel.telemetry_level)})`,
+    '',
+    '--- 原始遥测 JSON ---',
+    JSON.stringify(tel, null, 2)
+  ];
+  return lines.join('\n');
+}
+
 function renderPaneContent() {
   if (!selectedDetail) return;
+  if (activePane === 'telemetry') {
+    el('detailContent').textContent = formatTelemetrySummary(selectedDetail.telemetry);
+    el('contentNote').textContent = '全链路性能遥测：明确区分硬件实测值、引擎内部统计值与推导值，不可用字段标记为 N/A。';
+    return;
+  }
   const raw = selectedDetail[activePane] || '';
   el('detailContent').textContent = raw ? formatMaybeJson(raw, activePane) : '（此项内容为空）';
   const noteMap = {
@@ -593,7 +647,7 @@ function renderRequestList() {
   }
   box.innerHTML = filtered.map(r => {
     const sel = r.id === selectedId ? ' selected' : '';
-    const mode = (r.stream ? '流式' : '非流') + (r.thinking ? '+思考' : '');
+    const mode = (r.stream ? '流式' : '非流') + (r.thinking ? '+思考' : '') + (r.has_vision ? `+多模态(${r.vision_tokens}vtok)` : '');
     const tokSummary = `${fmtInt(r.prompt_tokens)}→${fmtInt(r.completion_tokens)} tok`;
     return `<button type="button" class="reqItem${sel}" data-id="${esc(r.id)}">` +
       `<div class="reqTop"><span class="reqId">${esc(r.id)}</span><span class="tag ${esc(r.state)}">${esc(stateLabel(r.state))}</span></div>` +
@@ -629,17 +683,41 @@ el('copyBtn').onclick = async () => {
   }
 };
 
+let reqPageOffset = 0;
+const reqPageLimit = 30;
+let reqTotalCount = 0;
+let reqStorageMeta = '';
+
+if (el('reqPrev')) {
+  el('reqPrev').onclick = () => {
+    if (reqPageOffset >= reqPageLimit) { reqPageOffset -= reqPageLimit; refreshRequests(); }
+  };
+}
+if (el('reqNext')) {
+  el('reqNext').onclick = () => {
+    if (reqPageOffset + reqPageLimit < reqTotalCount) { reqPageOffset += reqPageLimit; refreshRequests(); }
+  };
+}
+
 async function refreshRequests() {
   try {
-    const data = await apiFetch('/api/requests');
+    const q = el('reqSearch') ? el('reqSearch').value.trim() : '';
+    const f = el('reqFilter') ? el('reqFilter').value : '';
+    const params = new URLSearchParams({ offset: String(reqPageOffset), limit: String(reqPageLimit) });
+    if (f && f !== 'all' && f !== 'active' && f !== 'error') params.set('state', f);
+    if (q) params.set('q', q);
+    const data = await apiFetch('/api/requests?' + params.toString());
     reqRecords = data.requests || [];
-    if (selectedId && !reqRecords.some(r => r.id === selectedId)) {
-      selectedId = null;
-      selectedDetail = null;
-      el('selection').hidden = true;
-      el('noSelection').hidden = false;
-    }
+    reqTotalCount = data.total ?? reqRecords.length;
+    const mb = data.storage_bytes ? (data.storage_bytes / 1048576).toFixed(1) + ' MiB' : '0 MiB';
+    reqStorageMeta = (data.persisted ? `持久化 ${reqTotalCount} 条 (${mb})` : `内存 ${reqTotalCount} 条`) +
+                     (data.vision_loaded ? ' · 多模态就绪' : '');
     renderRequestList();
+    if (el('reqCount')) {
+      const page = Math.floor(reqPageOffset / reqPageLimit) + 1;
+      const pages = Math.max(1, Math.ceil(reqTotalCount / reqPageLimit));
+      el('reqCount').textContent = `${reqStorageMeta} · 第 ${page}/${pages} 页`;
+    }
     if (selectedId) await loadDetail(selectedId);
   } catch {}
 }

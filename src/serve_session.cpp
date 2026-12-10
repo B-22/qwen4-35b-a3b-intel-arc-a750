@@ -331,14 +331,41 @@ void ServeSession::select_slot(const ChatPrompt & prompt, bool cache) {
     slot().last_used = ++slot_clock_;
 }
 
-int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::function<bool()> & alive) {
+bool ServeSession::encode_vision(const VisionEncoder & enc,
+                                 const ProcessedMedia & media,
+                                 std::vector<float> & out_embeds,
+                                 VisionEncodeStats & vstats,
+                                 std::string & err) {
+    std::lock_guard lock(mutex_);
+#ifdef QWEN4_ENABLE_SYCL
+    if (use_gpu_) {
+        return gpu_.encode_vision(enc, media, out_embeds, vstats, err);
+    }
+#endif
+    err = "vision encoder requires GPU backend";
+    return false;
+}
+
+int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::function<bool()> & alive, RequestEngineTelemetry * tel) {
     const auto started = Clock::now();
-    select_slot(prompt, cache);
+    const bool effective_cache = cache && !prompt.has_vision;
+    select_slot(prompt, effective_cache);
     auto & s = slot();
+#ifdef QWEN4_ENABLE_SYCL
+    if (use_gpu_) {
+        if (prompt.has_vision && !prompt.mrope_pos_thw.empty()) {
+            gpu_.set_mrope(prompt.mrope_pos_thw.data(),
+                           static_cast<int32_t>(prompt.tokens.size()),
+                           prompt.mrope_delta);
+        } else {
+            gpu_.clear_mrope();
+        }
+    }
+#endif
 
     const int32_t size = static_cast<int32_t>(prompt.tokens.size());
     const auto match = std::mismatch(s.history.begin(), s.history.end(), prompt.tokens.begin(), prompt.tokens.end());
-    const int32_t common = cache ? static_cast<int32_t>(match.first - s.history.begin()) : 0;
+    const int32_t common = effective_cache ? static_cast<int32_t>(match.first - s.history.begin()) : 0;
     const bool full_match = common == size && s.last_prompt_size == size;
     const Checkpoint * saved = nullptr;
     int32_t reused = 0;
@@ -388,15 +415,25 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
 
     std::erase_if(s.checkpoints, [&](const auto & checkpoint) {
         const int32_t pos = checkpoint.trunk.n_pos;
-        return !cache || pos > reused ||
+        return !effective_cache || pos > reused ||
                !std::binary_search(prompt.checkpoints.begin(), prompt.checkpoints.end(), pos);
     });
 
     if (reused == size) {
         logits_ = s.prompt_logits;
     }
-    for (const int32_t end : prompt.checkpoints) {
+    if (tel) {
+        tel->cache_match_ms = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+    }
+    const auto pf_compute_start = Clock::now();
+    int32_t last_ckpt_pos = reused;
+    for (size_t ci = 0; ci < prompt.checkpoints.size(); ++ci) {
+        const int32_t end = prompt.checkpoints[ci];
         if (end <= reused) continue;
+        // Optimization: coalesce tiny intermediate checkpoints (< 512 tokens apart) so incremental
+        // prefills are not fragmented into small low-efficiency chunks + redundant 250 MB save_prefix D2H.
+        const bool is_last_ckpt = (ci + 2 >= prompt.checkpoints.size()) || (end >= size);
+        if (!is_last_ckpt && (end - last_ckpt_pos) < 512) continue;
         while (s.state.n_pos < end) {
             if (!alive()) {
                 forget_cache();
@@ -414,6 +451,10 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
                     capture.mtp_pos = s.draft->position();
                 }
             }
+            if (prompt.has_vision && prompt.emb_overrides.size() == prompt.tokens.size()) {
+                capture.emb_overrides = prompt.emb_overrides.data() + s.state.n_pos;
+            }
+            if (tel && count > tel->effective_n_ubatch) tel->effective_n_ubatch = count;
             forward(next, count, s.state.n_pos + count == size ? logits_.data() : nullptr, capture);
             if (s.draft) {
                 if (capture.mtp_qsa_filled) s.draft->set_position(s.draft->position() + count);
@@ -428,7 +469,8 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
                 metrics_snapshot_.active_context_tokens = s.state.n_pos;
             }
         }
-        if (cache) {
+        if (effective_cache) {
+            const auto ts0 = Clock::now();
             Checkpoint checkpoint;
 #ifdef QWEN4_ENABLE_SYCL
             if (use_gpu_) checkpoint.trunk = gpu_.save_prefix(s.state);
@@ -440,13 +482,20 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
                 std::copy_n(residuals_.begin(), HC_DIM, checkpoint.last_residual.begin());
             }
             s.checkpoints.push_back(std::move(checkpoint));
+            last_ckpt_pos = end;
+            if (tel) {
+                tel->save_prefix_ms += std::chrono::duration<double, std::milli>(Clock::now() - ts0).count();
+            }
         }
     }
-    if (cache) {
+    if (tel) {
+        tel->prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - pf_compute_start).count();
+    }
+    if (effective_cache) {
         s.last_prompt_size = size;
         s.history = prompt.tokens;
         s.prompt_logits = logits_;
-    } else {
+    } else if (!prompt.has_vision) {
         forget_cache();
     }
     {
@@ -511,8 +560,23 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
         }
     } finish_inference{*this, result};
 
+#ifdef QWEN4_ENABLE_SYCL
+    const GpuStats g0 = use_gpu_ ? gpu_.stats() : GpuStats{};
+#endif
+    result.telemetry.effective_n_batch = batch_;
+    result.telemetry.used_gpu = use_gpu_;
+    struct ClearVisionGuard {
+        ServeSession & sess;
+        bool has_vision;
+        ~ClearVisionGuard() {
+#ifdef QWEN4_ENABLE_SYCL
+            if (has_vision && sess.use_gpu_) sess.gpu_.clear_mrope();
+#endif
+        }
+    } vision_guard{*this, prompt.has_vision};
+
     try {
-        result.cached_tokens = prefill(prompt, options.cache_prompt, alive);
+        result.cached_tokens = prefill(prompt, options.cache_prompt, alive, &result.telemetry);
         if (result.cached_tokens < 0 || !alive()) {
             result.finish = FinishReason::cancelled;
             return result;
@@ -600,8 +664,10 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
             if (!gpu_draft) capture.residuals = residuals_.data() + HC_DIM;
             capture.topk2 = &second;
             forward(pair, 2, logits_.data(), capture);
+            ++result.telemetry.mtp_drafted;
             const int32_t verified = capture.topk_filled ? first.id[0] : sampler.sample(first_logits_);
             if (proposal == verified && !std::getenv("QWEN4_MTP_FORCE_REJECT")) {
+                ++result.telemetry.mtp_accepted;
                 if (!publish(proposal)) break;
                 next = capture.topk_filled ? second.id[0] : sampler.sample(logits_);
                 pending = proposal;
@@ -620,6 +686,32 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
             }
         }
         if (speculating) s.draft->restore(draft_prompt);
+        if (result.completion_tokens > 0) {
+            result.telemetry.decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - decode_started).count();
+        }
+#ifdef QWEN4_ENABLE_SYCL
+        if (use_gpu_) {
+            const GpuStats g1 = gpu_.stats();
+            auto & t = result.telemetry;
+            t.h2d_bytes = g1.h2d_bytes >= g0.h2d_bytes ? (g1.h2d_bytes - g0.h2d_bytes) : 0;
+            t.d2h_bytes = g1.d2h_bytes >= g0.d2h_bytes ? (g1.d2h_bytes - g0.d2h_bytes) : 0;
+            t.h2d_ms = std::max(0.0, g1.h2d_ms - g0.h2d_ms);
+            t.d2h_ms = std::max(0.0, g1.d2h_ms - g0.d2h_ms);
+            t.pf_stream_experts = g1.pf_stream_experts >= g0.pf_stream_experts ? (g1.pf_stream_experts - g0.pf_stream_experts) : 0;
+            t.pf_stream_bytes = g1.pf_stream_bytes >= g0.pf_stream_bytes ? (g1.pf_stream_bytes - g0.pf_stream_bytes) : 0;
+            t.pf_stream_ms = std::max(0.0, g1.pf_stream_ms - g0.pf_stream_ms);
+            t.pf_cpu_moe_ms = std::max(0.0, g1.pf_cpu_moe_ms - g0.pf_cpu_moe_ms);
+            t.head_alias_restore_ms = std::max(0.0, g1.head_alias_restore_ms - g0.head_alias_restore_ms);
+            t.moe_hits = g1.moe_hits >= g0.moe_hits ? (g1.moe_hits - g0.moe_hits) : 0;
+            t.moe_lookups = g1.moe_lookups >= g0.moe_lookups ? (g1.moe_lookups - g0.moe_lookups) : 0;
+            t.prefill_gpu_experts = g1.prefill_gpu_experts >= g0.prefill_gpu_experts ? (g1.prefill_gpu_experts - g0.prefill_gpu_experts) : 0;
+            t.prefill_cpu_experts = g1.prefill_cpu_experts >= g0.prefill_cpu_experts ? (g1.prefill_cpu_experts - g0.prefill_cpu_experts) : 0;
+            t.kv_grow_pages = g1.kv_grow_pages;
+            t.kv_grow_max_pages = g1.kv_grow_max_pages;
+            t.kv_host_pages = g1.kv_host_pages;
+            t.pinned_host_bytes = g1.pinned_host_bytes;
+        }
+#endif
         finish_inference.completed = result.finish != FinishReason::cancelled;
         return result;
     } catch (...) {

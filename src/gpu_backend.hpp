@@ -3,6 +3,7 @@
 #include "gguf_loader.hpp"
 #include "model.hpp"
 #include "state.hpp"
+#include "vision_encoder.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -125,6 +126,21 @@ struct GpuStats {
     double verify_qsa_selfcheck_scale = 0.0;
     uint32_t bridge_errors = 0;
     double bridge_busy_ms = 0.0;
+    // Full-pipeline transfer & memory telemetry (always-on, zero-sync scalar counters)
+    uint64_t h2d_bytes = 0;
+    uint64_t d2h_bytes = 0;
+    double h2d_ms = 0.0;
+    double d2h_ms = 0.0;
+    uint64_t pf_stream_experts = 0;
+    uint64_t pf_stream_bytes = 0;
+    double pf_stream_ms = 0.0;
+    double pf_cpu_moe_ms = 0.0;
+    double head_alias_restore_ms = 0.0;
+    size_t pinned_host_bytes = 0;
+    int32_t kv_grow_pages = 0;
+    int32_t kv_grow_max_pages = 0;
+    int32_t kv_host_pages = 0;
+    int32_t last_ubatch = 0;
 };
 
 class Qwen4GpuEngine {
@@ -178,6 +194,18 @@ public:
     std::string pci_address() const;
     uint64_t device_memory_bytes() const;
     void reset_stats();
+
+    // Multimodal 3D interleaved M-RoPE table ([n_cells][3] = {t, h, w}) & decode delta.
+    // nullptr / 0 restores exact 1D text-only fast path with zero overhead.
+    void set_mrope(const int32_t * host_pos_thw, int32_t n_cells, int32_t delta);
+    void clear_mrope();
+
+    // Run VisionEncoder on GPU borrowing d_output alias VRAM (0 persistent VRAM, 0 MoE cache eviction).
+    bool encode_vision(const VisionEncoder & enc,
+                       const ProcessedMedia & media,
+                       std::vector<float> & out_embeds,
+                       VisionEncodeStats & vstats,
+                       std::string & err);
 
 private:
     struct Impl;

@@ -3329,6 +3329,14 @@ inline void launch_deltanet_conv_recurrent_t2(
 // QSA GPU Preparation & Indexer Pool/Scoring Kernels
 // ============================================================================
 
+inline int32_t mrope_resolve_pos(const int32_t * mrope_tab, int32_t mrope_cells,
+                                 int32_t mrope_delta, int32_t cell_pos, int pair_idx) {
+    if (mrope_tab && cell_pos >= 0 && cell_pos < mrope_cells) {
+        return mrope_tab[static_cast<size_t>(cell_pos) * 3 + (pair_idx % 3)];
+    }
+    return cell_pos + mrope_delta;
+}
+
 // MTP prefill helper: RMSNorm + imRoPE on K [n_tokens, N_KV_HEADS * HEAD_DIM] and pack K/V to FP16.
 inline void launch_mtp_kv_rope_fp16(
         sycl::queue & q,
@@ -3338,7 +3346,10 @@ inline void launch_mtp_kv_rope_fp16(
         uint16_t * k_fp16_out,
         uint16_t * v_fp16_out,
         int32_t start_pos,
-        int32_t n_tokens) {
+        int32_t n_tokens,
+        const int32_t * mrope_tab = nullptr,
+        int32_t mrope_cells = 0,
+        int32_t mrope_delta = 0) {
     constexpr int HEADS_PER_TOK = N_KV_HEADS * 2;
     const int32_t total_heads = n_tokens * HEADS_PER_TOK;
     const size_t n_wgs = static_cast<size_t>((total_heads + SGS_PER_WG - 1) / SGS_PER_WG);
@@ -3370,7 +3381,8 @@ inline void launch_mtp_kv_rope_fp16(
                 }
                 for (int p_blk = 0; p_blk < 2; ++p_blk) {
                     const int pair_idx = p_blk * SG_SIZE + lid;
-                    const float theta = static_cast<float>(pos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
+                    const int32_t rpos = mrope_resolve_pos(mrope_tab, mrope_cells, mrope_delta, pos, pair_idx);
+                    const float theta = static_cast<float>(rpos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
                     const float cs = sycl::cos(theta);
                     const float sn = sycl::sin(theta);
                     const float x0 = v[p_blk];
@@ -3406,7 +3418,10 @@ inline void launch_qsa_qkv_rope_pack(
         uint16_t * v_fp16_out,
         int32_t start_pos,
         int32_t n_tokens,
-        int32_t qkv_stride = 0) {
+        int32_t qkv_stride = 0,
+        const int32_t * mrope_tab = nullptr,
+        int32_t mrope_cells = 0,
+        int32_t mrope_delta = 0) {
     constexpr int HEADS_PER_TOK = N_Q_HEADS + N_KV_HEADS + N_KV_HEADS;
     const int32_t total_heads = n_tokens * HEADS_PER_TOK;
     const size_t n_wgs = static_cast<size_t>((total_heads + SGS_PER_WG - 1) / SGS_PER_WG);
@@ -3449,7 +3464,8 @@ inline void launch_qsa_qkv_rope_pack(
                 }
                 for (int p_blk = 0; p_blk < 2; ++p_blk) {
                     const int pair_idx = p_blk * SG_SIZE + lid;
-                    const float theta = static_cast<float>(pos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
+                    const int32_t rpos = mrope_resolve_pos(mrope_tab, mrope_cells, mrope_delta, pos, pair_idx);
+                    const float theta = static_cast<float>(rpos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
                     const float cs = sycl::cos(theta);
                     const float sn = sycl::sin(theta);
                     const float x0 = v[p_blk];
@@ -3483,7 +3499,8 @@ inline void launch_qsa_qkv_rope_pack(
                 }
                 for (int p_blk = 0; p_blk < 2; ++p_blk) {
                     const int pair_idx = p_blk * SG_SIZE + lid;
-                    const float theta = static_cast<float>(pos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
+                    const int32_t rpos = mrope_resolve_pos(mrope_tab, mrope_cells, mrope_delta, pos, pair_idx);
+                    const float theta = static_cast<float>(rpos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
                     const float cs = sycl::cos(theta);
                     const float sn = sycl::sin(theta);
                     const float x0 = v[p_blk];
@@ -3931,7 +3948,10 @@ inline void launch_qsa_indexer_prep(
         float * tail_k_raw,
         uint16_t * pooled_k,
         int32_t start_pos,
-        int32_t n_tokens) {
+        int32_t n_tokens,
+        const int32_t * mrope_tab = nullptr,
+        int32_t mrope_cells = 0,
+        int32_t mrope_delta = 0) {
     const float theta_scale = sycl::pow(ROPE_FREQ_BASE, -2.0f / static_cast<float>(ROPE_DIM));
     {
         const int32_t total_q_heads = n_tokens * IDX_HEADS;
@@ -3961,7 +3981,8 @@ inline void launch_qsa_indexer_prep(
                 }
                 for (int p_blk = 0; p_blk < 2; ++p_blk) {
                     const int pair_idx = p_blk * SG_SIZE + lid;
-                    const float theta = static_cast<float>(pos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
+                    const int32_t rpos = mrope_resolve_pos(mrope_tab, mrope_cells, mrope_delta, pos, pair_idx);
+                    const float theta = static_cast<float>(rpos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
                     const float cs = sycl::cos(theta);
                     const float sn = sycl::sin(theta);
                     const float x0 = v[p_blk];
@@ -4015,7 +4036,8 @@ inline void launch_qsa_indexer_prep(
                 }
                 for (int p_blk = 0; p_blk < 2; ++p_blk) {
                     const int pair_idx = p_blk * SG_SIZE + lid;
-                    const float theta = static_cast<float>(blk_pos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
+                    const int32_t rpos = mrope_resolve_pos(mrope_tab, mrope_cells, mrope_delta, blk_pos, pair_idx);
+                    const float theta = static_cast<float>(rpos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
                     const float cs = sycl::cos(theta);
                     const float sn = sycl::sin(theta);
                     const float x0 = v[p_blk];
@@ -4065,7 +4087,8 @@ inline void launch_qsa_prep_pack_t1(
         float * tail_k_raw,
         uint16_t * pooled_k,
         int32_t pos_scalar,
-        const int32_t * pos_dev = nullptr) {
+        const int32_t * pos_dev = nullptr,
+        const int32_t * mrope_delta_dev = nullptr) {
     // 4 WGs x 128 threads (32 SGs): 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k
     const float theta_scale = sycl::pow(ROPE_FREQ_BASE, -2.0f / static_cast<float>(ROPE_DIM));
     q.parallel_for(
@@ -4073,6 +4096,7 @@ inline void launch_qsa_prep_pack_t1(
         [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
             // A command graph bakes the arguments, so the position comes from device memory there.
             const int32_t pos = pos_dev ? pos_dev[0] : pos_scalar;
+            const int32_t mdelta = mrope_delta_dev ? mrope_delta_dev[0] : 0;
             auto sg = item.get_sub_group();
             const int32_t sg_g = static_cast<int32_t>(item.get_global_id(0)) / SG_SIZE;
             if (sg_g >= 25) return;
@@ -4100,7 +4124,7 @@ inline void launch_qsa_prep_pack_t1(
                 }
                 for (int p_blk = 0; p_blk < 2; ++p_blk) {
                     const int pair_idx = p_blk * SG_SIZE + lid;
-                    const float theta = static_cast<float>(pos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
+                    const float theta = static_cast<float>(pos + mdelta) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
                     const float cs = sycl::cos(theta);
                     const float sn = sycl::sin(theta);
                     const float x0 = v[p_blk];
@@ -4129,7 +4153,7 @@ inline void launch_qsa_prep_pack_t1(
                 }
                 for (int p_blk = 0; p_blk < 2; ++p_blk) {
                     const int pair_idx = p_blk * SG_SIZE + lid;
-                    const float theta = static_cast<float>(pos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
+                    const float theta = static_cast<float>(pos + mdelta) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
                     const float cs = sycl::cos(theta);
                     const float sn = sycl::sin(theta);
                     const float x0 = v[p_blk];
@@ -4166,7 +4190,7 @@ inline void launch_qsa_prep_pack_t1(
                 }
                 for (int p_blk = 0; p_blk < 2; ++p_blk) {
                     const int pair_idx = p_blk * SG_SIZE + lid;
-                    const float theta = static_cast<float>(pos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
+                    const float theta = static_cast<float>(pos + mdelta) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
                     const float cs = sycl::cos(theta);
                     const float sn = sycl::sin(theta);
                     const float x0 = v[p_blk];
@@ -4207,7 +4231,7 @@ inline void launch_qsa_prep_pack_t1(
                     }
                     for (int p_blk = 0; p_blk < 2; ++p_blk) {
                         const int pair_idx = p_blk * SG_SIZE + lid;
-                        const float theta = static_cast<float>(blk_pos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
+                        const float theta = static_cast<float>(blk_pos + mdelta) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
                         const float cs = sycl::cos(theta);
                         const float sn = sycl::sin(theta);
                         const float x0 = v[p_blk];
@@ -4240,7 +4264,8 @@ inline void launch_qsa_prep_pack_t2(
         const float * idx_k_norm_w,
         float * tail_k_raw,
         uint16_t * pooled_k,
-        const int32_t * pos_dev) {
+        const int32_t * pos_dev,
+        const int32_t * mrope_delta_dev = nullptr) {
     constexpr int32_t Q_RAW_ROWS    = N_Q_HEADS * HEAD_DIM * 2;
     constexpr int32_t KV_RAW_ROWS   = N_KV_HEADS * HEAD_DIM;
     constexpr int32_t TOTAL_QKV_ROW = Q_RAW_ROWS + 2 * KV_RAW_ROWS;
@@ -4256,6 +4281,7 @@ inline void launch_qsa_prep_pack_t2(
             const int32_t sg_g = static_cast<int32_t>(item.get_global_id(0)) / SG_SIZE;
             if (sg_g >= 49) return;
             const int lid = static_cast<int>(sg.get_local_id()[0]);
+            const int32_t mdelta = mrope_delta_dev ? mrope_delta_dev[0] : 0;
 
             if (sg_g == 24) {
                 // Token 1 can complete the block containing token 0.
@@ -4290,7 +4316,7 @@ inline void launch_qsa_prep_pack_t2(
                         }
                         for (int p_blk = 0; p_blk < 2; ++p_blk) {
                             const int pair_idx = p_blk * SG_SIZE + lid;
-                            const float theta = static_cast<float>(blk_pos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
+                            const float theta = static_cast<float>(blk_pos + mdelta) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
                             const float cs = sycl::cos(theta);
                             const float sn = sycl::sin(theta);
                             const float x0 = v[p_blk];
@@ -4334,7 +4360,7 @@ inline void launch_qsa_prep_pack_t2(
                 }
                 for (int p_blk = 0; p_blk < 2; ++p_blk) {
                     const int pair_idx = p_blk * SG_SIZE + lid;
-                    const float theta = static_cast<float>(pos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
+                    const float theta = static_cast<float>(pos + mdelta) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
                     const float cs = sycl::cos(theta);
                     const float sn = sycl::sin(theta);
                     const float x0 = v[p_blk];
@@ -4363,7 +4389,7 @@ inline void launch_qsa_prep_pack_t2(
                 }
                 for (int p_blk = 0; p_blk < 2; ++p_blk) {
                     const int pair_idx = p_blk * SG_SIZE + lid;
-                    const float theta = static_cast<float>(pos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
+                    const float theta = static_cast<float>(pos + mdelta) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
                     const float cs = sycl::cos(theta);
                     const float sn = sycl::sin(theta);
                     const float x0 = v[p_blk];
@@ -4400,7 +4426,7 @@ inline void launch_qsa_prep_pack_t2(
                 }
                 for (int p_blk = 0; p_blk < 2; ++p_blk) {
                     const int pair_idx = p_blk * SG_SIZE + lid;
-                    const float theta = static_cast<float>(pos) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
+                    const float theta = static_cast<float>(pos + mdelta) * sycl::pow(theta_scale, static_cast<float>(pair_idx));
                     const float cs = sycl::cos(theta);
                     const float sn = sycl::sin(theta);
                     const float x0 = v[p_blk];

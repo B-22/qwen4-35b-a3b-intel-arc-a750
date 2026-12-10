@@ -3,6 +3,7 @@
 #include "model.hpp"
 #include "mtp.hpp"
 #include "tokenizer.hpp"
+#include "vision_encoder.hpp"
 
 #ifdef QWEN4_ENABLE_SYCL
 #include "gpu_backend.hpp"
@@ -36,6 +37,11 @@ struct ChatPrompt {
     std::vector<int32_t> tokens;
     // Sorted prefix lengths at which to retain a checkpoint, including the full prompt.
     std::vector<int32_t> checkpoints;
+    // Optional native multimodal fields (empty / false for text-only fast path)
+    bool has_vision = false;
+    std::vector<const float *> emb_overrides; // size == tokens.size() when has_vision
+    std::vector<int32_t> mrope_pos_thw;       // size == tokens.size() * 3 when has_vision
+    int32_t mrope_delta = 0;
 };
 
 struct GenerateOptions {
@@ -50,11 +56,41 @@ struct GenerateOptions {
 
 enum class FinishReason { stop, length, cancelled };
 
+struct RequestEngineTelemetry {
+    double cache_match_ms = 0.0;
+    double prefill_ms = 0.0;
+    double save_prefix_ms = 0.0;
+    double decode_ms = 0.0;
+    double head_alias_restore_ms = 0.0;
+    uint64_t h2d_bytes = 0;
+    uint64_t d2h_bytes = 0;
+    double h2d_ms = 0.0;
+    double d2h_ms = 0.0;
+    uint64_t pf_stream_experts = 0;
+    uint64_t pf_stream_bytes = 0;
+    double pf_stream_ms = 0.0;
+    double pf_cpu_moe_ms = 0.0;
+    uint64_t moe_hits = 0;
+    uint64_t moe_lookups = 0;
+    uint64_t prefill_gpu_experts = 0;
+    uint64_t prefill_cpu_experts = 0;
+    int32_t kv_grow_pages = 0;
+    int32_t kv_grow_max_pages = 0;
+    int32_t kv_host_pages = 0;
+    size_t pinned_host_bytes = 0;
+    int32_t effective_n_batch = 0;
+    int32_t effective_n_ubatch = 0;
+    uint64_t mtp_drafted = 0;
+    uint64_t mtp_accepted = 0;
+    bool used_gpu = false;
+};
+
 struct GenerateResult {
     int32_t prompt_tokens = 0;
     int32_t cached_tokens = 0;
     int32_t completion_tokens = 0;
     FinishReason finish = FinishReason::stop;
+    RequestEngineTelemetry telemetry;
 };
 
 struct InferenceRates {
@@ -111,6 +147,13 @@ public:
     int waiting_requests() const { return waiting_requests_.load(); }
     InferenceSpeed inference_speed() const;
     SessionMetrics session_metrics() const;
+
+    // Encode preprocessed media on the session's GPU (serialized with inference, 0 persistent VRAM).
+    bool encode_vision(const VisionEncoder & enc,
+                       const ProcessedMedia & media,
+                       std::vector<float> & out_embeds,
+                       VisionEncodeStats & vstats,
+                       std::string & err);
 
     // emit returns false when a stop sequence is found or the client disconnects.
     GenerateResult generate(const ChatPrompt & prompt, const GenerateOptions & options,
@@ -174,7 +217,7 @@ private:
     void refresh_metrics_snapshot(const GenerateResult * finished = nullptr);
     void forward(const int32_t * tokens, int32_t count, float * logits, ForwardCapture & capture);
     void forget_cache();
-    int32_t prefill(const ChatPrompt & prompt, bool cache, const std::function<bool()> & alive);
+    int32_t prefill(const ChatPrompt & prompt, bool cache, const std::function<bool()> & alive, RequestEngineTelemetry * tel = nullptr);
     int32_t propose_on_host(const int32_t * tokens, int32_t count);
 };
 
