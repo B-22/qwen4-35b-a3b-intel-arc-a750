@@ -324,7 +324,7 @@ inline void matmul_xmx_impl(
 // INT8 XMX (8x8x32 DPAS, 234 TOPS on Arc A750) dense prefill matmul for Q8_0, Q5_K, Q4_K.
 // 128 tokens x 64 rows per work-group (4x4 sub-groups of 8, TM=4, TN=2).
 // Keeps weights and BlockQ8_1 activations in native int8x4 VNNI-4 format with zero fp16 conversion.
-template <GGMLType WType>
+template <GGMLType WType, bool IS_SOA = false>
 inline void matmul_xmx_i8_impl(
         sycl::queue & q,
         const uint8_t * w_data,
@@ -414,11 +414,22 @@ inline void matmul_xmx_i8_impl(
                         int32_t * bdst = b_i32 + b_sub * (8 * BN) + b_row_l;
                         if (row_valid && kb32 < nb32) {
                             if constexpr (WType == GGMLType::Q8_0) {
-                                const uint8_t * blk = row_ptr + static_cast<size_t>(kb32) * 36;
-                                dl_ptr[b_sub * BN + b_row_l] = f16_at(blk);
-                                #pragma unroll
-                                for (int p = 0; p < 8; ++p) {
-                                    bdst[p * BN] = *reinterpret_cast<const int32_t *>(blk + 4 + p * 4);
+                                if constexpr (IS_SOA) {
+                                    const size_t d_off = (static_cast<size_t>(n_out) * static_cast<size_t>(n_in) + 63u) & ~size_t(63u);
+                                    const uint8_t * qs_ptr = w_data + static_cast<size_t>(row) * static_cast<size_t>(n_in) + static_cast<size_t>(kb32) * 32;
+                                    const sycl::half * d_row = reinterpret_cast<const sycl::half *>(w_data + d_off) + static_cast<size_t>(row) * nb32;
+                                    dl_ptr[b_sub * BN + b_row_l] = static_cast<float>(d_row[kb32]);
+                                    const sycl::int4 v0 = *reinterpret_cast<const sycl::int4 *>(qs_ptr);
+                                    const sycl::int4 v1 = *reinterpret_cast<const sycl::int4 *>(qs_ptr + 16);
+                                    bdst[0 * BN] = v0.x(); bdst[1 * BN] = v0.y(); bdst[2 * BN] = v0.z(); bdst[3 * BN] = v0.w();
+                                    bdst[4 * BN] = v1.x(); bdst[5 * BN] = v1.y(); bdst[6 * BN] = v1.z(); bdst[7 * BN] = v1.w();
+                                } else {
+                                    const uint8_t * blk = row_ptr + static_cast<size_t>(kb32) * 36;
+                                    dl_ptr[b_sub * BN + b_row_l] = f16_at(blk);
+                                    #pragma unroll
+                                    for (int p = 0; p < 8; ++p) {
+                                        bdst[p * BN] = *reinterpret_cast<const int32_t *>(blk + 4 + p * 4);
+                                    }
                                 }
                             } else if constexpr (WType == GGMLType::Q4_K || WType == GGMLType::Q5_K) {
                                 constexpr int BB = (WType == GGMLType::Q4_K) ? 144 : 176;
@@ -543,6 +554,18 @@ inline void launch_matmul_q8_1_xmx(
         }
     }
     xmx_detail::matmul_xmx_impl<WType, 4, 4, 4>(q, w_data, row_bytes, n_in, n_out, x_q8, nullptr, y, y_stride, n_tokens);
+}
+
+inline void launch_matmul_q8_soa_xmx(
+        sycl::queue & q,
+        const uint8_t * w_soa,
+        int32_t n_in,
+        int32_t n_out,
+        const BlockQ8_1 * x_q8,
+        float * y,
+        int32_t y_stride,
+        int32_t n_tokens) {
+    xmx_detail::matmul_xmx_i8_impl<GGMLType::Q8_0, true>(q, w_soa, 0, n_in, n_out, x_q8, y, y_stride, n_tokens);
 }
 
 template <GGMLType WType>
