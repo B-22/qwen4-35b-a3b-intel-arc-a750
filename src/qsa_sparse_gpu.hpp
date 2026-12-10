@@ -1403,7 +1403,12 @@ inline void launch_qsa_host_cache_fill_pf(
     constexpr int WANT = 2 * QSA_HCACHE_WAYS;
     const int32_t n_sets = kv.cache_blocks / WAYS;
     if (n_sets <= 0) return;
-    const int32_t n_samp = std::min<int32_t>(cnt, 4);
+    static const int32_t samp_cfg = [] {
+        const char * v = std::getenv("QWEN4_PF_HC_SAMP");
+        const int x = v ? std::atoi(v) : 4;
+        return std::clamp(x, 1, 32);
+    }();
+    const int32_t n_samp = std::min<int32_t>(cnt, samp_cfg);
     const int32_t n_ent  = n_samp * IDX_TOP_BLOCKS;
     const int32_t fill_wgs = std::min<int32_t>(n_sets, MAX_FILL_WGS);
     const int32_t wg_mask = fill_wgs - 1;

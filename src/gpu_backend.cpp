@@ -2722,7 +2722,7 @@ struct Qwen4GpuEngine::Impl {
         d_cpu_moe_out      = uf(u.u_cpu_out);
         d_tok_list         = ui(u.u_tok_list);
         d_slot_list        = ui(u.u_slot_list);
-        d_tok_exp          = reinterpret_cast<sycl::half *>(base + u.u_tok_exp);
+        d_tok_exp          = reinterpret_cast<sycl::ext::oneapi::bfloat16 *>(base + u.u_tok_exp);
         d_pf_shexp_gate    = uf(u.u_pf_sh_gate);
         d_pf_shexp_up      = uf(u.u_pf_sh_up);
         d_pf_shexp_out     = uf(u.u_pf_sh_out);
@@ -2993,7 +2993,7 @@ struct Qwen4GpuEngine::Impl {
     float *   d_cpu_moe_out      = nullptr;
     int32_t * d_tok_list         = nullptr;
     int32_t * d_slot_list        = nullptr;
-    sycl::half * d_tok_exp       = nullptr;
+    sycl::ext::oneapi::bfloat16 * d_tok_exp = nullptr;
 
     // Strata dynamic cache metadata
     std::vector<SlotMeta> slots;
@@ -3841,7 +3841,8 @@ struct Qwen4GpuEngine::Impl {
         const int32_t decode_rows = w.mtp ? 2 : 1;
         const int32_t C = std::max(1, opts.max_ctx);
         max_blocks = (C + IDX_KPOOL - 1) / IDX_KPOOL;
-        idx_score_chunk = std::min(B, 128);
+        const int32_t qsa_chunk_cfg = std::clamp(env_int("QWEN4_QSA_CHUNK", 128), 32, 256);
+        idx_score_chunk = std::min(B, qsa_chunk_cfg);
 
         // Allocate pinned host staging buffers first (sized to cover 256K prefill indexer scores).
         const size_t min_prefill_io =
