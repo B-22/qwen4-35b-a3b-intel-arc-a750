@@ -329,6 +329,53 @@ void ServeSession::select_slot(const ChatPrompt & prompt, bool cache) {
 #endif
     }
     slot().last_used = ++slot_clock_;
+
+    // Enforce host KV RAM budget across inactive slots so multi-slot 100K contexts never
+    // evict Shard 1 MoE weights from the OS page cache or trigger swap/major page faults.
+    auto slot_kv_bytes = [](const SessionSlot & sl) -> size_t {
+        constexpr size_t PAGE_BYTES = static_cast<size_t>(KV_PAGE_TOKENS) * N_KV_HEADS * HEAD_DIM * sizeof(uint16_t);
+        size_t bytes = 0;
+        for (const auto & q : sl.state.qsa) {
+            for (const auto & pk : q.pages_k) if (pk) bytes += PAGE_BYTES;
+            for (const auto & pv : q.pages_v) if (pv) bytes += PAGE_BYTES;
+        }
+        if (sl.draft) {
+            const auto & dq = sl.draft->qsa_state();
+            for (const auto & pk : dq.pages_k) if (pk) bytes += PAGE_BYTES;
+            for (const auto & pv : dq.pages_v) if (pv) bytes += PAGE_BYTES;
+        }
+        return bytes;
+    };
+    static const size_t max_kv_bytes = []() -> size_t {
+        const char * e = std::getenv("QWEN4_MAX_SLOT_KV_MB");
+        const long mb = e ? std::strtol(e, nullptr, 10) : 2400L;
+        return mb > 0 ? static_cast<size_t>(mb) * 1024ULL * 1024ULL : 0ULL;
+    }();
+    if (max_kv_bytes > 0 && slots_.size() > 1) {
+        size_t total_kv = 0;
+        for (const auto & sp : slots_) total_kv += slot_kv_bytes(*sp);
+        while (total_kv > max_kv_bytes) {
+            size_t victim = slots_.size();
+            for (size_t i = 0; i < slots_.size(); ++i) {
+                if (i == active_slot_) continue;
+                if (slot_kv_bytes(*slots_[i]) == 0) continue;
+                if (victim == slots_.size() || slots_[i]->last_used < slots_[victim]->last_used) {
+                    victim = i;
+                }
+            }
+            if (victim == slots_.size()) break;
+            const size_t freed = slot_kv_bytes(*slots_[victim]);
+            auto & v = *slots_[victim];
+            v.state.reset();
+            if (v.draft) v.draft.emplace(model_.weights(), max_ctx_);
+            v.history.clear();
+            v.checkpoints.clear();
+            v.prompt_logits.clear();
+            v.swapped_prefix.reset();
+            v.last_prompt_size = 0;
+            total_kv = total_kv > freed ? total_kv - freed : 0;
+        }
+    }
 }
 
 bool ServeSession::encode_vision(const VisionEncoder & enc,

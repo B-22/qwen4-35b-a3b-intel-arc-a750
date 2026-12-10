@@ -1725,19 +1725,23 @@ struct Qwen4GpuEngine::Impl {
                            weights->token_embd.data + static_cast<size_t>(tokens[t]) * emb_row_bytes,
                            h_v_emb_pin + static_cast<size_t>(t) * D_MODEL, D_MODEL);
         }
+        const auto t_ple0 = clk::now();
         float * h_ple = host_state.scratch.ple_emb.data();
         ple_hash_and_gather(*weights, host_state.ple, tokens, 2, h_ple);
         std::memcpy(h_v_ple_pin, h_ple, static_cast<size_t>(2) * PLE_EMB_DIM * sizeof(float));
+        st.verify_pre_ple_ms += us(t_ple0, clk::now()) * 1e-3;
         h_v_pos_p[0]  = start_pos;
         h_v_pos_p[1]  = start_pos + 1;
         h_v_ring_p[0] = recr_conv_ring_pos[0];
         h_v_ring_p[1] = (recr_conv_ring_pos[0] + 1) & gpu::SSM_CONV_RING_MASK;
         // Every swap decided up to two steps ago is in the table from now on, and nothing younger.
+        const auto t_pr0 = clk::now();
         if (promo_batch >= 2) {
             const uint64_t visible = promo_batch - 2;
             promo_wait_batch(visible);
             promo_apply_upto(visible);
         }
+        st.verify_pre_promo_ms += us(t_pr0, clk::now()) * 1e-3;
         for (int32_t il = 0; il < N_LAYERS; ++il) {
             std::memset(h_v_flag[il], 0, 16 * sizeof(uint32_t));
             std::memset(h_v_ready[il], 0, 16 * sizeof(uint32_t));
@@ -1798,6 +1802,7 @@ struct Qwen4GpuEngine::Impl {
         }
 
         if (!qsa_gpu_off()) {
+            const auto t_kv0 = clk::now();
             // Sync VRAM stage [0, min(start_pos, qsa_stage_rows)) and pinned host pages
             // [qsa_stage_rows, start_pos) so verification works seamlessly up to 256K.
             for (int32_t qi = 0; qi < N_QSA_LAYERS; ++qi) {
@@ -1811,6 +1816,7 @@ struct Qwen4GpuEngine::Impl {
                     }
                 }
             }
+            st.verify_pre_kv_ms += us(t_kv0, clk::now()) * 1e-3;
         }
 
         const auto t0 = clk::now();
@@ -1831,6 +1837,7 @@ struct Qwen4GpuEngine::Impl {
         auto ev = host_graphs.submit(graph);
         st.verify_pre_ms += us(t_pre, t0) * 1e-3;
         const auto t1 = clk::now();
+        auto t_vmark = t1;
 
         // The host half of the step, in queue order. Once a wait kernel has been given up on the
         // step is wrong from that layer on: the remaining flags are raised at once so the graph
@@ -1868,6 +1875,7 @@ struct Qwen4GpuEngine::Impl {
                 host_flag_raise(h_v_flag[il]);
                 continue;
             }
+            st.verify_layer_us[il] += us(t_vmark, clk::now());
             for (int32_t t = 0; t < 2; ++t) {
                 moe_host_service_pkg(il, t, h_v_pkg[il] + static_cast<size_t>(t) * CTRL_BYTES,
                                      h_v_rows[il] + static_cast<size_t>(t) * D_MODEL,
@@ -1909,6 +1917,7 @@ struct Qwen4GpuEngine::Impl {
                 // Rows of both tokens first, the flag last: the wait kernels read after they see it.
                 if (n_tasks > 0) host_publish();
                 host_flag_raise_val(h_v_flag[il], 0x80u | (n0 > 0 ? 2u : 0u) | (n1 > 0 ? 4u : 0u));
+                t_vmark = clk::now();
             }
             moe_us += us(tb, clk::now());
             for (int32_t t = 0; t < 2; ++t) {
@@ -1921,6 +1930,7 @@ struct Qwen4GpuEngine::Impl {
             pending_promo_e  = -1;
         }
         const auto t2 = clk::now();
+        if (!failed) st.verify_layer_us[N_LAYERS] += us(t_vmark, t2);
         ev.wait_and_throw();
         const auto t3 = clk::now();
         if (failed || promo_copy_failed()) {

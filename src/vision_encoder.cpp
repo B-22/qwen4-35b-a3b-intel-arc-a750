@@ -263,6 +263,7 @@ struct VisionEncoder::Impl {
             return false;
         }
         mmap_base = static_cast<uint8_t *>(p);
+        ::madvise(mmap_base, mmap_size, MADV_RANDOM);
         path = file_path;
 
         size_t pos = 0;
@@ -459,6 +460,8 @@ struct VisionEncoder::Impl {
             convert_to_f32(*dnb,  lh.down_b);
         }
 
+        // Release mmproj file pages from host page cache (biases already copied to RAM) so text workloads keep Shard 1 resident.
+        ::madvise(mmap_base, mmap_size, MADV_DONTNEED);
         std::fprintf(stderr, "[vision] loaded mmproj header: %s (depth=%d dim=%d ffn=%d heads=%d out=%d pos=%dx%d, 0 MB VRAM resident)\n",
                      file_path.c_str(), cfg.depth, cfg.embed_dim, cfg.ffn_dim, cfg.num_heads, cfg.out_dim,
                      cfg.pos_grid_side, cfg.pos_grid_side);
@@ -978,6 +981,7 @@ struct VisionEncoder::Impl {
         stats.total_patches = total_patches;
         stats.vision_tokens = total_vis_tokens;
         stats.used_gpu = true;
+        ::madvise(mmap_base, mmap_size, MADV_DONTNEED);
         return true;
     }
 #endif

@@ -120,6 +120,10 @@ struct GpuStats {
     double verify_qsa_host_ms = 0.0;
     double verify_wait_moe_ms = 0.0;
     double verify_wait_qsa_ms = 0.0;
+    double verify_layer_us[64] = {};
+    double verify_pre_ple_ms = 0.0;
+    double verify_pre_promo_ms = 0.0;
+    double verify_pre_kv_ms = 0.0;
     // QWEN4_QSA_SELFCHECK=1: GPU sparse attention of the verification step against the CPU.
     uint64_t verify_qsa_selfcheck_n = 0;
     double verify_qsa_selfcheck_maxdiff = 0.0;

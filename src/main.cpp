@@ -728,6 +728,23 @@ int main(int argc, char ** argv) {
         if (gs.verify_steps > 0) {
             const double nv = static_cast<double>(gs.verify_steps);
             std::fprintf(stderr,
+                         "VERIFY-PRE: ple=%.3f promo=%.3f kv_sync=%.3f ms/step\n",
+                         gs.verify_pre_ple_ms / nv, gs.verify_pre_promo_ms / nv, gs.verify_pre_kv_ms / nv);
+            if (std::getenv("QWEN4_LAYER_TIMES") && gs.verify_layer_us[0] > 0.0) {
+                double gdn_sum = 0.0, qsa_sum = 0.0; int gdn_n = 0, qsa_n = 0;
+                std::fprintf(stderr, "VERIFY-LAYERTIMES us/step: pre=%.0f", gs.verify_layer_us[0] / nv);
+                for (int32_t i = 0; i < N_LAYERS; ++i) {
+                    const double v = gs.verify_layer_us[i + 1] / nv;
+                    std::fprintf(stderr, " L%d=%.0f", i, v);
+                    if (i < N_LAYERS - 1) {
+                        if (is_recr_layer(i + 1)) { gdn_sum += v; ++gdn_n; }
+                        else { qsa_sum += v; ++qsa_n; }
+                    }
+                }
+                std::fprintf(stderr, " | avg GDN=%.0f us (x%d) QSA=%.0f us (x%d)\n",
+                             gdn_n ? gdn_sum / gdn_n : 0.0, gdn_n, qsa_n ? qsa_sum / qsa_n : 0.0, qsa_n);
+            }
+            std::fprintf(stderr,
                          "VERIFY: steps=%llu timeouts=%llu | per-step ms: pre=%.3f hostloop=%.3f tail=%.3f post=%.3f "
                          "(moe_host=%.3f qsa_host=%.3f) gpu-wait moe=%.3f qsa=%.3f\n",
                          static_cast<unsigned long long>(gs.verify_steps),
