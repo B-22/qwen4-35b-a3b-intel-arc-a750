@@ -4,6 +4,7 @@
 #include "runtime_env.hpp"
 
 #include <algorithm>
+#include <sys/mman.h>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -529,6 +530,15 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
                 std::copy_n(residuals_.begin(), HC_DIM, checkpoint.last_residual.begin());
             }
             s.checkpoints.push_back(std::move(checkpoint));
+            static const size_t max_ckpts = []() -> size_t {
+                const char * e = std::getenv("QWEN4_MAX_CHECKPOINTS");
+                const long v = e ? std::strtol(e, nullptr, 10) : 4L;
+                return v >= 2 ? static_cast<size_t>(v) : 4U;
+            }();
+            while (s.checkpoints.size() > max_ckpts) {
+                // Keep checkpoints[0] (system prompt + tools) and drop the oldest middle checkpoint
+                s.checkpoints.erase(s.checkpoints.begin() + 1);
+            }
             last_ckpt_pos = end;
             if (tel) {
                 tel->save_prefix_ms += std::chrono::duration<double, std::milli>(Clock::now() - ts0).count();
@@ -537,6 +547,14 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
     }
     if (tel) {
         tel->prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - pf_compute_start).count();
+    }
+    if (size - reused >= 2048) {
+        const auto & shards = model_.weights().shards;
+        for (size_t si = 1; si < shards.size(); ++si) {
+            if (shards[si].addr && shards[si].size > 0) {
+                ::madvise(shards[si].addr, shards[si].size, MADV_DONTNEED);
+            }
+        }
     }
     if (effective_cache) {
         s.last_prompt_size = size;
