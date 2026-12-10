@@ -41,7 +41,7 @@ namespace qwen4::gpu { namespace fast {
 #define GEMVT2_GS_Q8_0_4096 4
 #endif
 #ifndef GEMVT2_GS_Q5_K_2048
-#define GEMVT2_GS_Q5_K_2048 2
+#define GEMVT2_GS_Q5_K_2048 1
 #endif
 #ifndef GEMVT2_GS_Q6_K_2048
 #define GEMVT2_GS_Q6_K_2048 2
