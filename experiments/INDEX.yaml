@@ -329,5 +329,54 @@ experiments:
     status: verified_wip
     metrics:
       dense_soa_q5k_est: "-0.4~0.6 ms/step decode (0 extra RAM)"
-      dual_expert_copy_ram: "39 GB > 31 GiB RAM (rejected; must keep single shared RAM expert layout)"
+      nvme_dual_layout: "Supported via on-demand mmap/pread streaming (0 extra resident RAM); tools/a750_pack.py dry-run verified on 29.84 GiB GGUF"
     doc: experiments/runtime/2026-12-11-model-packer-feasibility.md
+
+  - id: HW-006
+    date: "2026-12-11"
+    category: hardware
+    title: "Q4_K SoA (385.0 GB/s) / Q5_K SoA (271.9 GB/s) 与单 Query ESIMD FP16 XMX QSA (361.4 GB/s) 微基准"
+    evidence_level: microbenchmark
+    status: verified_hardware
+    metrics:
+      q4k_soa_lm_head: "941.31 -> 743.12 us (303.9 -> 385.0 GB/s, 91.0% GDDR6 roofline, max_abs_diff=0.0)"
+      q5k_soa_qkvg: "71.69 -> 63.64 us (241.3 -> 271.9 GB/s, 30L eq 2.151 -> 1.909 ms)"
+      esimd_xmx_qsa_r1: "5.658 -> 2.971 ms (1.90x, 361.4 GB/s, 16 KB SLM, 0 spill, max_abs=1.92e-4)"
+    doc: experiments/kernels/2026-12-11-esimd-xmx-qsa-and-q4k-soa.md
+
+  - id: PROD-009
+    date: "2026-12-11"
+    category: kernels
+    title: "单 Query 低 SLM (16 KB, 0 spill) ESIMD FP16 XMX QSA 预填内核"
+    evidence_level: end_to_end
+    status: verified_prod
+    metrics:
+      prefill_16k_tok_s: "1635.06 -> 1719.23 (+5.15%, profile 1772.29)"
+      prefill_15k_needle_tok_s: "1616.39 -> 1693.19 (8.912s, 100% ALPHA-7749-ZETA recall)"
+      prefill_32k_tok_s: "1624.85 -> 1715.16 (19.613 -> 18.553s, -1.06s)"
+      qsa_cpu_ms_16k: "2511.3 -> 2021.9 (-489.4 ms, -19.5%)"
+    doc: experiments/kernels/2026-12-11-esimd-xmx-qsa-and-q4k-soa.md
+
+  - id: PROD-010
+    date: "2026-12-11"
+    category: kernels
+    title: "Q4_K SoA (lm_head) 解码权重重排 (0 额外显存, 逐比特一致)"
+    evidence_level: end_to_end
+    status: verified_prod
+    metrics:
+      verify2_tail_ms: "1.638 -> 1.425 (-0.213 ms/step)"
+      decode_256_tok_s: "81.64 -> 82.12~82.38 (+0.68 tok/s)"
+    doc: experiments/kernels/2026-12-11-esimd-xmx-qsa-and-q4k-soa.md
+
+  - id: NEG-009
+    date: "2026-12-11"
+    category: kernels
+    title: "未融合 Q5_K SoA (拆分为 2 核) 与 hc_up 64-WG SLM 双 token 权重复用"
+    evidence_level: kernel_ab
+    status: rejected_reverted
+    metrics:
+      unfused_q5k_hostloop_ms: "19.871 -> 19.936 (+0.065 ms)"
+      hcup_64wg_slm_hostloop_ms: "19.871 -> 20.023 (+0.152 ms)"
+    root_cause: "未融合 Q5_K SoA 拆分 launch_gdn_qkvz_ba_q8_t2_fast 导致 Graph 增加 30 次启动/屏障抵消带宽收益；hc_up 的 1.65 MB w_up 已被 A750 16 MB L2 自动缓存，减半 WG 叠加 SLM 读 lo 反慢。"
+    retest_condition: "Q5_K SoA 仅在与 ssm_beta_alpha 保持单核融合（launch_gdn_qkvz_ba_q5k_soa_fused_t2）时重测；hc_up 不再尝试 64-WG SLM 方案。"
+    doc: experiments/kernels/2026-12-11-esimd-xmx-qsa-and-q4k-soa.md

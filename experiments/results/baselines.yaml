@@ -1,5 +1,5 @@
 schema_version: 1
-prod_commit: perf/strata-sycl-opt (Phase B ESIMD BF16 Grouped MoE + Phase A oneMKL dense prefill)
+prod_commit: perf/strata-sycl-opt (ESIMD FP16 XMX QSA + Q4_K SoA + ESIMD BF16 Grouped MoE + oneMKL dense + ThinLTO+PGO)
 prod_branch: perf/strata-sycl-opt
 model: "Qwen4-35B-A3B-UD-IQ4_XS + 40.96 GB lossless BF16 O_DIRECT PLE"
 recorded_at: "2026-12-11"
@@ -8,48 +8,42 @@ cli_exclusive_gpu:
   short_256tok_mtp:
     prompt: "C++ LRU cache (30 tok)"
     n_predict: 256
-    decode_tok_s: 81.43
+    decode_tok_s: 82.38
+    verify2_tail_ms: 1.425
     mtp_acceptance_pct: 93.9
-    draft_ms_per_step: 1.76
-    verify_ms_per_step: 22.05
-    verify_pre_ple_ms: 0.457
-    moe_hit_pct: 79.2
-    rss_mb: 15291
+    rss_mb: 15335
   long_15k_needle:
     n_tokens: 15091
     n_batch: 24576
-    prefill_wall_s: 9.371
-    prefill_wall_tok_s: 1610.45
-    prefill_profile_sum_ms: 9098.4
-    prefill_profile_tok_s: 1658.64
+    prefill_wall_s: 8.912
+    prefill_wall_tok_s: 1693.19
+    qsa_cpu_ms: 1882.1
     recall_pct: 100
   long_16k_cpp_code:
     n_tokens: 16136
     n_batch: 24576
-    prefill_wall_s: 9.830
-    prefill_wall_tok_s: 1641.49
-    prefill_profile_sum_ms: 9554.4
-    prefill_profile_tok_s: 1688.86
+    prefill_wall_s: 9.380
+    prefill_wall_tok_s: 1719.23
+    prefill_profile_tok_s: 1772.29
     breakdown_ms:
-      emb_ple: 769.2
-      hc: 1401.5
-      gdn_proj: 929.8
-      gdn_core: 1126.3
-      qsa_proj: 375.6
-      qsa_cpu: 2493.2
-      moe_r_sh: 355.3
-      moe_cached: 2081.0
-      moe_stream: 21.7
+      emb_ple: 778.4
+      hc: 1398.3
+      gdn_proj: 924.0
+      gdn_core: 1138.5
+      qsa_proj: 372.2
+      qsa_cpu: 2021.9
+      moe_r_sh: 361.3
+      moe_cached: 2082.2
+      moe_stream: 22.0
       moe_cpu: 0.0
       lm_head: 0.8
-  long_75k_multi_superchunk:
-    n_tokens: 75740
+  long_32k_cpp_code:
+    n_tokens: 31868
     n_batch: 24576
-    prefill_wall_s: 49.97
-    prefill_wall_tok_s: 1515.64
-    decode_tok_s: 63.96
-    mtp_acceptance_pct: 96.9
-    rss_mb: 25400
+    prefill_wall_s: 18.553
+    prefill_wall_tok_s: 1715.16
+    decode_tok_s: 68.20
+    rss_mb: 24391
 
 quality_regression:
   suite: "experiments/tools/quality_regression.py (5 domains)"
