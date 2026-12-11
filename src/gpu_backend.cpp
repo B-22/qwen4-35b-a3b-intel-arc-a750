@@ -2913,6 +2913,7 @@ struct Qwen4GpuEngine::Impl {
     bool kv_grow_on = false;
     int32_t kv_grow_max_pages = 10;
     int32_t qsa_vram_slabs_used = 0;
+    std::vector<uint8_t *> qsa_borrowed_slot_ptrs;
     int32_t qsa_vram_rows = 0;
     int32_t * d_qsa_vram_rows = nullptr;
     std::vector<uint8_t> h_kv_i8_stage;
@@ -4563,6 +4564,33 @@ struct Qwen4GpuEngine::Impl {
         flush_promotions();
         q_compute.wait_and_throw();
 
+        // Reclaim any Pool 3 MoE slots borrowed for elastic VRAM KV pages.
+        if (qsa_vram_slabs_used > 0) {
+            for (int32_t pg = 1; pg < qsa_max_pages; ++pg) {
+                if (pg < static_cast<int32_t>(qsa_page_in_vram.size()) && qsa_page_in_vram[pg]) {
+                    qsa_page_in_vram[pg] = 0;
+                    for (int32_t qi = 0; qi < N_QSA_LAYERS; ++qi) {
+                        h_qsa_k_pages[qi][pg] = nullptr;
+                        h_qsa_v_pages[qi][pg] = nullptr;
+                        q_compute.memcpy(d_qsa_k_pages[qi] + pg, h_qsa_k_pages[qi].data() + pg, sizeof(uint16_t *));
+                        q_compute.memcpy(d_qsa_v_pages[qi] + pg, h_qsa_v_pages[qi].data() + pg, sizeof(uint16_t *));
+                    }
+                }
+            }
+            for (uint8_t * ptr : qsa_borrowed_slot_ptrs) {
+                SlotMeta sm;
+                sm.ptr = ptr;
+                slots.push_back(sm);
+            }
+            qsa_borrowed_slot_ptrs.clear();
+            qsa_vram_slabs_used = 0;
+            if (qsa_vram_rows != qsa_stage_rows) {
+                qsa_vram_rows = qsa_stage_rows;
+                q_compute.memcpy(d_qsa_vram_rows, &qsa_vram_rows, sizeof(int32_t));
+            }
+            q_compute.wait_and_throw();
+        }
+
         // CPU and GPU experts quantize activations differently. A fresh prefill must
         // start from an empty residency table, independent of earlier conversations.
         for (auto & slot : slots) {
@@ -5049,6 +5077,9 @@ struct Qwen4GpuEngine::Impl {
             } else {
                 if (n_free_slots > 0) --n_free_slots;
             }
+        }
+        for (size_t s_i = new_n; s_i < slots.size(); ++s_i) {
+            qsa_borrowed_slot_ptrs.push_back(slots[s_i].ptr);
         }
         slots.resize(new_n);
         if (clock_hand >= static_cast<int32_t>(new_n)) clock_hand = 0;

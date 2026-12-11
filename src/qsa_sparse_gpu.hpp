@@ -365,19 +365,28 @@ inline void launch_qsa_indexer_score_t2(
                     b3 = sycl::fma(q1_3[2 * i + 0], kv0, b3);
                     b3 = sycl::fma(q1_3[2 * i + 1], kv1, b3);
                 }
+                // QSAROWS 4-head scatter-reduce (SG_SIZE=16): 8 shuffles/query instead of 16
+                const bool hi8 = (lid >= 8);
+                const bool hi4 = ((lid & 4) != 0);
+                auto reduce4_score = [&](float d0, float d1, float d2, float d3) -> float {
+                    const float r0 = (hi8 ? d2 : d0) + sycl::permute_group_by_xor(sg, hi8 ? d0 : d2, 8);
+                    const float r1 = (hi8 ? d3 : d1) + sycl::permute_group_by_xor(sg, hi8 ? d1 : d3, 8);
+                    float r = (hi4 ? r1 : r0) + sycl::permute_group_by_xor(sg, hi4 ? r0 : r1, 4);
+                    r += sycl::permute_group_by_xor(sg, r, 2);
+                    r += sycl::permute_group_by_xor(sg, r, 1);
+                    const float s1 = sycl::select_from_group(sg, r, 4);
+                    const float s2 = sycl::select_from_group(sg, r, 8);
+                    const float s3 = sycl::select_from_group(sg, r, 12);
+                    return (sycl::fmax(r, 0.0f) + sycl::fmax(s1, 0.0f) +
+                            sycl::fmax(s2, 0.0f) + sycl::fmax(s3, 0.0f)) * idx_scale;
+                };
                 if (b < nv0) {
-                    const float s0 = sycl::fmax(sycl::reduce_over_group(sg, a0, sycl::plus<float>()), 0.0f);
-                    const float s1 = sycl::fmax(sycl::reduce_over_group(sg, a1, sycl::plus<float>()), 0.0f);
-                    const float s2 = sycl::fmax(sycl::reduce_over_group(sg, a2, sycl::plus<float>()), 0.0f);
-                    const float s3 = sycl::fmax(sycl::reduce_over_group(sg, a3, sycl::plus<float>()), 0.0f);
-                    if (lid == 0) sc0[b] = (s0 + s1 + s2 + s3) * idx_scale;
+                    const float sc = reduce4_score(a0, a1, a2, a3);
+                    if (lid == 0) sc0[b] = sc;
                 }
                 {
-                    const float s0 = sycl::fmax(sycl::reduce_over_group(sg, b0, sycl::plus<float>()), 0.0f);
-                    const float s1 = sycl::fmax(sycl::reduce_over_group(sg, b1, sycl::plus<float>()), 0.0f);
-                    const float s2 = sycl::fmax(sycl::reduce_over_group(sg, b2, sycl::plus<float>()), 0.0f);
-                    const float s3 = sycl::fmax(sycl::reduce_over_group(sg, b3, sycl::plus<float>()), 0.0f);
-                    if (lid == 0) sc1[b] = (s0 + s1 + s2 + s3) * idx_scale;
+                    const float sc = reduce4_score(b0, b1, b2, b3);
+                    if (lid == 0) sc1[b] = sc;
                 }
             }
         });

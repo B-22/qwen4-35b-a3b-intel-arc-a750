@@ -17,6 +17,9 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#ifdef QWEN4_HAS_IO_URING
+#include <liburing.h>
+#endif
 #endif
 #include <immintrin.h>
 #include <numeric>
@@ -522,37 +525,47 @@ void ple_hash_and_gather(
             const int64_t n_groups = static_cast<int64_t>(groups.size());
             const MissEntry * const misses_ptr = misses.data();
             const std::pair<size_t, size_t> * const groups_ptr = groups.data();
-            struct AlignedIoPool {
-                uint8_t * base = nullptr;
-                int n_slots = 0;
-                AlignedIoPool() {
-                    n_slots = std::max(1, omp_get_max_threads());
-                    if (::posix_memalign(reinterpret_cast<void **>(&base), 4096, static_cast<size_t>(n_slots) * 8192) != 0) {
-                        base = nullptr;
+
+            // Coalesce sorted groups sharing the same 4K-aligned NVMe read window (<= 8 KiB)
+            struct PageRead {
+                uint64_t blk_off;
+                size_t read_len;
+                size_t grp_begin;
+                size_t grp_end;
+            };
+            thread_local std::vector<PageRead> page_reads;
+            page_reads.clear();
+            page_reads.reserve(static_cast<size_t>(n_groups));
+            for (int64_t g = 0; g < n_groups; ) {
+                const uint64_t rid0 = misses_ptr[groups_ptr[g].first].row_id;
+                const uint64_t abs0 = base_off + rid0 * row_bytes;
+                const uint64_t b_off = abs0 & ~4095ULL;
+                uint64_t b_end = (abs0 + row_bytes + 4095ULL) & ~4095ULL;
+                int64_t g2 = g + 1;
+                while (g2 < n_groups) {
+                    const uint64_t ridn = misses_ptr[groups_ptr[g2].first].row_id;
+                    const uint64_t absn = base_off + ridn * row_bytes;
+                    const uint64_t new_end = (absn + row_bytes + 4095ULL) & ~4095ULL;
+                    if (new_end - b_off <= 8192ULL && absn >= b_off) {
+                        if (new_end > b_end) b_end = new_end;
+                        ++g2;
+                    } else {
+                        break;
                     }
                 }
-                ~AlignedIoPool() { std::free(base); }
-            };
-            static AlignedIoPool s_io_pool;
-            uint8_t * const pool_base = s_io_pool.base;
-            const int pool_slots = s_io_pool.n_slots;
-#pragma omp parallel if(n_groups >= 4)
-            {
-                const int tid = omp_get_thread_num();
-                uint8_t * io_buf = (pool_base && tid >= 0 && tid < pool_slots) ? (pool_base + static_cast<size_t>(tid) * 8192) : nullptr;
-#pragma omp for schedule(dynamic, 1)
-                for (int64_t g = 0; g < n_groups; ++g) {
+                page_reads.push_back({b_off, static_cast<size_t>(b_end - b_off), static_cast<size_t>(g), static_cast<size_t>(g2)});
+                g = g2;
+            }
+
+            auto process_page_buf = [&](const PageRead & pr, const uint8_t * buf, ssize_t nread) {
+                for (size_t g = pr.grp_begin; g < pr.grp_end; ++g) {
                     const size_t gs = groups_ptr[g].first;
                     const size_t ge = groups_ptr[g].second;
                     const uint64_t rid = misses_ptr[gs].row_id;
                     const uint64_t abs_off = base_off + rid * row_bytes;
-                    const uint64_t blk_off = abs_off & ~4095ULL;
-                    const uint64_t blk_end = (abs_off + row_bytes + 4095ULL) & ~4095ULL;
-                    const size_t read_len = static_cast<size_t>(blk_end - blk_off);
-                    const ssize_t nread = io_buf ? ::pread(dfd, io_buf, read_len, static_cast<off_t>(blk_off)) : -1;
-                    const size_t in_blk = static_cast<size_t>(abs_off - blk_off);
+                    const size_t in_blk = static_cast<size_t>(abs_off - pr.blk_off);
                     if (nread >= static_cast<ssize_t>(in_blk + row_bytes)) {
-                        const uint8_t * row_ptr = io_buf + in_blk;
+                        const uint8_t * row_ptr = buf + in_blk;
                         g_ple_direct_cache.insert(rid, row_ptr, row_bytes);
                         for (size_t k = gs; k < ge; ++k) {
                             const size_t li = misses_ptr[k].lookup_idx;
@@ -563,9 +576,9 @@ void ple_hash_and_gather(
                     } else {
                         static std::atomic<int> err_printed{0};
                         if (err_printed.fetch_add(1) < 3) {
-                            std::fprintf(stderr, "[ple] O_DIRECT pread failed: rid=%llu off=%llu len=%zu nread=%zd errno=%d\n",
-                                         static_cast<unsigned long long>(rid), static_cast<unsigned long long>(blk_off),
-                                         read_len, nread, errno);
+                            std::fprintf(stderr, "[ple] O_DIRECT read failed: rid=%llu off=%llu len=%zu nread=%zd\n",
+                                         static_cast<unsigned long long>(rid), static_cast<unsigned long long>(pr.blk_off),
+                                         pr.read_len, nread);
                         }
                         for (size_t k = gs; k < ge; ++k) {
                             const size_t li = misses_ptr[k].lookup_idx;
@@ -573,6 +586,108 @@ void ple_hash_and_gather(
                             const int64_t h_i = static_cast<int64_t>(li % kTotalHeads);
                             std::memset(ple_emb_out + t * PLE_EMB_DIM + h_i * PLE_HEAD_DIM, 0, PLE_HEAD_DIM * sizeof(float));
                         }
+                    }
+                }
+            };
+
+            bool used_uring = false;
+#ifdef QWEN4_HAS_IO_URING
+            static const bool uring_disabled = (std::getenv("QWEN4_PLE_NO_URING") != nullptr);
+            if (!uring_disabled && !page_reads.empty()) {
+                struct PleUringPool {
+                    enum : unsigned { kQD = 512 };
+                    struct io_uring ring{};
+                    uint8_t * bufs = nullptr;
+                    bool ok = false;
+                    std::mutex mu;
+                    PleUringPool() {
+                        if (io_uring_queue_init(kQD, &ring, 0) == 0) {
+                            if (::posix_memalign(reinterpret_cast<void **>(&bufs), 4096, static_cast<size_t>(kQD) * 8192) == 0) {
+                                ok = true;
+                            } else {
+                                io_uring_queue_exit(&ring);
+                            }
+                        }
+                    }
+                    ~PleUringPool() {
+                        if (ok) {
+                            std::free(bufs);
+                            io_uring_queue_exit(&ring);
+                        }
+                    }
+                };
+                static PleUringPool s_uring;
+                if (s_uring.ok) {
+                    std::lock_guard<std::mutex> lk(s_uring.mu);
+                    const size_t n_reads = page_reads.size();
+                    std::vector<uint32_t> free_slots(PleUringPool::kQD);
+                    std::vector<size_t> slot_to_pr(PleUringPool::kQD, 0);
+                    for (uint32_t i = 0; i < PleUringPool::kQD; ++i) free_slots[i] = i;
+                    size_t submitted = 0, completed = 0;
+                    bool uring_err = false;
+                    while (completed < n_reads) {
+                        unsigned added = 0;
+                        while (submitted < n_reads && !free_slots.empty()) {
+                            const uint32_t slot = free_slots.back();
+                            struct io_uring_sqe * sqe = io_uring_get_sqe(&s_uring.ring);
+                            if (!sqe) break;
+                            free_slots.pop_back();
+                            slot_to_pr[slot] = submitted;
+                            const auto & pr = page_reads[submitted];
+                            io_uring_prep_read(sqe, dfd, s_uring.bufs + static_cast<size_t>(slot) * 8192,
+                                               static_cast<unsigned>(pr.read_len), pr.blk_off);
+                            io_uring_sqe_set_data64(sqe, static_cast<uint64_t>(slot));
+                            ++submitted;
+                            ++added;
+                        }
+                        if (added > 0) {
+                            const int sret = io_uring_submit(&s_uring.ring);
+                            if (sret < 0) { uring_err = true; break; }
+                        }
+                        struct io_uring_cqe * cqe = nullptr;
+                        const int wret = io_uring_wait_cqe(&s_uring.ring, &cqe);
+                        if (wret < 0) { uring_err = true; break; }
+                        unsigned head = 0, cnt = 0;
+                        io_uring_for_each_cqe(&s_uring.ring, head, cqe) {
+                            const uint32_t slot = static_cast<uint32_t>(io_uring_cqe_get_data64(cqe));
+                            const ssize_t nread = static_cast<ssize_t>(cqe->res);
+                            process_page_buf(page_reads[slot_to_pr[slot]],
+                                             s_uring.bufs + static_cast<size_t>(slot) * 8192, nread);
+                            free_slots.push_back(slot);
+                            ++completed;
+                            ++cnt;
+                        }
+                        io_uring_cq_advance(&s_uring.ring, cnt);
+                    }
+                    used_uring = !uring_err;
+                }
+            }
+#endif
+            if (!used_uring) {
+                struct AlignedIoPool {
+                    uint8_t * base = nullptr;
+                    int n_slots = 0;
+                    AlignedIoPool() {
+                        n_slots = std::max(1, omp_get_max_threads());
+                        if (::posix_memalign(reinterpret_cast<void **>(&base), 4096, static_cast<size_t>(n_slots) * 8192) != 0) {
+                            base = nullptr;
+                        }
+                    }
+                    ~AlignedIoPool() { std::free(base); }
+                };
+                static AlignedIoPool s_io_pool;
+                uint8_t * const pool_base = s_io_pool.base;
+                const int pool_slots = s_io_pool.n_slots;
+                const int64_t n_pr = static_cast<int64_t>(page_reads.size());
+#pragma omp parallel if(n_pr >= 4)
+                {
+                    const int tid = omp_get_thread_num();
+                    uint8_t * io_buf = (pool_base && tid >= 0 && tid < pool_slots) ? (pool_base + static_cast<size_t>(tid) * 8192) : nullptr;
+#pragma omp for schedule(dynamic, 1)
+                    for (int64_t pi = 0; pi < n_pr; ++pi) {
+                        const auto & pr = page_reads[static_cast<size_t>(pi)];
+                        const ssize_t nread = io_buf ? ::pread(dfd, io_buf, pr.read_len, static_cast<off_t>(pr.blk_off)) : -1;
+                        process_page_buf(pr, io_buf, nread);
                     }
                 }
             }

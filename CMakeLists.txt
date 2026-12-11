@@ -36,7 +36,13 @@ add_library(qwen4_core STATIC
 target_include_directories(qwen4_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_include_directories(qwen4_core PRIVATE third_party/llama.cpp/src third_party/llama.cpp/vendor)
 target_compile_options(qwen4_core PRIVATE ${ENGINE_COMPILE_FLAGS})
-target_link_libraries(qwen4_core PUBLIC OpenMP::OpenMP_CXX pthread m)
+find_library(QWEN4_URING_LIB NAMES uring)
+if(QWEN4_URING_LIB)
+    target_compile_definitions(qwen4_core PRIVATE QWEN4_HAS_IO_URING)
+    target_link_libraries(qwen4_core PUBLIC OpenMP::OpenMP_CXX pthread m ${QWEN4_URING_LIB})
+else()
+    target_link_libraries(qwen4_core PUBLIC OpenMP::OpenMP_CXX pthread m)
+endif()
 
 add_executable(qwen4_engine src/main.cpp)
 add_executable(qwen4_server
