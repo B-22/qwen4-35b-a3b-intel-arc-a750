@@ -13,6 +13,8 @@
 #include "gemv_t2.hpp"
 #include "q8_soa.hpp"
 #include "q45k_soa.hpp"
+#include "q5k_soa_fused.hpp"
+#include "qsa_dec_i8.hpp"
 #include "moe_hit_fast.hpp"
 #include "hcnext.hpp"
 #include "plefast.hpp"
@@ -1449,9 +1451,8 @@ struct Qwen4GpuEngine::Impl {
                         gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
                             q_compute, dl.ssm_beta_alpha, D_MODEL, 2 * SSM_DT_RANK, d_hc_mixed_q8, d_gdn_ba, 2 * SSM_DT_RANK, NT, true);
                     } else if (q5k_soa_on) {
-                        gpu::q45ksoa::launch_q5k_soa_t2<D_MODEL, 256, 1>(
-                            q_compute, dl.attn_qkv_gate, SSM_QKV_GATE_ROWS, d_hc_mixed_q8, d_gdn_qkvz);
-                        mm_t2<GGMLType::Q8_0>(dl.ssm_beta_alpha, D_MODEL, 2 * SSM_DT_RANK, d_hc_mixed_q8, d_gdn_ba);
+                        gpu::q45ksoa::launch_gdn_qkvz_ba_q5k_soa_t2<D_MODEL, 128, 1>(
+                            q_compute, dl.attn_qkv_gate, dl.ssm_beta_alpha, d_hc_mixed_q8, d_gdn_qkvz, d_gdn_ba);
                     } else {
                         gpu::fast::launch_gdn_qkvz_ba_q8_t2_fast(
                             q_compute, dl.attn_qkv_gate, dl.ssm_beta_alpha, d_hc_mixed_q8, d_gdn_qkvz, d_gdn_ba);
@@ -1552,8 +1553,15 @@ struct Qwen4GpuEngine::Impl {
                             kv = with_hcache(kv, qi);
                             gpu::launch_qsa_host_cache_fill<2>(q_compute, d_qsa_sel_blocks, d_v_pos, kv,
                                                                d_qsa_hc_k[qi], d_qsa_hc_v[qi], d_qsa_hc_tags[qi]);
+                            static const bool no_qsa_dec_i8  = (std::getenv("QWEN4_NO_QSA_DEC_I8") != nullptr);
                             static const bool no_qsa_xmx_dec = (std::getenv("QWEN4_NO_QSA_XMX_DEC") != nullptr);
-                            if (!no_qsa_xmx_dec) {
+                            if (!no_qsa_dec_i8) {
+                                gpu::launch_qsa_attn_sel_dec_i8<2, gpu::QSA_SPARSE_SPLITS, gpu::QSA_SPARSE_TILE>(
+                                    q_compute,
+                                    reinterpret_cast<const float *>(d_v_qsa_pkg),
+                                    reinterpret_cast<const float *>(d_v_qsa_pkg + PKG_BYTES),
+                                    kv, d_qsa_sel_pos, d_qsa_sel_n, d_qsa_part_o, d_qsa_part_ml);
+                            } else if (!no_qsa_xmx_dec) {
                                 gpu::launch_qsa_attn_sel_esimd_xmx<2, gpu::QSA_SPARSE_SPLITS, 16>(
                                     q_compute,
                                     reinterpret_cast<const float *>(d_v_qsa_pkg),
@@ -4128,7 +4136,7 @@ struct Qwen4GpuEngine::Impl {
             d_output_hc_down = place(w.output_hc_down);
             d_output_hc_up   = place(w.output_hc_up);
             q8_soa_on  = !std::getenv("QWEN4_NO_Q8_SOA");
-            q5k_soa_on = (std::getenv("QWEN4_Q5K_SOA") != nullptr);
+            q5k_soa_on = (std::getenv("QWEN4_NO_Q5K_SOA") == nullptr);
             auto place_q5k_soa = [&](const TensorRef & t) -> const uint8_t * {
                 if (!q5k_soa_on || t.type != GGMLType::Q5_K) return place(t);
                 const int32_t n_in  = static_cast<int32_t>(t.ne[0]);

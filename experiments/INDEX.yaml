@@ -380,3 +380,77 @@ experiments:
     root_cause: "未融合 Q5_K SoA 拆分 launch_gdn_qkvz_ba_q8_t2_fast 导致 Graph 增加 30 次启动/屏障抵消带宽收益；hc_up 的 1.65 MB w_up 已被 A750 16 MB L2 自动缓存，减半 WG 叠加 SLM 读 lo 反慢。"
     retest_condition: "Q5_K SoA 仅在与 ssm_beta_alpha 保持单核融合（launch_gdn_qkvz_ba_q5k_soa_fused_t2）时重测；hc_up 不再尝试 64-WG SLM 方案。"
     doc: experiments/kernels/2026-12-11-esimd-xmx-qsa-and-q4k-soa.md
+
+  - id: PROD-011
+    date: "2026-12-11"
+    category: kernels
+    title: "单次启动融合 Q5_K SoA (WG=128, GS=1) GDN 投影 (修复 NEG-009，预填+解码双收益)"
+    evidence_level: end_to_end
+    status: verified_prod
+    metrics:
+      microbench_q5k_fused_us: "71.7 -> 56.769 us (307.37 GB/s, 30L eq -0.448 ms/step, autotuner 4/4 PASS)"
+      prefill_16k_tok_s: "1719.23 -> 1775.69 (+3.28%, 8.951s)"
+      prefill_32k_tok_s: "1693.84 -> 1736.09 (+2.49%, 18.412 -> 17.964s, -448 ms)"
+      decode_256_cold_tok_s: "75.77 -> 78.68 (verify 22.72 -> 22.48 ms/step)"
+    doc: experiments/results/autotune/20261211-163924-q5k_soa_fused.json
+
+  - id: PROD-012
+    date: "2026-12-11"
+    category: kernels
+    title: "Direct-INT8/V4 SLM QSA 稀疏解码内核 (SPLITS=64, 4.57 KB SLM, 零额外拷贝)"
+    evidence_level: end_to_end
+    status: verified_prod
+    metrics:
+      microbench_k8v4_sel_us: "136.5 -> 100.2 us (-26.6%, max_abs=0.000000 vs fp32_ref)"
+      microbench_k8v8_tot_us: "101.6 -> 95.6 us (1.06x)"
+      decode_32k_verify_ms_step: "25.55 -> 24.98 ms/step (-0.57 ms vs BASE, -0.80 ms vs esimd_xmx)"
+    doc: src/qsa_dec_i8.hpp
+
+  - id: NEG-010
+    date: "2026-12-11"
+    category: runtime
+    title: "SYCL Command Graph 双队列 (q_compute + q_side) 分支并行 (B1–B4)"
+    evidence_level: end_to_end
+    status: rejected_reverted
+    metrics:
+      decode_256_verify_ms_step: "22.65 -> 25.39 ms/step (+2.74 ms/step, 78.17 -> 70.34 tok/s)"
+    root_cause: "A750 仅 1 个硬件 CCS（Compute Command Streamer），在单一 command_graph 中插入 ~102 个跨队列 ext_oneapi_submit_barrier 节点导致每个 fork/join 对额外引入 ~27 us 串行同步开销，完全吞没并行掩盖收益。"
+    retest_condition: "仅当未来换用多 CCS 硬件（如 Battlemage/多引擎）或 Level Zero 原生单队列无跨队列屏障的细粒度事件图支持时再评估。"
+    doc: experiments/kernels/2026-12-11-graph-side-par-plan.md
+
+  - id: NEG-011
+    date: "2026-12-11"
+    category: kernels
+    title: "IQ4_XS 1 KB SLM 字节对码本融合进 MoE gate+up GEMM K 循环"
+    evidence_level: microbenchmark
+    status: rejected_reverted
+    metrics:
+      moe_gu_64exp_ms: "6.793 -> 7.865 ms (40L 16K eq 1086.8 -> 1258.4 ms, 0.86x)"
+      accuracy_rel_l2: "0.002345 vs CPU FP32"
+    root_cause: "M=512 时每个 N-tile 有 8 个 M-tile，融合解包使 IQ4_XS 查表在每个 M-tile 重复执行 8 次且 SLM 从 8 KB 涨至 12 KB；单独 unpack_gu (0.842 ms) 摊销到 8 个 M-tile 后让纯 BF16 DPAS 保持 23.10 TFLOPS 更快。"
+    retest_condition: "仅当 M<=64（单 M-tile，无法摊销预解包）时可重新评估融合解包路径。"
+    doc: experiments/hardware/bench_moe_iq4xs_slm_lut.cpp
+
+  - id: HW-W4A8-Q4K
+    date: "2026-12-11"
+    category: hardware
+    title: "原生 Xe-HPG W4A8 (u4 x s8) DPAS Q4_K MoE Down Grouped GEMM 微基准突破"
+    evidence_level: microbenchmark
+    status: verified_hardware
+    metrics:
+      accuracy_vs_cpu_q8q4: "max_abs=0.000031, rel_l2=0.000000 (exact)"
+      accuracy_vs_cpu_fp32: "rel_l2=0.005328"
+      speed_vs_bf16_total: "3.993 -> 3.540 ms (40L 16K eq 638.9 -> 566.5 ms, 1.13x, -72.4 ms, 4 KB SLM, 0 global unpack)"
+    doc: experiments/hardware/bench_moe_w4a8_q4k.cpp
+
+  - id: HW-DECODE-ROOFLINE
+    date: "2026-12-11"
+    category: hardware
+    title: "A750 Qwen4-35B-A3B 解码专项 Roofline 模型 (Short / 32K / 128K)"
+    evidence_level: microbenchmark
+    status: verified_hardware
+    metrics:
+      short_floor_ms: "7.18 ms/step pure GDDR6 (3035.8 MB @ 422.9 GB/s), realistic ~12.5 ms (~155 tok/s) -> 100 tok/s feasible"
+      ctx32k_floor_ms: "7.37 ms/step pure GDDR6 (3114.8 MB), realistic ~13.5 ms (~140 tok/s) -> 80 tok/s feasible"
+      ctx128k_floor_ms: "7.51 ms/step pure GDDR6 (3177.7 MB), realistic ~14.8 ms (~128 tok/s) -> 80 tok/s feasible"
+    doc: experiments/hardware/2026-12-11-decode-roofline.md
