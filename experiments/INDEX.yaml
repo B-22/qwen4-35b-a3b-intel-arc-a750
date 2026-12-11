@@ -4,7 +4,7 @@ hardware_target: "Intel Arc A750 8GB (DG2 acm-g10, 28 Xe-cores / 448 XVE, 2400 M
 toolchain: "Intel oneAPI 2026.0.0 (icpx -fsycl -fsycl-targets=spir64_gen -Xs '-device acm-g10'), oneMKL 2026.0, Level Zero / intel-compute-runtime 26.35, Linux xe driver"
 prod_branch: perf/strata-sycl-opt
 prod_head: perf/strata-sycl-opt (Phase A oneMKL dense prefill)
-last_updated: "2026-12-11"
+last_updated: "2026-12-12"
 
 experiments:
   # ==================== HARDWARE CAPABILITIES & MICROBENCHMARKS ====================
@@ -516,3 +516,34 @@ experiments:
       speed_3x_30L_ms: "0.856 -> 0.698 ms (1.23x, -0.157 ms/step, +60 MiB VRAM / +37 MoE slots)"
       stability_32k_fp16: "OutCosSim=0.999998, StRelL2=0.00176, NaN=0 (zero drift 1K->32K; 8x better than BF16)"
     doc: experiments/hardware/bench_gdn_state_fp16.cpp
+
+  - id: PROD-016
+    date: "2026-12-12"
+    category: runtime
+    title: "4096 整块 Layer-Major、CPU 下一专家预取、MTP 草稿期首行 PLE 读取"
+    status: verified_prod
+    evidence_level: kernel_ab
+    commit_or_branch: perf/strata-sycl-opt
+    root_cause: "两处严格大于判断跳过完整单块。原验证步骤等待两行 PLE。"
+    metrics:
+      exact_4096_warm_tps: "501.64 -> 1305.18 (128 generated, 131072 context, batch 24576). Different greedy output across paths and across legacy runs."
+      exact_4096_decode_tps: "both off 68.59/68.40, PLE only 68.88, CPU only 68.53, both on 69.49/69.74. Six identical 128-token outputs. No isolated CPU gain established."
+      exact_16384_decode_tps: "65.97 -> 66.21, 128 generated, identical output, one pair"
+    fallback_env: "QWEN4_NO_4K_LAYER_MAJOR=1, QWEN4_NO_MOE_PREFETCH=1, QWEN4_NO_PLE_OVERLAP=1"
+    retest_condition: "同一专家画像和固定 seed 7cb5fbe61e19，分别开关，比较生成 Token 和总耗时。"
+    doc: src/gpu_backend.cpp
+
+  - id: PROD-017
+    date: "2026-12-12"
+    category: runtime
+    title: "默认输出预算、保留共同前缀检查点、推理锁等待遥测"
+    status: verified_prod
+    evidence_level: end_to_end
+    commit_or_branch: perf/strata-sycl-opt
+    root_cause: "省略上限默认 512。追加消息时丢弃仍匹配的旧检查点。"
+    metrics:
+      omitted_limit: "HTTP count 1..350, 512 length -> 1292 stop. Explicit limits 5 and 7 preserved."
+      rewind_cached_tokens: "0 -> 707 of 712, identical reply"
+    fallback_env: "QWEN4_NO_LONG_DEFAULT=1, QWEN4_NO_PREFIX_RETAIN=1"
+    retest_condition: "变更请求解析、聊天模板或缓存淘汰后复测"
+    doc: src/server.cpp

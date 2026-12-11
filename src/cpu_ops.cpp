@@ -1558,6 +1558,9 @@ static void moe_cpu_subset_rows_quantized(
         int32_t n_tasks,
         float * const * accum_out) {
     if (n_tasks <= 0) return;
+    // QWEN4_NO_MOE_PREFETCH=1 关闭“下一专家权重起始 cacheline”软件预取；
+    // getenv 只在首次调用时执行一次（函数内静态初始化），不在并行区或循环内。
+    static const bool moe_prefetch_on = (std::getenv("QWEN4_NO_MOE_PREFETCH") == nullptr);
     constexpr size_t gate_row_bytes = (D_MODEL / 256) * (Mtp ? sizeof(BlockQ5_K) : sizeof(BlockIQ4_XS));
     constexpr size_t down_row_bytes = (D_FF_EXP / 256) * (Mtp ? sizeof(BlockQ5_K) : sizeof(BlockQ4_K));
     constexpr auto dot_gate_up = Mtp ? vec_dot_q5_K_q8_K : vec_dot_iq4_xs_q8_K;
@@ -1594,6 +1597,14 @@ static void moe_cpu_subset_rows_quantized(
         for (int k = 0; k < n_tasks; ++k) {
             for (int r = 0; r < D_FF_EXP; ++r) {
                 if (!g_ptrs[k]) continue;   // all-NaN router: nothing to accumulate for this slot
+                if (moe_prefetch_on && r == 0 && k + 1 < n_tasks) {
+                    // 预取下一任务（通常是另一专家）gate/up/down 权重起始 cacheline，用当前
+                    // 专家 D_FF_EXP 行的计算掩盖下一专家冷权重的 DRAM 延迟。g/u/d_ptrs 在
+                    // 并行区外算好且为只读，k+1 越界与空指针均已过滤，多线程无数据竞争。
+                    if (const uint8_t * gp = g_ptrs[k + 1]) _mm_prefetch(reinterpret_cast<const char *>(gp), _MM_HINT_T0);
+                    if (const uint8_t * up = u_ptrs[k + 1]) _mm_prefetch(reinterpret_cast<const char *>(up), _MM_HINT_T0);
+                    if (const uint8_t * dp = d_ptrs[k + 1]) _mm_prefetch(reinterpret_cast<const char *>(dp), _MM_HINT_T0);
+                }
                 const BlockQ8_K * xq = x_q8k[token_of[k]];
                 const size_t roff = static_cast<size_t>(r) * gate_row_bytes;
                 exp_gate_buf[k][r] = dot_gate_up(g_ptrs[k] + roff, xq, D_MODEL);

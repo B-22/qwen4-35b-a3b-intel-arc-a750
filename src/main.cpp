@@ -536,7 +536,7 @@ int main(int argc, char ** argv) {
             const int32_t draft_n = pending_mtp_token >= 0 ? 2 : 1;
             pending_mtp_token = -1;
             const float * residuals = keep_host_residuals || drafted == 0 ? mtp_residuals.data() : nullptr;
-            proposal = gpu_engine.mtp_draft_step(draft_input, residuals, draft_n);
+            proposal = gpu_engine.mtp_draft_step(draft_input, residuals, draft_n, nullptr, &state.ple);
             if (proposal == -1) throw std::runtime_error("the GPU MTP draft step failed");
             if (proposal == -2) {
                 mtp_gpu = false;

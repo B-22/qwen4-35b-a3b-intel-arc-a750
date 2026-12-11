@@ -57,6 +57,7 @@ struct GenerateOptions {
 enum class FinishReason { stop, length, cancelled };
 
 struct RequestEngineTelemetry {
+    double lock_wait_ms = 0.0;
     double cache_match_ms = 0.0;
     double prefill_ms = 0.0;
     double save_prefix_ms = 0.0;

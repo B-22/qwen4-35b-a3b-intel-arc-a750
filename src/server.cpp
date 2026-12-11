@@ -560,6 +560,7 @@ struct ChatRequest {
     bool stream = false;
     bool include_usage = false;
     bool thinking = false;
+    bool output_budget_is_default = false;  // true when the client omitted max_tokens/max_completion_tokens
     double parse_ms = 0.0;
     double tokenize_ms = 0.0;
     MultimodalStats mm_stats;
@@ -653,7 +654,17 @@ ChatRequest parse_request(const std::string & body, const std::string & model_id
     }
     const char * limit_name = field(data, "max_completion_tokens") ? "max_completion_tokens" : "max_tokens";
     const auto * limit = field(data, limit_name);
-    const uint64_t count = limit ? unsigned_int(*limit, limit_name) : std::min(512, available);
+    // Clients that omit an output budget get a long default so long-form answers
+    // are not cut off at 512 tokens. QWEN4_NO_LONG_DEFAULT=1 restores the legacy
+    // 512 default. Context capping and the max_completion_tokens > max_tokens
+    // field priority below stay unchanged.
+    static const bool no_long_default = [] {
+        const char * env = std::getenv("QWEN4_NO_LONG_DEFAULT");
+        return env && std::string_view(env) == "1";
+    }();
+    const uint64_t default_budget = no_long_default ? 512 : 16384;
+    const uint64_t count = limit ? unsigned_int(*limit, limit_name)
+                                 : std::min<uint64_t>(default_budget, static_cast<uint64_t>(available));
     if (count < 1) invalid(std::string(limit_name) + " must be positive", limit_name);
     // Clients often send a fixed output budget (up to the whole context window) without
     // knowing the prompt's token count. Generate until the context is full instead of
@@ -663,6 +674,7 @@ ChatRequest parse_request(const std::string & body, const std::string & model_id
                      limit_name, static_cast<unsigned long long>(count), available, req.prompt.tokens.size());
     }
     req.generate.max_tokens = static_cast<int32_t>(std::min<uint64_t>(count, static_cast<uint64_t>(available)));
+    req.output_budget_is_default = (limit == nullptr);
     return req;
 }
 
@@ -1029,6 +1041,8 @@ json build_request_telemetry(const GenerateResult & result,
             {"cached_tokens", result.cached_tokens},
             {"new_prompt_tokens", new_tokens},
             {"completion_tokens", result.completion_tokens},
+            {"output_budget_tokens", chat.generate.max_tokens},
+            {"output_budget_is_default", chat.output_budget_is_default},
             {"effective_n_batch", et.effective_n_batch},
             {"effective_n_ubatch", et.effective_n_ubatch > 0 ? json(et.effective_n_ubatch) : json(nullptr)},
             {"moe_hits", et.moe_hits},
@@ -1068,6 +1082,7 @@ json build_request_telemetry(const GenerateResult & result,
         }},
         {"lifecycle_ms", {
             {"queue_ms", queue_s * 1000.0},
+            {"lock_wait_ms", et.lock_wait_ms},
             {"parse_ms", chat.parse_ms},
             {"tokenize_ms", chat.tokenize_ms},
             {"cache_match_ms", et.cache_match_ms},

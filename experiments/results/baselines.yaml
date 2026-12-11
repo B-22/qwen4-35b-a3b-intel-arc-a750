@@ -48,3 +48,15 @@ cli_exclusive_gpu:
 quality_regression:
   suite: "experiments/tools/quality_regression.py (5 domains)"
   status: "5/5 ALL PASS"
+
+exact_4k_dec12:
+  date: "2026-12-12"
+  seed: agent_seed_tokens_7cb5fbe61e19
+  max_ctx: 131072
+  n_batch: 24576
+  n_predict: 128
+  prompt_tokens: 4096
+  warm_legacy_prefill_tok_s: 501.64
+  warm_layer_major_prefill_tok_s: 1305.18
+  combined_prefill_tok_s: [1308.51, 1303.30]
+  combined_decode_tok_s: [69.49, 69.74]

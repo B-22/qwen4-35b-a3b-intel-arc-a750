@@ -658,8 +658,11 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
 
     std::erase_if(s.checkpoints, [&](const auto & checkpoint) {
         const int32_t pos = checkpoint.trunk.n_pos;
+        // Checkpoints in the verified common prefix also remain valid when
+        // a client appends messages and no longer requests the old boundary.
+        static const bool keep_prefix = !std::getenv("QWEN4_NO_PREFIX_RETAIN");
         return !effective_cache || pos > reused ||
-               !std::binary_search(prompt.checkpoints.begin(), prompt.checkpoints.end(), pos);
+               (!keep_prefix && !std::binary_search(prompt.checkpoints.begin(), prompt.checkpoints.end(), pos));
     });
 
     if (reused == size) {
@@ -777,12 +780,14 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
     result.prompt_tokens = static_cast<int32_t>(prompt.tokens.size());
     std::unique_lock lock(mutex_, std::defer_lock);
     {
+        const auto lock_start = Clock::now();
         ++waiting_requests_;
         struct LeaveQueue {
             std::atomic<int> & count;
             ~LeaveQueue() { --count; }
         } leave{waiting_requests_};
         while (alive() && !lock.try_lock_for(std::chrono::milliseconds(50))) {}
+        result.telemetry.lock_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - lock_start).count();
         if (!lock.owns_lock()) {
             result.finish = FinishReason::cancelled;
             return result;
@@ -920,7 +925,7 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
 #ifdef QWEN4_ENABLE_SYCL
             if (gpu_draft) {
                 const float * residuals = verified_on_gpu ? nullptr : residuals_.data();
-                proposal = gpu_.mtp_draft_step(draft_input, residuals, draft_count, draft_logits_ptr);
+                proposal = gpu_.mtp_draft_step(draft_input, residuals, draft_count, draft_logits_ptr, &s.state.ple);
                 if (proposal < 0) throw std::runtime_error("the GPU MTP draft failed");
                 verified_on_gpu = true;
             } else

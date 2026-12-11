@@ -1745,6 +1745,14 @@ struct Qwen4GpuEngine::Impl {
     // One two-token verification through the recorded graph, plus the host work it waits for.
     // Fills capture.topk (row 0: the token after tokens[0]) and capture.topk2 (row 1: after
     // tokens[1]) when given, else copies both logit rows; capture.residuals gets both rows.
+    // The next trunk token is known before the draft proposal. Gather it
+    // under the device-only draft graph without advancing the live history.
+    struct DraftPleRow {
+        int32_t token = -1;
+        std::array<int32_t, PLE_NGRAM - 1> history{};
+        std::array<float, PLE_EMB_DIM> values{};
+    } draft_ple;
+
     void run_verify_step(Qwen4State & host_state, const int32_t * tokens, float * out_logits, ForwardCapture & capture) {
         using clk = std::chrono::steady_clock;
         const auto us = [](clk::time_point a, clk::time_point b) {
@@ -1762,7 +1770,14 @@ struct Qwen4GpuEngine::Impl {
         }
         const auto t_ple0 = clk::now();
         float * h_ple = host_state.scratch.ple_emb.data();
-        ple_hash_and_gather(*weights, host_state.ple, tokens, 2, h_ple);
+        if (draft_ple.token == tokens[0] && draft_ple.history == host_state.ple.prev_tokens) {
+            std::copy_n(draft_ple.values.data(), PLE_EMB_DIM, h_ple);
+            host_state.ple.prev_tokens = first_ple_tokens;
+            ple_hash_and_gather(*weights, host_state.ple, tokens + 1, 1, h_ple + PLE_EMB_DIM);
+        } else {
+            ple_hash_and_gather(*weights, host_state.ple, tokens, 2, h_ple);
+        }
+        draft_ple.token = -1;
         std::memcpy(h_v_ple_pin, h_ple, static_cast<size_t>(2) * PLE_EMB_DIM * sizeof(float));
         st.verify_pre_ple_ms += us(t_ple0, clk::now()) * 1e-3;
         h_v_pos_p[0]  = start_pos;
@@ -7223,6 +7238,12 @@ struct Qwen4GpuEngine::Impl {
         }
     }
 
+    // A single full sub-chunk also benefits from the layer-major kernels.
+    static bool layer_major_size(int32_t count) {
+        static const int32_t first = std::getenv("QWEN4_NO_4K_LAYER_MAJOR") ? 4097 : 4096;
+        return count >= first && count <= 24576;
+    }
+
     bool run_layer_major_prefill(
             Qwen4State & host_state,
             const int32_t * tokens,
@@ -7231,7 +7252,7 @@ struct Qwen4GpuEngine::Impl {
             ForwardCapture & capture) {
         static const bool lm_disabled = (std::getenv("QWEN4_NO_LAYER_MAJOR") != nullptr);
         constexpr int32_t SUB_CHUNK = 4096;
-        if (lm_disabled || !pf_borrow_on || n_tokens <= SUB_CHUNK || n_tokens > 24576) return false;
+        if (lm_disabled || !pf_borrow_on || !layer_major_size(n_tokens)) return false;
 
         const UnionOffsets uoff_sub = compute_union_for(SUB_CHUNK, false);
         size_t poff = 0;
@@ -7859,7 +7880,7 @@ struct Qwen4GpuEngine::Impl {
             throw std::out_of_range("the requested tokens exceed the GPU context capacity");
         }
         const bool verify_pair = capture.first_logits != nullptr;
-        if (!verify_pair && !(dbg && !dbg->dir.empty()) && n_tokens > 4096) {
+        if (!verify_pair && !(dbg && !dbg->dir.empty()) && layer_major_size(n_tokens)) {
             if (run_layer_major_prefill(host_state, tokens, n_tokens, out_logits, capture)) {
                 return;
             }
@@ -9634,7 +9655,8 @@ struct Qwen4GpuEngine::Impl {
     // trunk residual rows (HC_DIM each, one per token row).  Returns the proposal token id, -1
     // when the step failed and -2 when the GPU draft cannot serve these positions.
     int32_t mtp_draft_step(const int32_t * tokens, const float * residuals, int32_t n_tokens,
-                           float * draft_logits_out = nullptr) {
+                           float * draft_logits_out, const PleState * ple) {
+        draft_ple.token = -1;
         if (!mtp_scratch_base || (n_tokens != 1 && n_tokens != 2)) return -1;
         if (mtp_pos_host + n_tokens > opts.max_ctx) return -2;
         mtp_promotions_wait();
@@ -9681,7 +9703,21 @@ struct Qwen4GpuEngine::Impl {
                 ? *(want_sparse ? g_mtp2_sparse : g_mtp2)
                 : *(want_sparse ? g_mtp1_sparse : g_mtp1);
             if (mtp_moe_device_only) {
-                q_compute.ext_oneapi_graph(graph).wait_and_throw();
+                auto replay = q_compute.ext_oneapi_graph(graph);
+                static const bool overlap = !std::getenv("QWEN4_NO_PLE_OVERLAP");
+                if (overlap && ple && weights->ple_direct_fd >= 0 && h_v_ple_pin) {
+                    PleState shadow;
+                    shadow.prev_tokens = draft_ple.history = ple->prev_tokens;
+                    const int32_t next = tokens[n_tokens - 1];
+                    try {
+                        ple_hash_and_gather(*weights, shadow, &next, 1, draft_ple.values.data());
+                        draft_ple.token = next;
+                    } catch (...) {
+                        replay.wait_and_throw();
+                        throw;
+                    }
+                }
+                replay.wait_and_throw();
             } else {
                 auto replay = host_graphs.submit(graph);
                 ok = mtp_moe_host(n_tokens);
@@ -10011,8 +10047,8 @@ void Qwen4GpuEngine::mtp_logits(const float * mixed, float * out_logits) {
 }
 
 int32_t Qwen4GpuEngine::mtp_draft_step(const int32_t * tokens, const float * residuals,
-                                       int32_t n_tokens, float * draft_logits_out) {
-    return impl_ ? impl_->mtp_draft_step(tokens, residuals, n_tokens, draft_logits_out) : -1;
+                                       int32_t n_tokens, float * draft_logits_out, const PleState * ple) {
+    return impl_ ? impl_->mtp_draft_step(tokens, residuals, n_tokens, draft_logits_out, ple) : -1;
 }
 
 bool Qwen4GpuEngine::mtp_draft_sync(const QsaLayerState & st, int32_t pos, int32_t shared_prefix) {
