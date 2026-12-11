@@ -168,6 +168,13 @@ struct Qwen4Weights {
     std::array<Qwen4LayerWeights, N_LAYERS> layers;
     std::optional<Qwen4MtpWeights> mtp;
 
+    // Optional O_DIRECT handle for large external PLE tables (e.g., 41 GB BF16 engram table)
+    // to prevent OS page cache from evicting Shard 1 CPU MoE weights on 31 GiB RAM hosts.
+    int ple_direct_fd = -1;
+    uint64_t ple_file_offset = 0;
+    uint64_t ple_file_size = 0;
+    std::string ple_source_path;
+
     ~Qwen4Weights();
     Qwen4Weights() = default;
     Qwen4Weights(const Qwen4Weights &) = delete;

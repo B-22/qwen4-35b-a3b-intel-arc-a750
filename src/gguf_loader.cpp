@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <sstream>
@@ -109,6 +110,10 @@ size_t tensor_nbytes(GGMLType t, const uint64_t ne[4]) {
 }
 
 Qwen4Weights::~Qwen4Weights() {
+    if (ple_direct_fd >= 0) {
+        close(ple_direct_fd);
+        ple_direct_fd = -1;
+    }
     for (auto & s : shards) {
         if (s.addr && s.addr != MAP_FAILED) {
             munmap(s.addr, s.size);
@@ -516,6 +521,138 @@ static std::string derive_shard_path(const std::string & shard1_path, uint32_t s
     return "";
 }
 
+static bool is_supported_ple_type(GGMLType t) {
+    return t == GGMLType::BF16 || t == GGMLType::F16 || t == GGMLType::Q8_0 || t == GGMLType::IQ4_NL;
+}
+
+static bool load_ple_file(const std::string & ple_path, Qwen4Weights & out, std::string & err) {
+    int fd = ::open(ple_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        err = "Failed to open PLE file " + ple_path + ": " + std::strerror(errno);
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+        ::close(fd);
+        err = "Failed to stat PLE file " + ple_path;
+        return false;
+    }
+    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+    const size_t hdr_map_size = static_cast<size_t>(std::min<uint64_t>(file_size, 16ULL << 20));
+    void * hdr_addr = ::mmap(nullptr, hdr_map_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (hdr_addr == MAP_FAILED) {
+        ::close(fd);
+        err = "mmap header failed for PLE file " + ple_path + ": " + std::strerror(errno);
+        return false;
+    }
+
+    BufReader r{static_cast<const uint8_t *>(hdr_addr), hdr_map_size, 0};
+    char magic[4];
+    uint32_t version = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    bool ok = r.read(magic) && std::memcmp(magic, "GGUF", 4) == 0 &&
+              r.read(version) && version == 3 &&
+              r.read(n_tensors) && r.read(n_kv);
+    uint64_t alignment = 32;
+    if (ok) {
+        for (uint64_t i = 0; i < n_kv && ok; ++i) {
+            std::string key;
+            uint32_t vt_raw = 0;
+            if (!r.read_string(key) || !r.read(vt_raw)) { ok = false; break; }
+            GGUFValType vt = static_cast<GGUFValType>(vt_raw);
+            if (key == "general.alignment") {
+                uint64_t a = 32;
+                if (!r.read_u64_any(vt, a)) { ok = false; break; }
+                alignment = a;
+            } else {
+                if (!r.skip_value(vt)) { ok = false; break; }
+            }
+        }
+    }
+
+    bool found = false;
+    TensorRef ple_ref;
+    uint64_t ple_rel_off = 0;
+    if (ok) {
+        for (uint64_t i = 0; i < n_tensors && ok; ++i) {
+            std::string name;
+            uint32_t nd = 0;
+            if (!r.read_string(name) || !r.read(nd) || nd == 0 || nd > 4) { ok = false; break; }
+            uint64_t ne[4] = {1, 1, 1, 1};
+            for (uint32_t d = 0; d < nd; ++d) {
+                if (!r.read(ne[d])) { ok = false; break; }
+            }
+            uint32_t tt_raw = 0;
+            uint64_t off = 0;
+            if (!ok || !r.read(tt_raw) || !r.read(off)) { ok = false; break; }
+            if (name == "per_layer_token_embd.weight") {
+                found = true;
+                ple_ref.name = name;
+                ple_ref.type = static_cast<GGMLType>(tt_raw);
+                ple_ref.n_dims = nd;
+                for (int d = 0; d < 4; ++d) ple_ref.ne[d] = ne[d];
+                ple_ref.nbytes = tensor_nbytes(ple_ref.type, ple_ref.ne);
+                ple_rel_off = off;
+            }
+        }
+    }
+    const uint64_t data_base = ((r.pos + alignment - 1) / alignment) * alignment;
+    ::munmap(hdr_addr, hdr_map_size);
+    ::close(fd);
+
+    if (!ok || !found) {
+        err = "Failed to find per_layer_token_embd.weight in PLE file " + ple_path;
+        return false;
+    }
+    if (ple_ref.ne[0] != PLE_HEAD_DIM || !is_supported_ple_type(ple_ref.type)) {
+        err = "Unsupported PLE tensor type/shape in " + ple_path + ": " + ggml_type_name(ple_ref.type);
+        return false;
+    }
+    const uint64_t abs_off = data_base + ple_rel_off;
+    if (ple_ref.nbytes == 0 || abs_off + ple_ref.nbytes > file_size) {
+        err = "PLE tensor out of bounds in " + ple_path;
+        return false;
+    }
+
+    const char * io_env = std::getenv("QWEN4_PLE_IO");
+    std::string io_mode = io_env ? std::string(io_env) : std::string("auto");
+    bool want_direct = (io_mode == "direct") ||
+                       (io_mode != "mmap" && ple_ref.nbytes > (16ULL << 30));
+
+    if (want_direct) {
+#ifdef O_DIRECT
+        int dfd = ::open(ple_path.c_str(), O_RDONLY | O_DIRECT);
+        if (dfd >= 0) {
+            out.ple_direct_fd = dfd;
+            out.ple_file_offset = abs_off;
+            out.ple_file_size = file_size;
+            out.ple_source_path = ple_path;
+            ple_ref.data = nullptr;
+            out.by_name["per_layer_token_embd.weight"] = ple_ref;
+            std::fprintf(stderr, "[gguf] PLE table: %s (%s, %.2f GiB, io=O_DIRECT, off=%llu)\n",
+                         ple_path.c_str(), ggml_type_name(ple_ref.type),
+                         static_cast<double>(ple_ref.nbytes) / (1024.0 * 1024.0 * 1024.0),
+                         static_cast<unsigned long long>(abs_off));
+            return true;
+        }
+        std::fprintf(stderr, "[gguf] WARNING: O_DIRECT open failed for %s (%s), falling back to mmap\n",
+                     ple_path.c_str(), std::strerror(errno));
+#endif
+    }
+
+    MmapShard sk;
+    if (!mmap_file(ple_path, sk, err)) return false;
+    ::madvise(sk.addr, sk.size, MADV_RANDOM);
+    out.shards.push_back(sk);
+    ple_ref.data = sk.addr + abs_off;
+    out.ple_source_path = ple_path;
+    out.by_name["per_layer_token_embd.weight"] = ple_ref;
+    std::fprintf(stderr, "[gguf] PLE table: %s (%s, %.2f GiB, io=mmap)\n",
+                 ple_path.c_str(), ggml_type_name(ple_ref.type),
+                 static_cast<double>(ple_ref.nbytes) / (1024.0 * 1024.0 * 1024.0));
+    return true;
+}
+
 } // namespace
 
 bool load_qwen4_gguf(const std::string & shard1_path, Qwen4Weights & out, std::string & err, bool load_mtp) {
@@ -527,21 +664,28 @@ bool load_qwen4_gguf(const std::string & shard1_path, Qwen4Weights & out, std::s
     uint32_t split_count = 1;
     if (!parse_shard(out.shards[0], true, out, split_no, split_count, err)) return false;
 
-    if (split_count > 1) {
+    const char * ext_ple_env = std::getenv("QWEN4_PLE_PATH");
+    const std::string ext_ple_path = (ext_ple_env && ext_ple_env[0] != '\0') ? std::string(ext_ple_env) : std::string();
+
+    if (!ext_ple_path.empty()) {
+        if (!load_ple_file(ext_ple_path, out, err)) return false;
+    } else if (split_count > 1) {
         for (uint32_t s = 1; s < split_count; ++s) {
             std::string sp = derive_shard_path(shard1_path, s, split_count);
             if (sp.empty()) {
                 err = "Cannot derive shard path for split " + std::to_string(s + 1);
                 return false;
             }
-            MmapShard sk;
-            if (!mmap_file(sp, sk, err)) return false;
-            // Shard >= 1 holds PLE per_layer_token_embd (random 10KB row reads per token).
-            // Disable kernel sequential readahead so PLE doesn't bloat to >2.5GB and evict Shard 1 MoE weights.
-            ::madvise(sk.addr, sk.size, MADV_RANDOM);
-            out.shards.push_back(sk);
-            uint32_t sno = 0, scnt = 0;
-            if (!parse_shard(out.shards.back(), false, out, sno, scnt, err)) return false;
+            if (s == 1 && split_count == 2) {
+                if (!load_ple_file(sp, out, err)) return false;
+            } else {
+                MmapShard sk;
+                if (!mmap_file(sp, sk, err)) return false;
+                ::madvise(sk.addr, sk.size, MADV_RANDOM);
+                out.shards.push_back(sk);
+                uint32_t sno = 0, scnt = 0;
+                if (!parse_shard(out.shards.back(), false, out, sno, scnt, err)) return false;
+            }
         }
     }
 
@@ -558,7 +702,7 @@ bool load_qwen4_gguf(const std::string & shard1_path, Qwen4Weights & out, std::s
         err = "Missing per_layer_token_embd.weight (did shard 2 load?)";
         return false;
     }
-    if (ple_it->second.ne[0] != PLE_HEAD_DIM || ple_it->second.type != GGMLType::IQ4_NL) {
+    if (ple_it->second.ne[0] != PLE_HEAD_DIM || !is_supported_ple_type(ple_it->second.type)) {
         err = "Unexpected per_layer_token_embd.weight layout";
         return false;
     }

@@ -128,6 +128,8 @@ int main(int argc, char ** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_path = argv[++i];
+        else if (a == "--ple" && i + 1 < argc) ::setenv("QWEN4_PLE_PATH", argv[++i], 1);
+        else if (a == "--ple-io" && i + 1 < argc) ::setenv("QWEN4_PLE_IO", argv[++i], 1);
         else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
         else if (a == "--prompt-file" && i + 1 < argc) prompt_file = argv[++i];
         else if (a == "--tokens" && i + 1 < argc) tokens_csv = argv[++i];

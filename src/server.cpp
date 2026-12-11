@@ -1491,6 +1491,8 @@ ServerOptions parse_options(int argc, char ** argv) {
         else if (option == "--vram-cache-mb") opts.inference.vram_cache_mb = parse_int(value, option, 0, INT32_MAX);
         else if (option == "--cache-slots") opts.inference.cache_slots = static_cast<size_t>(parse_int(value, option, 1, 16));
         else if (option == "--mmproj") opts.mmproj_path = value;
+        else if (option == "--ple") ::setenv("QWEN4_PLE_PATH", std::string(value).c_str(), 1);
+        else if (option == "--ple-io") ::setenv("QWEN4_PLE_IO", std::string(value).c_str(), 1);
         else if (option == "--request-log-dir") opts.request_log_dir = value;
         else throw std::runtime_error("unknown option " + std::string(option));
     }

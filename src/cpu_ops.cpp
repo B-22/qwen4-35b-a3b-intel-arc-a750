@@ -2,6 +2,9 @@
 #include "quant.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <mutex>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -297,6 +300,76 @@ void hc_combine_f32(
 // PLE (Per-Layer N-Gram Embedding) at Layer 1
 // ============================================================================
 
+namespace {
+
+struct PleDirectRowCache {
+    static constexpr size_t kMaxRowBytes = 256; // BF16: 128 * 2 = 256 bytes
+    static constexpr size_t kNumLocks = 256;
+
+    struct Slot {
+        uint64_t tag = UINT64_MAX;
+        alignas(16) uint8_t raw[kMaxRowBytes];
+    };
+
+    std::vector<Slot> slots;
+    size_t mask = 0;
+    std::array<std::mutex, kNumLocks> locks;
+    std::mutex init_mu;
+    std::string bound_path;
+    uint64_t bound_offset = 0;
+    bool initialized = false;
+
+    void ensure_bound(const std::string & path, uint64_t off) {
+        if (initialized && bound_path == path && bound_offset == off) return;
+        std::lock_guard<std::mutex> g(init_mu);
+        if (initialized && bound_path == path && bound_offset == off) return;
+        size_t mb = 64;
+        if (const char * e = std::getenv("QWEN4_PLE_CACHE_MB")) {
+            long v = std::atol(e);
+            if (v >= 0 && v <= 2048) mb = static_cast<size_t>(v);
+        }
+        size_t n_slots = 0;
+        if (mb > 0) {
+            size_t target = (mb << 20) / sizeof(Slot);
+            n_slots = 1;
+            while ((n_slots << 1) <= target) n_slots <<= 1;
+            if (n_slots < 1024) n_slots = 1024;
+        }
+        slots.assign(n_slots, Slot{});
+        mask = n_slots ? (n_slots - 1) : 0;
+        bound_path = path;
+        bound_offset = off;
+        initialized = true;
+    }
+
+    static inline size_t hash_row(uint64_t row_id, size_t m) {
+        return static_cast<size_t>((row_id * 11400714819323198485ULL) >> 32) & m;
+    }
+
+    bool lookup(uint64_t row_id, uint8_t * dst, size_t row_bytes) {
+        if (slots.empty()) return false;
+        const size_t idx = hash_row(row_id, mask);
+        std::lock_guard<std::mutex> g(locks[idx & (kNumLocks - 1)]);
+        if (slots[idx].tag == row_id) {
+            std::memcpy(dst, slots[idx].raw, row_bytes);
+            return true;
+        }
+        return false;
+    }
+
+    void insert(uint64_t row_id, const uint8_t * src, size_t row_bytes) {
+        if (slots.empty()) return;
+        const size_t idx = hash_row(row_id, mask);
+        std::lock_guard<std::mutex> g(locks[idx & (kNumLocks - 1)]);
+        slots[idx].tag = row_id;
+        std::memcpy(slots[idx].raw, src, row_bytes);
+    }
+};
+
+static PleDirectRowCache g_ple_direct_cache;
+
+} // namespace
+
 void ple_hash_and_gather(
         const Qwen4Weights & weights,
         PleState & ple_state,
@@ -305,7 +378,8 @@ void ple_hash_and_gather(
         float * ple_emb_out) {
     const auto & pm = weights.ple_meta;
     const int64_t eos = pm.eos_token_id;
-    const size_t row_bytes = (static_cast<size_t>(PLE_HEAD_DIM) / 32) * sizeof(BlockIQ4_NL); // 72 bytes
+    const GGMLType ple_type = weights.per_layer_token_embd.type;
+    const size_t row_bytes = (static_cast<size_t>(PLE_HEAD_DIM) / ggml_type_block_size(ple_type)) * ggml_type_byte_size(ple_type);
     const uint8_t * table = weights.per_layer_token_embd.data;
     constexpr int64_t kTotalHeads = (PLE_NGRAM - 1) * PLE_HEADS_PER_NG;
 
@@ -407,12 +481,110 @@ void ple_hash_and_gather(
 #endif
 
     const uint64_t * const row_ids_ptr = row_ids.data();
+    if (weights.ple_direct_fd >= 0) {
+        g_ple_direct_cache.ensure_bound(weights.ple_source_path, weights.ple_file_offset);
+        const int dfd = weights.ple_direct_fd;
+        const uint64_t base_off = weights.ple_file_offset;
+        const size_t total_lookups = static_cast<size_t>(n_tokens * kTotalHeads);
+
+        struct MissEntry {
+            uint64_t row_id;
+            size_t lookup_idx;
+        };
+        thread_local std::vector<MissEntry> misses;
+        misses.clear();
+        misses.reserve(total_lookups);
+
+        for (size_t i = 0; i < total_lookups; ++i) {
+            const uint64_t rid = row_ids_ptr[i];
+            alignas(16) uint8_t raw[PleDirectRowCache::kMaxRowBytes];
+            if (g_ple_direct_cache.lookup(rid, raw, row_bytes)) {
+                const int64_t t = static_cast<int64_t>(i / kTotalHeads);
+                const int64_t h_i = static_cast<int64_t>(i % kTotalHeads);
+                dequantize_row(ple_type, raw, ple_emb_out + t * PLE_EMB_DIM + h_i * PLE_HEAD_DIM, PLE_HEAD_DIM);
+            } else {
+                misses.push_back({rid, i});
+            }
+        }
+
+        if (!misses.empty()) {
+            std::sort(misses.begin(), misses.end(), [](const MissEntry & a, const MissEntry & b) {
+                return a.row_id < b.row_id;
+            });
+            thread_local std::vector<std::pair<size_t, size_t>> groups;
+            groups.clear();
+            for (size_t i = 0; i < misses.size(); ) {
+                size_t j = i + 1;
+                while (j < misses.size() && misses[j].row_id == misses[i].row_id) ++j;
+                groups.emplace_back(i, j);
+                i = j;
+            }
+            const int64_t n_groups = static_cast<int64_t>(groups.size());
+            const MissEntry * const misses_ptr = misses.data();
+            const std::pair<size_t, size_t> * const groups_ptr = groups.data();
+            struct AlignedIoPool {
+                uint8_t * base = nullptr;
+                int n_slots = 0;
+                AlignedIoPool() {
+                    n_slots = std::max(1, omp_get_max_threads());
+                    if (::posix_memalign(reinterpret_cast<void **>(&base), 4096, static_cast<size_t>(n_slots) * 8192) != 0) {
+                        base = nullptr;
+                    }
+                }
+                ~AlignedIoPool() { std::free(base); }
+            };
+            static AlignedIoPool s_io_pool;
+            uint8_t * const pool_base = s_io_pool.base;
+            const int pool_slots = s_io_pool.n_slots;
+#pragma omp parallel if(n_groups >= 4)
+            {
+                const int tid = omp_get_thread_num();
+                uint8_t * io_buf = (pool_base && tid >= 0 && tid < pool_slots) ? (pool_base + static_cast<size_t>(tid) * 8192) : nullptr;
+#pragma omp for schedule(dynamic, 1)
+                for (int64_t g = 0; g < n_groups; ++g) {
+                    const size_t gs = groups_ptr[g].first;
+                    const size_t ge = groups_ptr[g].second;
+                    const uint64_t rid = misses_ptr[gs].row_id;
+                    const uint64_t abs_off = base_off + rid * row_bytes;
+                    const uint64_t blk_off = abs_off & ~4095ULL;
+                    const uint64_t blk_end = (abs_off + row_bytes + 4095ULL) & ~4095ULL;
+                    const size_t read_len = static_cast<size_t>(blk_end - blk_off);
+                    const ssize_t nread = io_buf ? ::pread(dfd, io_buf, read_len, static_cast<off_t>(blk_off)) : -1;
+                    const size_t in_blk = static_cast<size_t>(abs_off - blk_off);
+                    if (nread >= static_cast<ssize_t>(in_blk + row_bytes)) {
+                        const uint8_t * row_ptr = io_buf + in_blk;
+                        g_ple_direct_cache.insert(rid, row_ptr, row_bytes);
+                        for (size_t k = gs; k < ge; ++k) {
+                            const size_t li = misses_ptr[k].lookup_idx;
+                            const int64_t t = static_cast<int64_t>(li / kTotalHeads);
+                            const int64_t h_i = static_cast<int64_t>(li % kTotalHeads);
+                            dequantize_row(ple_type, row_ptr, ple_emb_out + t * PLE_EMB_DIM + h_i * PLE_HEAD_DIM, PLE_HEAD_DIM);
+                        }
+                    } else {
+                        static std::atomic<int> err_printed{0};
+                        if (err_printed.fetch_add(1) < 3) {
+                            std::fprintf(stderr, "[ple] O_DIRECT pread failed: rid=%llu off=%llu len=%zu nread=%zd errno=%d\n",
+                                         static_cast<unsigned long long>(rid), static_cast<unsigned long long>(blk_off),
+                                         read_len, nread, errno);
+                        }
+                        for (size_t k = gs; k < ge; ++k) {
+                            const size_t li = misses_ptr[k].lookup_idx;
+                            const int64_t t = static_cast<int64_t>(li / kTotalHeads);
+                            const int64_t h_i = static_cast<int64_t>(li % kTotalHeads);
+                            std::memset(ple_emb_out + t * PLE_EMB_DIM + h_i * PLE_HEAD_DIM, 0, PLE_HEAD_DIM * sizeof(float));
+                        }
+                    }
+                }
+            }
+        }
+    } else {
 #pragma omp parallel for schedule(static) if(n_tokens >= 32)
-    for (int64_t t = 0; t < n_tokens; ++t) {
-        float * dst_tok = ple_emb_out + t * PLE_EMB_DIM;
-        const uint64_t * src_ids = row_ids_ptr + static_cast<size_t>(t * kTotalHeads);
-        for (int64_t h_i = 0; h_i < kTotalHeads; ++h_i) {
-            dequantize_row(GGMLType::IQ4_NL, table + src_ids[h_i] * row_bytes, dst_tok + h_i * PLE_HEAD_DIM, PLE_HEAD_DIM);
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            float * dst_tok = ple_emb_out + t * PLE_EMB_DIM;
+            const uint64_t * src_ids = row_ids_ptr + static_cast<size_t>(t * kTotalHeads);
+            for (int64_t h_i = 0; h_i < kTotalHeads; ++h_i) {
+                dequantize_row(ple_type, table + src_ids[h_i] * row_bytes, dst_tok + h_i * PLE_HEAD_DIM, PLE_HEAD_DIM);
+            }
         }
     }
 
