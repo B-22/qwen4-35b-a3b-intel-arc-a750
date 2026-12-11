@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mkl_prefill.hpp"
+#include "moe_hit_soa.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
@@ -73,6 +74,7 @@ inline void launch_moe_unpack_gu_iq4xs_to_vnni2(
     constexpr size_t WG = 256;
     const size_t global = ((total_blks + WG - 1) / WG) * WG;
     uint32_t * dst_u32 = reinterpret_cast<uint32_t *>(dst_vnni);
+    const bool use_soa = !moesoa::moe_hit_soa_disabled();
 
     q.parallel_for(sycl::nd_range<1>(global, WG), [=](sycl::nd_item<1> item) {
         const size_t idx = item.get_global_id(0);
@@ -85,11 +87,17 @@ inline void launch_moe_unpack_gu_iq4xs_to_vnni2(
         const int32_t nblk = static_cast<int32_t>(grp / NB32);
         const int32_t row  = (nblk << 3) | nl;
         const uint8_t * base = exp_ptrs[bi];
-        const uint8_t * row_ptr = (row < D_FF_EXP)
-            ? (base + static_cast<size_t>(row) * ROW_BYTES)
-            : (base + EXP_GATE_BYTES + static_cast<size_t>(row - D_FF_EXP) * ROW_BYTES);
         sycl::half w[32];
-        xmx_detail::decode_sub32<GGMLType::IQ4_XS>(row_ptr, kb32, w);
+        if (use_soa) {
+            const uint8_t * mat = (row < D_FF_EXP) ? base : (base + EXP_GATE_BYTES);
+            const int32_t r_loc = (row < D_FF_EXP) ? row : (row - D_FF_EXP);
+            moesoa::decode_iq4xs_soa_sub32(mat, r_loc, kb32, w);
+        } else {
+            const uint8_t * row_ptr = (row < D_FF_EXP)
+                ? (base + static_cast<size_t>(row) * ROW_BYTES)
+                : (base + EXP_GATE_BYTES + static_cast<size_t>(row - D_FF_EXP) * ROW_BYTES);
+            xmx_detail::decode_sub32<GGMLType::IQ4_XS>(row_ptr, kb32, w);
+        }
 
 
         uint32_t * d0 = dst_u32 + static_cast<size_t>(bi) * EXP_VNNI_U32
@@ -123,6 +131,7 @@ inline void launch_moe_unpack_down_q4k_to_vnni2(
     constexpr size_t WG = 256;
     const size_t global = ((total_blks + WG - 1) / WG) * WG;
     uint32_t * dst_u32 = reinterpret_cast<uint32_t *>(dst_vnni);
+    const bool use_soa = !moesoa::moe_hit_soa_disabled();
 
     q.parallel_for(sycl::nd_range<1>(global, WG), [=](sycl::nd_item<1> item) {
         const size_t idx = item.get_global_id(0);
@@ -134,9 +143,13 @@ inline void launch_moe_unpack_down_q4k_to_vnni2(
         const int32_t kb32 = static_cast<int32_t>(grp % NB32);
         const int32_t nblk = static_cast<int32_t>(grp / NB32);
         const int32_t row  = (nblk << 3) | nl;
-        const uint8_t * row_ptr = exp_ptrs[bi] + EXP_GATE_BYTES + EXP_UP_BYTES + static_cast<size_t>(row) * ROW_BYTES;
         sycl::half w[32];
-        xmx_detail::decode_sub32<GGMLType::Q4_K>(row_ptr, kb32, w);
+        if (use_soa) {
+            moesoa::decode_q4k_soa_sub32(exp_ptrs[bi] + EXP_GATE_BYTES + EXP_UP_BYTES, row, kb32, w);
+        } else {
+            const uint8_t * row_ptr = exp_ptrs[bi] + EXP_GATE_BYTES + EXP_UP_BYTES + static_cast<size_t>(row) * ROW_BYTES;
+            xmx_detail::decode_sub32<GGMLType::Q4_K>(row_ptr, kb32, w);
+        }
 
 
         uint32_t * d0 = dst_u32 + static_cast<size_t>(bi) * EXP_VNNI_U32

@@ -9,6 +9,7 @@
 // tokens and synchronized the work-group for every 256 input columns.
 
 #include "gpu_kernels.hpp"
+#include "moe_hit_soa.hpp"
 #include "dense_prefill_xmx.hpp"
 
 namespace qwen4::gpu {
@@ -50,6 +51,7 @@ inline void launch_moe_pf_gate_up(
     constexpr int XB = D_MODEL / 32;                       // Q8_1 blocks per token: 64
     constexpr int XW = D_MODEL / 4;                        // int8x4 words per token: 512
     constexpr size_t ROW_BYTES = (D_MODEL / 256) * 136;    // IQ4_XS row: 1088
+    const bool use_soa = !moesoa::moe_hit_soa_disabled();
     q.submit([&](sycl::handler & h) {
         sycl::local_accessor<int32_t, 1> slm_x(sycl::range<1>(T * XW), h);
         sycl::local_accessor<float, 1> slm_d(sycl::range<1>(T * XB), h);
@@ -77,21 +79,27 @@ inline void launch_moe_pf_gate_up(
                 float * sh = slm_h.template get_multi_ptr<sycl::access::decorated::no>().get();  // T x WG
                 #pragma unroll 1
                 for (int pass = 0; pass < 2; ++pass) {
-                    const uint8_t * w_row = tile.exp_ptr + (pass ? EXP_GATE_BYTES : 0) + static_cast<size_t>(r) * ROW_BYTES;
+                    const uint8_t * mat_base = tile.exp_ptr + (pass ? EXP_GATE_BYTES : 0);
+                    const uint8_t * w_row = mat_base + static_cast<size_t>(r) * ROW_BYTES;
                     float acc[T];
                     #pragma unroll
                     for (int t = 0; t < T; ++t) acc[t] = 0.0f;
                     #pragma unroll 1
                     for (int kb = 0; kb < D_MODEL / 256; ++kb) {
-                        const uint8_t * wb = w_row + kb * 136;
-                        const sycl::uint2 wh = *reinterpret_cast<const sycl::uint2 *>(wb);
+                        const uint8_t * wh_ptr = use_soa
+                            ? (mat_base + size_t(524288) + (static_cast<size_t>(r) * 8 + kb) * 8)
+                            : (w_row + kb * 136);
+                        const uint8_t * qs_ptr = use_soa
+                            ? (mat_base + (static_cast<size_t>(r) * 8 + kb) * 128)
+                            : (w_row + kb * 136 + 8);
+                        const sycl::uint2 wh = *reinterpret_cast<const sycl::uint2 *>(wh_ptr);
                         const float wd = load_f16_from_u32(wh.x(), 0);
                         #pragma unroll 1
                         for (int ib = 0; ib < 8; ++ib) {
                             const int ls = static_cast<int>(((wh.y() >> (4 * ib)) & 0x0Fu) | (((wh.x() >> (16 + 2 * ib)) & 3u) << 4));
                             const float dl = wd * static_cast<float>(ls - 32);
-                            const sycl::uint2 q0 = *reinterpret_cast<const sycl::uint2 *>(wb + 8 + ib * 16);
-                            const sycl::uint2 q1 = *reinterpret_cast<const sycl::uint2 *>(wb + 16 + ib * 16);
+                            const sycl::uint2 q0 = *reinterpret_cast<const sycl::uint2 *>(qs_ptr + ib * 16);
+                            const sycl::uint2 q1 = *reinterpret_cast<const sycl::uint2 *>(qs_ptr + 8 + ib * 16);
                             int32_t w[8];
                             iq4_decode_word(q0.x(), w[0], w[4]);
                             iq4_decode_word(q0.y(), w[1], w[5]);
@@ -155,6 +163,7 @@ inline void launch_moe_pf_down(
     constexpr int HB = D_FF_EXP / 32;                      // 16 blocks per hidden row
     constexpr int HW = D_FF_EXP / 4;                       // 128 words
     constexpr size_t ROW_BYTES = (D_FF_EXP / 256) * 144;   // Q4_K row: 288
+    const bool use_soa = !moesoa::moe_hit_soa_disabled();
     q.submit([&](sycl::handler & h) {
         sycl::local_accessor<int32_t, 1> slm_x(sycl::range<1>(T * HW), h);
         sycl::local_accessor<float, 1> slm_d(sycl::range<1>(T * HB), h);
@@ -186,21 +195,27 @@ inline void launch_moe_pf_down(
                 }
                 sycl::group_barrier(item.get_group());
 
-                const uint8_t * base = tile.exp_ptr + EXP_GATE_BYTES + EXP_UP_BYTES + static_cast<size_t>(row) * ROW_BYTES;
+                const uint8_t * dn_mat = tile.exp_ptr + EXP_GATE_BYTES + EXP_UP_BYTES;
+                const uint8_t * base = dn_mat + static_cast<size_t>(row) * ROW_BYTES;
                 float acc[T];
                 #pragma unroll
                 for (int t = 0; t < T; ++t) acc[t] = 0.0f;
                 for (int kb = 0; kb < D_FF_EXP / 256; ++kb) {
-                    const uint8_t * blk = base + kb * 144;
-                    const sycl::uint4 hdr = *reinterpret_cast<const sycl::uint4 *>(blk);
+                    const uint8_t * hdr_ptr = use_soa
+                        ? (dn_mat + size_t(524288) + (static_cast<size_t>(row) * 2 + kb) * 16)
+                        : (base + kb * 144);
+                    const uint8_t * qs_ptr = use_soa
+                        ? (dn_mat + (static_cast<size_t>(row) * 2 + kb) * 128)
+                        : (base + kb * 144 + 16);
+                    const sycl::uint4 hdr = *reinterpret_cast<const sycl::uint4 *>(hdr_ptr);
                     const float d    = load_f16_from_u32(hdr.x(), 0);
                     const float dmin = load_f16_from_u32(hdr.x(), 16);
                     #pragma unroll 1
                     for (int c = 0; c < 4; ++c) {
                         float d1, min1, d2, min2;
                         unpack_k4_scales(c, hdr.y(), hdr.z(), hdr.w(), d, dmin, d1, min1, d2, min2);
-                        const sycl::uint4 qa = *reinterpret_cast<const sycl::uint4 *>(blk + 16 + c * 32);
-                        const sycl::uint4 qb = *reinterpret_cast<const sycl::uint4 *>(blk + 32 + c * 32);
+                        const sycl::uint4 qa = *reinterpret_cast<const sycl::uint4 *>(qs_ptr + c * 32);
+                        const sycl::uint4 qb = *reinterpret_cast<const sycl::uint4 *>(qs_ptr + 16 + c * 32);
                         const uint32_t qw[8] = {qa.x(), qa.y(), qa.z(), qa.w(), qb.x(), qb.y(), qb.z(), qb.w()};
                         int32_t lo[8], hi[8];
                         #pragma unroll
@@ -278,6 +293,7 @@ inline void launch_moe_pf_gate_up_xmx_i8(
     constexpr size_t ROW_BYTES = (D_MODEL / 256) * 136; // 1088 bytes per IQ4_XS row
     constexpr int N_RBLKS = D_FF_EXP / BN;             // 8
 
+    const bool use_soa = !moesoa::moe_hit_soa_disabled();
     q.submit([&](sycl::handler & h) {
         sycl::local_accessor<int8_t, 1> slm_a(sycl::range<1>(2 * T * 32), h);
         sycl::local_accessor<float, 1>  slm_xd(sycl::range<1>(2 * T), h);
@@ -345,13 +361,19 @@ inline void launch_moe_pf_gate_up_xmx_i8(
 
                     // 2. Gate weights (IQ4_XS) -> VNNI-4 int8 SLM + INT8 XMX
                     {
-                        const uint8_t * wb = gate_row + kb * 136;
-                        const sycl::uint2 wh = *reinterpret_cast<const sycl::uint2 *>(wb);
+                        const int32_t gr = r_base + b_row_l;
+                        const uint8_t * wh_ptr = use_soa
+                            ? (tile.exp_ptr + size_t(524288) + (static_cast<size_t>(gr) * 8 + kb) * 8)
+                            : (gate_row + kb * 136);
+                        const uint8_t * qs_ptr = use_soa
+                            ? (tile.exp_ptr + (static_cast<size_t>(gr) * 8 + kb) * 128)
+                            : (gate_row + kb * 136 + 8);
+                        const sycl::uint2 wh = *reinterpret_cast<const sycl::uint2 *>(wh_ptr);
                         const float wd = load_f16_from_u32(wh.x(), 0);
                         const int ls = static_cast<int>(((wh.y() >> (4 * ib)) & 0x0Fu) | (((wh.x() >> (16 + 2 * ib)) & 3u) << 4));
                         dl_ptr[b_sub * BN + b_row_l] = wd * static_cast<float>(ls - 32);
-                        const sycl::uint2 q0 = *reinterpret_cast<const sycl::uint2 *>(wb + 8 + ib * 16);
-                        const sycl::uint2 q1 = *reinterpret_cast<const sycl::uint2 *>(wb + 16 + ib * 16);
+                        const sycl::uint2 q0 = *reinterpret_cast<const sycl::uint2 *>(qs_ptr + ib * 16);
+                        const sycl::uint2 q1 = *reinterpret_cast<const sycl::uint2 *>(qs_ptr + 8 + ib * 16);
                         int32_t wi[8];
                         iq4_decode_word(q0.x(), wi[0], wi[4]);
                         iq4_decode_word(q0.y(), wi[1], wi[5]);
@@ -393,13 +415,20 @@ inline void launch_moe_pf_gate_up_xmx_i8(
 
                     // 3. Up weights (IQ4_XS) -> VNNI-4 int8 SLM + INT8 XMX
                     {
-                        const uint8_t * wb = up_row + kb * 136;
-                        const sycl::uint2 wh = *reinterpret_cast<const sycl::uint2 *>(wb);
+                        const int32_t gr = r_base + b_row_l;
+                        const uint8_t * up_mat = tile.exp_ptr + EXP_GATE_BYTES;
+                        const uint8_t * wh_ptr = use_soa
+                            ? (up_mat + size_t(524288) + (static_cast<size_t>(gr) * 8 + kb) * 8)
+                            : (up_row + kb * 136);
+                        const uint8_t * qs_ptr = use_soa
+                            ? (up_mat + (static_cast<size_t>(gr) * 8 + kb) * 128)
+                            : (up_row + kb * 136 + 8);
+                        const sycl::uint2 wh = *reinterpret_cast<const sycl::uint2 *>(wh_ptr);
                         const float wd = load_f16_from_u32(wh.x(), 0);
                         const int ls = static_cast<int>(((wh.y() >> (4 * ib)) & 0x0Fu) | (((wh.x() >> (16 + 2 * ib)) & 3u) << 4));
                         dl_ptr[b_sub * BN + b_row_l] = wd * static_cast<float>(ls - 32);
-                        const sycl::uint2 q0 = *reinterpret_cast<const sycl::uint2 *>(wb + 8 + ib * 16);
-                        const sycl::uint2 q1 = *reinterpret_cast<const sycl::uint2 *>(wb + 16 + ib * 16);
+                        const sycl::uint2 q0 = *reinterpret_cast<const sycl::uint2 *>(qs_ptr + ib * 16);
+                        const sycl::uint2 q1 = *reinterpret_cast<const sycl::uint2 *>(qs_ptr + 8 + ib * 16);
                         int32_t wi[8];
                         iq4_decode_word(q0.x(), wi[0], wi[4]);
                         iq4_decode_word(q0.y(), wi[1], wi[5]);
@@ -507,6 +536,7 @@ inline void launch_moe_pf_down_xmx_i8(
     constexpr size_t ROW_BYTES = (D_FF_EXP / 256) * 144; // 288 bytes per Q4_K row
     constexpr int N_RBLKS = D_MODEL / BN;              // 32
 
+    const bool use_soa = !moesoa::moe_hit_soa_disabled();
     q.submit([&](sycl::handler & h) {
         sycl::local_accessor<int8_t, 1>  slm_a(sycl::range<1>(2 * T * 32), h);
         sycl::local_accessor<float, 1>   slm_xd(sycl::range<1>(2 * T), h);
@@ -574,16 +604,23 @@ inline void launch_moe_pf_down_xmx_i8(
                     {
                         const int kb = k0 >> 3;
                         const int c  = (k0 >> 1) & 3;
-                        const uint8_t * blk = down_row + kb * 144;
-                        const sycl::uint4 hdr = *reinterpret_cast<const sycl::uint4 *>(blk);
+                        const int32_t dr = r_base + b_row_l;
+                        const uint8_t * dn_mat = tile.exp_ptr + EXP_GATE_BYTES + EXP_UP_BYTES;
+                        const uint8_t * hdr_ptr = use_soa
+                            ? (dn_mat + size_t(524288) + (static_cast<size_t>(dr) * 2 + kb) * 16)
+                            : (down_row + kb * 144);
+                        const uint8_t * qs_ptr = use_soa
+                            ? (dn_mat + (static_cast<size_t>(dr) * 2 + kb) * 128)
+                            : (down_row + kb * 144 + 16);
+                        const sycl::uint4 hdr = *reinterpret_cast<const sycl::uint4 *>(hdr_ptr);
                         const float d    = load_f16_from_u32(hdr.x(), 0);
                         const float dmin = load_f16_from_u32(hdr.x(), 16);
                         float d1, min1, d2, min2;
                         unpack_k4_scales(c, hdr.y(), hdr.z(), hdr.w(), d, dmin, d1, min1, d2, min2);
                         dl_ptr[b_sub * BN + b_row_l] = b_sub ? d2 : d1;
                         ml_ptr[b_sub * BN + b_row_l] = b_sub ? min2 : min1;
-                        const sycl::uint4 qa = *reinterpret_cast<const sycl::uint4 *>(blk + 16 + c * 32);
-                        const sycl::uint4 qb = *reinterpret_cast<const sycl::uint4 *>(blk + 32 + c * 32);
+                        const sycl::uint4 qa = *reinterpret_cast<const sycl::uint4 *>(qs_ptr + c * 32);
+                        const sycl::uint4 qb = *reinterpret_cast<const sycl::uint4 *>(qs_ptr + 16 + c * 32);
                         const uint32_t qw[8] = {qa.x(), qa.y(), qa.z(), qa.w(), qb.x(), qb.y(), qb.z(), qb.w()};
                         const int shift = b_sub * 4;
                         int32_t * bdst = b_i32 + b_sub * (8 * BN) + b_row_l;

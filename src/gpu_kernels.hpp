@@ -1711,7 +1711,7 @@ inline void launch_grouped_rmsnorm(
                     const float v0 = (xv.x() * inv) * wv.x();
                     const float v1 = (xv.y() * inv) * wv.y();
                     *reinterpret_cast<sycl::float2 *>(dg + i0) = sycl::float2(v0, v1);
-                    quantize_block_q8_1_sg16(sg, lid, v0, v1, dst_q8 + static_cast<size_t>(g) * nb32 + blk);
+                    if (dst_q8) quantize_block_q8_1_sg16(sg, lid, v0, v1, dst_q8 + static_cast<size_t>(g) * nb32 + blk);
                 }
             } else {
                 for (int32_t i = lid; i < group_dim; i += SG_SIZE) {

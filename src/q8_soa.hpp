@@ -202,7 +202,9 @@ inline void launch_q8_soa_t1_impl(sycl::queue & q, const uint8_t * w_soa, int32_
 
 inline void launch_q8_soa_t2(sycl::queue & q, const uint8_t * w_soa, int32_t n_in, int32_t n_out,
                              const BlockQ8_1 * xq, float * y) {
-    if (n_in == 4096) {
+    if (n_in == 8192) {
+        launch_q8_soa_t2_impl<8192, 256, 8>(q, w_soa, n_out, xq, y);
+    } else if (n_in == 4096) {
         launch_q8_soa_t2_impl<4096, 128, 8>(q, w_soa, n_out, xq, y);
     } else {
         launch_q8_soa_t2_impl<2048, 128, 4>(q, w_soa, n_out, xq, y);
@@ -211,7 +213,9 @@ inline void launch_q8_soa_t2(sycl::queue & q, const uint8_t * w_soa, int32_t n_i
 
 inline void launch_q8_soa_t1(sycl::queue & q, const uint8_t * w_soa, int32_t n_in, int32_t n_out,
                              const BlockQ8_1 * xq, float * y) {
-    if (n_in == 4096) {
+    if (n_in == 8192) {
+        launch_q8_soa_t1_impl<8192, 256, 8>(q, w_soa, n_out, xq, y);
+    } else if (n_in == 4096) {
         launch_q8_soa_t1_impl<4096, 128, 8>(q, w_soa, n_out, xq, y);
     } else {
         launch_q8_soa_t1_impl<2048, 128, 4>(q, w_soa, n_out, xq, y);

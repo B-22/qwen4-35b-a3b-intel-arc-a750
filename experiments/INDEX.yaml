@@ -454,3 +454,65 @@ experiments:
       ctx32k_floor_ms: "7.37 ms/step pure GDDR6 (3114.8 MB), realistic ~13.5 ms (~140 tok/s) -> 80 tok/s feasible"
       ctx128k_floor_ms: "7.51 ms/step pure GDDR6 (3177.7 MB), realistic ~14.8 ms (~128 tok/s) -> 80 tok/s feasible"
     doc: experiments/hardware/2026-12-11-decode-roofline.md
+
+  - id: PROD-013
+    date: "2026-12-11"
+    category: kernels
+    title: "hc_mix_gpu 预填直通 xn_f16 -> oneMKL FP16 GEMM (消除 47.2 GB xn_q8 往返，16K/64K 超越 3060)"
+    evidence_level: end_to_end
+    status: verified_prod
+    metrics:
+      prefill_16k_exact_tok_s: "1798.60 -> 1833.83 (+35.23 tok/s, beats RTX 3060 1825)"
+      prefill_32k_exact_tok_s: "1788.88 -> 1822.84 (+33.96 tok/s)"
+      prefill_64k_exact_tok_s: "1791.89 -> 1826.84 (+34.95 tok/s, beats RTX 3060 1825)"
+      prefill_125k_exact_tok_s: "1675.47 -> 1745.57 (+70.10 tok/s, +4.2%)"
+    doc: experiments/results/runs/20261211-174031-d83fcf3-agent-ctx-all-prod013_015.md
+
+  - id: PROD-014
+    date: "2026-12-11"
+    category: kernels
+    title: "HC 解码 hc_down Q8_0 SoA (WG=256/TPR=8, 省 10.8 MB 显存/+6 MoE 槽, 遵守 NEG-009)"
+    evidence_level: end_to_end
+    status: verified_prod
+    metrics:
+      microbench_hc_chain_ms: "3.177 -> 2.814 ms (-0.363 ms/step, cos=1.000000)"
+      vram_dense_mb: "2038 -> 2028 (-10 MB, slots 3109 -> 3115)"
+      decode_short_warm_tok_s: "80.67 -> 81.60 (verify 21.70 -> 21.44 ms/step)"
+      decode_16k_exact_tok_s: "68.80 -> 71.76 (verify 24.021 -> 23.482 ms/step, -0.539 ms)"
+    doc: experiments/kernels/2026-12-11-mtp-ple-hc-decode-plan.md
+
+  - id: PROD-015
+    date: "2026-12-11"
+    category: kernels
+    title: "Pool 3 MoE 命中专家零额外显存 SoA 布局 (GU WG=512/SLM=0 + DN WG=256/GS=2)"
+    evidence_level: end_to_end
+    status: verified_prod
+    metrics:
+      microbench_7p5hit_ms: "4.04 -> 2.61 ms (1.55x, -1.424 ms/step, rel_l2=6.97e-8)"
+      microbench_fullhit_ms: "4.60 -> 3.59 ms (1.28x, -1.009 ms/step, GU 331.6 GB/s)"
+      gpu_repack_us: "19.0 us/expert (diff_bytes=0 bit-exact)"
+    doc: src/moe_hit_soa.hpp
+
+  - id: NEG-012
+    date: "2026-12-11"
+    category: kernels
+    title: "融合 SwiGLU->Q8_1 SoA + 原生 W4A8 (u4xS8) Q4_K MoE Down + scatter_bf16 端到端预填管线"
+    evidence_level: microbenchmark
+    status: rejected_reverted
+    metrics:
+      e2e_64exp_ms: "3.292 -> 4.175 ms (40L 16K eq 526.7 -> 668.1 ms, 0.79x, +141.3 ms)"
+      accuracy_rel_l2: "0.000019 vs CPU Q8-Q4-BF16 ref"
+    root_cause: "生产 BF16 管线输出写 BF16 (scatter_bf16) 实测已达 28.48 TFLOPS (2.413 ms)，而 W4A8 每 K=32 步需做在线 Q4_K scale/min 解包 + int32->FP32 延迟修正，抵消了 4-bit 权重读取优势。"
+    retest_condition: "仅当未来硬件支持带硬件 scale/min 融合的低比特 DPAS 或更大分组块尺寸（K>=128）时再评估。"
+    doc: experiments/hardware/bench_moe_w4a8_fused_e2e.cpp
+
+  - id: HW-GDN-FP16
+    date: "2026-12-11"
+    category: hardware
+    title: "GDN 递归状态 (d_recr_ssm_state) FP16/BF16 存储 (FP32 累加) 速度与 32,768 步长序列漂移研究"
+    evidence_level: microbenchmark
+    status: verified_hardware
+    metrics:
+      speed_3x_30L_ms: "0.856 -> 0.698 ms (1.23x, -0.157 ms/step, +60 MiB VRAM / +37 MoE slots)"
+      stability_32k_fp16: "OutCosSim=0.999998, StRelL2=0.00176, NaN=0 (zero drift 1K->32K; 8x better than BF16)"
+    doc: experiments/hardware/bench_gdn_state_fp16.cpp
