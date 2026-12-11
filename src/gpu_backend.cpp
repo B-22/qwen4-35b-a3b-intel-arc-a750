@@ -6,6 +6,7 @@
 #include "qsa_sparse_gpu.hpp"
 #include "moe_prefill_gpu.hpp"
 #include "mkl_prefill.hpp"
+#include "moe_esimd_bf16.hpp"
 #include "gemv_fast2.hpp"
 #include "gemv_next.hpp"
 #include "gemv_t2.hpp"
@@ -2662,6 +2663,10 @@ struct Qwen4GpuEngine::Impl {
         static const bool on = (std::getenv("QWEN4_NO_MKL_DENSE") == nullptr);
         return on;
     }
+    static bool esimd_moe_on() {
+        static const bool on = (std::getenv("QWEN4_NO_ESIMD_MOE") == nullptr);
+        return on;
+    }
 
 
     struct UnionOffsets {
@@ -4630,9 +4635,15 @@ struct Qwen4GpuEngine::Impl {
                 }
                 req_cache -= draft_bytes;
             }
-            const size_t chunk_target = req_cache / 3;
+            // 23% / 23% / 54% split so chunk[2] provides ~2.5 GiB contiguous tail for
+            // Layer-Major Super-Chunk + unified ESIMD BF16 Grouped MoE workspace.
+            const size_t chunk_targets[3] = {
+                (req_cache * 23) / 100,
+                (req_cache * 23) / 100,
+                req_cache - 2 * ((req_cache * 23) / 100)
+            };
             for (int c = 0; c < 3; ++c) {
-                const size_t slots_in_chunk = chunk_target / EXP_TOTAL_BYTES;
+                const size_t slots_in_chunk = chunk_targets[c] / EXP_TOTAL_BYTES;
                 if (slots_in_chunk == 0) continue;
                 const size_t cbytes = slots_in_chunk * EXP_TOTAL_BYTES;
                 d_moe_chunks[c] = sycl::malloc_device<uint8_t>(cbytes, q_compute);
@@ -6993,8 +7004,44 @@ struct Qwen4GpuEngine::Impl {
         const size_t p_block_out = push_p(static_cast<size_t>(SUB_CHUNK) * D_MODEL * sizeof(float));
         const size_t p_mkl_w     = mkl_dense_on() ? push_p(static_cast<size_t>(SSM_QKV_GATE_ROWS) * D_MODEL * sizeof(uint16_t)) : 0;
         const size_t p_mkl_a     = mkl_dense_on() ? push_p(static_cast<size_t>(SUB_CHUNK) * HC_DIM * sizeof(uint16_t)) : 0;
-        const size_t p_union     = push_p(uoff_sub.total_bytes);
-        const size_t need_contig = (poff + EXP_TOTAL_BYTES - 1) / EXP_TOTAL_BYTES;
+        constexpr int32_t ESIMD_BEXP      = 16;
+        constexpr int32_t ESIMD_MAX_PAIRS = 12288;
+        const size_t esimd_w_bytes   = static_cast<size_t>(ESIMD_BEXP) * (2 * D_FF_EXP) * D_MODEL * sizeof(uint16_t); // 64 MiB
+        const size_t esimd_a_bytes   = static_cast<size_t>(ESIMD_MAX_PAIRS) * D_MODEL * sizeof(uint16_t);             // 48 MiB
+        const size_t esimd_c_bytes   = static_cast<size_t>(ESIMD_MAX_PAIRS) * (2 * D_FF_EXP) * sizeof(float);         // 48 MiB (gu only)
+        const size_t esimd_tok_bytes = static_cast<size_t>(n_tokens) * N_EXPERTS_USED * sizeof(int32_t);
+        const size_t esimd_max_tiles = (static_cast<size_t>(n_tokens) * N_EXPERTS_USED) / 64 + 2 * N_EXPERTS + 64;
+        const size_t esimd_til_bytes = esimd_max_tiles * sizeof(gpu::EsimdMoeTile);
+        const size_t esimd_ptr_bytes = (2 * N_EXPERTS + 64) * sizeof(uint8_t *);
+        size_t esimd_batch_bytes = 0;
+        auto push_eb = [&](size_t bytes) -> size_t {
+            esimd_batch_bytes = align_up(esimd_batch_bytes, 64);
+            size_t r = esimd_batch_bytes;
+            esimd_batch_bytes += bytes;
+            return r;
+        };
+        const size_t eb_w    = push_eb(esimd_w_bytes);
+        const size_t eb_a    = push_eb(esimd_a_bytes);
+        const size_t eb_c    = push_eb(esimd_c_bytes);
+        const size_t eb_tok  = push_eb(esimd_tok_bytes);
+        const size_t eb_slot = push_eb(esimd_tok_bytes);
+        const size_t eb_til  = push_eb(esimd_til_bytes);
+        const size_t eb_ptr  = push_eb(esimd_ptr_bytes);
+        bool use_esimd_moe = esimd_moe_on();
+        const size_t poff_no_esimd = poff;
+        size_t p_hc_bf16_super = 0, p_hc_inj_super = 0, p_top_idx_super = 0, p_top_w_super = 0, p_tokexp_super = 0;
+        size_t p_union = 0;
+        if (use_esimd_moe) {
+            p_hc_bf16_super = push_p(static_cast<size_t>(n_tokens) * D_MODEL * sizeof(uint16_t));
+            p_hc_inj_super  = push_p(static_cast<size_t>(n_tokens) * HC_MULT * sizeof(float));
+            p_top_idx_super = push_p(static_cast<size_t>(n_tokens) * N_EXPERTS_USED * sizeof(int32_t));
+            p_top_w_super   = push_p(static_cast<size_t>(n_tokens) * N_EXPERTS_USED * sizeof(float));
+            p_tokexp_super  = push_p(static_cast<size_t>(n_tokens) * N_EXPERTS_USED * D_MODEL * sizeof(uint16_t));
+            p_union         = push_p(std::max(uoff_sub.total_bytes, esimd_batch_bytes));
+        } else {
+            p_union         = push_p(uoff_sub.total_bytes);
+        }
+        size_t need_contig = (poff + EXP_TOTAL_BYTES - 1) / EXP_TOTAL_BYTES;
         constexpr size_t STAGE_SLOTS = 2 * static_cast<size_t>(N_EXPERTS); // 512 double-buffered whole-layer slots
 
         // Pre-borrow any needed elastic VRAM KV pages BEFORE borrowing Pool 3 tail / spawning prefetcher,
@@ -7008,10 +7055,20 @@ struct Qwen4GpuEngine::Impl {
                 }
             }
         }
-        if (slots.size() <= need_contig + STAGE_SLOTS + 256) return false;
+        auto check_contig = [&](size_t nc) -> bool {
+            if (slots.size() <= nc + STAGE_SLOTS + 256) return false;
+            const size_t cs = slots.size() - nc;
+            return slots.back().ptr == slots[cs].ptr + (nc - 1) * EXP_TOTAL_BYTES;
+        };
+        if (use_esimd_moe && !check_contig(need_contig)) {
+            use_esimd_moe = false;
+            poff = poff_no_esimd;
+            p_union = push_p(uoff_sub.total_bytes);
+            need_contig = (poff + EXP_TOTAL_BYTES - 1) / EXP_TOTAL_BYTES;
+        }
+        if (!check_contig(need_contig)) return false;
         const size_t contig_start = slots.size() - need_contig;
         uint8_t * contig_base = slots[contig_start].ptr;
-        if (slots.back().ptr != contig_base + (need_contig - 1) * EXP_TOTAL_BYTES) return false;
 
         if (g_exec) {
             promo_drain();
@@ -7061,6 +7118,21 @@ struct Qwen4GpuEngine::Impl {
         d_mkl_w_bf16  = mkl_dense_on() ? reinterpret_cast<uint16_t *>(contig_base + p_mkl_w) : nullptr;
         d_mkl_a_bf16  = mkl_dense_on() ? reinterpret_cast<uint16_t *>(contig_base + p_mkl_a) : nullptr;
         bind_union(contig_base + p_union, uoff_sub);
+        uint16_t * d_hc_bf16_super = use_esimd_moe ? reinterpret_cast<uint16_t *>(contig_base + p_hc_bf16_super) : nullptr;
+        float    * d_hc_inj_super  = use_esimd_moe ? reinterpret_cast<float *>(contig_base + p_hc_inj_super) : nullptr;
+        int32_t  * d_top_idx_super = use_esimd_moe ? reinterpret_cast<int32_t *>(contig_base + p_top_idx_super) : nullptr;
+        float    * d_top_w_super   = use_esimd_moe ? reinterpret_cast<float *>(contig_base + p_top_w_super) : nullptr;
+        uint16_t * d_tokexp_super  = use_esimd_moe ? reinterpret_cast<uint16_t *>(contig_base + p_tokexp_super) : nullptr;
+        uint8_t  * esimd_batch_base = contig_base + p_union;
+        uint16_t * d_esimd_w       = use_esimd_moe ? reinterpret_cast<uint16_t *>(esimd_batch_base + eb_w) : nullptr;
+        uint16_t * d_esimd_a       = use_esimd_moe ? reinterpret_cast<uint16_t *>(esimd_batch_base + eb_a) : nullptr;
+        float    * d_esimd_c       = use_esimd_moe ? reinterpret_cast<float *>(esimd_batch_base + eb_c) : nullptr;
+        int32_t  * d_esimd_tok     = use_esimd_moe ? reinterpret_cast<int32_t *>(esimd_batch_base + eb_tok) : nullptr;
+        int32_t  * d_esimd_slot    = use_esimd_moe ? reinterpret_cast<int32_t *>(esimd_batch_base + eb_slot) : nullptr;
+        gpu::EsimdMoeTile * d_esimd_tiles = use_esimd_moe ? reinterpret_cast<gpu::EsimdMoeTile *>(esimd_batch_base + eb_til) : nullptr;
+        uint8_t ** d_esimd_ptrs    = use_esimd_moe ? reinterpret_cast<uint8_t **>(esimd_batch_base + eb_ptr) : nullptr;
+        std::vector<int32_t> h_top_idx_super;
+        if (use_esimd_moe) h_top_idx_super.resize(static_cast<size_t>(n_tokens) * N_EXPERTS_USED);
 
         std::thread prefetcher;
         struct LmGuard {
@@ -7285,13 +7357,185 @@ struct Qwen4GpuEngine::Impl {
                                true, d_hc_mixed, d_hc_inject, cnt, false, d_block_out, d_hc_inject);
                 });
 
-                moe_prefill_layer(il, cnt, &layer_ptrs[cur_buf]);
-                prof_sync(st.prof_pf_hc_ms, [&]() {
-                    gpu::launch_hc_combine_add(q_compute, d_res_hc, d_block_out, d_hc_inject, cnt);
-                });
+                if (use_esimd_moe) {
+                    prof_sync(st.prof_pf_moe_r_sh_ms, [&]() {
+                        gpu::launch_f32_to_bf16_vec(
+                            q_compute, d_hc_mixed,
+                            d_hc_bf16_super + static_cast<size_t>(c0) * D_MODEL,
+                            static_cast<size_t>(cnt) * D_MODEL);
+                        q_compute.memcpy(
+                            d_hc_inj_super + static_cast<size_t>(c0) * HC_MULT,
+                            d_hc_inject,
+                            static_cast<size_t>(cnt) * HC_MULT * sizeof(float));
+                        if (cnt >= 64 && !gpu::xmx_disabled()) {
+                            gpu::launch_matmul_f32_xmx<GGMLType::F32>(
+                                q_compute, dl.ffn_gate_inp, D_MODEL, N_EXPERTS + 1,
+                                d_hc_mixed, d_moe_logits, N_EXPERTS + 1, cnt);
+                        } else {
+                            gpu::launch_matmul(
+                                q_compute, GGMLType::F32, dl.ffn_gate_inp, D_MODEL, N_EXPERTS + 1,
+                                d_hc_mixed, D_MODEL, d_moe_logits, N_EXPERTS + 1, cnt);
+                        }
+                        gpu::launch_moe_router_top8_pack_ctrl(
+                            q_compute, d_moe_logits, nullptr,
+                            d_top_idx_super + static_cast<size_t>(c0) * N_EXPERTS_USED,
+                            d_top_w_super   + static_cast<size_t>(c0) * N_EXPERTS_USED,
+                            nullptr, cnt, N_EXPERTS + 1, d_shexp_gate_logit);
+                        if (mkl_dense_on() && d_mkl_w_bf16 && cnt >= 256) {
+                            gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, false>(
+                                q_compute, dl.ffn_gate_shexp, D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_gate, D_FF_SHEXP, cnt, d_mkl_w_bf16, d_mkl_a_bf16);
+                            gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, false>(
+                                q_compute, dl.ffn_up_shexp,   D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_up,   D_FF_SHEXP, cnt, d_mkl_w_bf16, d_mkl_a_bf16);
+                            gpu::launch_swiglu_quantize_q8_1_batch(q_compute, d_pf_shexp_gate, d_pf_shexp_up, d_pf_shexp_hidden_q8, D_FF_SHEXP, cnt);
+                            gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, false>(
+                                q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, cnt, d_mkl_w_bf16, d_mkl_a_bf16);
+                        } else {
+                            gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
+                                q_compute, dl.ffn_gate_shexp, D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_gate, D_FF_SHEXP, cnt);
+                            gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
+                                q_compute, dl.ffn_up_shexp,   D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_up,   D_FF_SHEXP, cnt);
+                            gpu::launch_swiglu_quantize_q8_1_batch(q_compute, d_pf_shexp_gate, d_pf_shexp_up, d_pf_shexp_hidden_q8, D_FF_SHEXP, cnt);
+                            gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
+                                q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, cnt);
+                        }
+                        gpu::launch_shexp_gate_scale(q_compute, d_shexp_gate_logit, d_pf_shexp_out, d_block_out, cnt);
+                    });
+                    prof_sync(st.prof_pf_hc_ms, [&]() {
+                        gpu::launch_hc_combine_add(q_compute, d_res_hc, d_block_out, d_hc_inject, cnt);
+                    });
+                } else {
+                    moe_prefill_layer(il, cnt, &layer_ptrs[cur_buf]);
+                    prof_sync(st.prof_pf_hc_ms, [&]() {
+                        gpu::launch_hc_combine_add(q_compute, d_res_hc, d_block_out, d_hc_inject, cnt);
+                    });
+                }
             }
-            // Ensure cur_buf stage_pool is finished on GPU before il+2 reuses it
-            q_compute.wait_and_throw();
+            if (use_esimd_moe) {
+                const auto tm0 = std::chrono::steady_clock::now();
+                q_compute.memcpy(h_top_idx_super.data(), d_top_idx_super,
+                                 static_cast<size_t>(n_tokens) * N_EXPERTS_USED * sizeof(int32_t)).wait_and_throw();
+
+                struct UBucketEntry { int32_t tok; int32_t slot; };
+                std::array<std::vector<UBucketEntry>, N_EXPERTS> ubuckets;
+                size_t valid_pairs = 0;
+                for (int32_t t = 0; t < n_tokens; ++t) {
+                    const int32_t * row = h_top_idx_super.data() + static_cast<size_t>(t) * N_EXPERTS_USED;
+                    for (int32_t k = 0; k < N_EXPERTS_USED; ++k) {
+                        const int32_t e = row[k];
+                        if (e >= 0 && e < N_EXPERTS) {
+                            ubuckets[e].push_back({t, k});
+                            ++valid_pairs;
+                        }
+                    }
+                }
+                if (valid_pairs != static_cast<size_t>(n_tokens) * N_EXPERTS_USED) {
+                    q_compute.memset(d_tokexp_super, 0,
+                                     static_cast<size_t>(n_tokens) * N_EXPERTS_USED * D_MODEL * sizeof(uint16_t));
+                }
+
+                struct EsimdBatch {
+                    int32_t exp_off, nb;
+                    int32_t pair_off, n_pairs;
+                    int32_t tile_off, n_tiles;
+                };
+                std::vector<EsimdBatch> batches;
+                std::vector<uint8_t *> h_eptrs;
+                std::vector<int32_t> h_toks, h_slots;
+                std::vector<gpu::EsimdMoeTile> h_tiles;
+                batches.reserve(32);
+                h_eptrs.reserve(N_EXPERTS + 32);
+                h_toks.reserve(valid_pairs);
+                h_slots.reserve(valid_pairs);
+                h_tiles.reserve(valid_pairs / 64 + N_EXPERTS + 32);
+
+                EsimdBatch cur{0, 0, 0, 0, 0, 0};
+                auto flush_batch = [&]() {
+                    if (cur.n_pairs > 0) {
+                        batches.push_back(cur);
+                        cur = {static_cast<int32_t>(h_eptrs.size()), 0,
+                               static_cast<int32_t>(h_toks.size()), 0,
+                               static_cast<int32_t>(h_tiles.size()), 0};
+                    }
+                };
+
+                for (int32_t e = 0; e < N_EXPERTS; ++e) {
+                    const auto & b = ubuckets[e];
+                    if (b.empty()) continue;
+                    const int32_t slot_id = slot_of[il][e];
+                    uint8_t * eptr = (slot_id >= 0) ? slots[slot_id].ptr : layer_ptrs[cur_buf][e];
+                    if (!eptr) continue;
+                    const int32_t m_tot = static_cast<int32_t>(b.size());
+                    int32_t pos = 0;
+                    while (pos < m_tot) {
+                        const int32_t take = std::min<int32_t>(ESIMD_MAX_PAIRS, m_tot - pos);
+                        if (cur.nb >= ESIMD_BEXP || cur.n_pairs + take > ESIMD_MAX_PAIRS) {
+                            flush_batch();
+                        }
+                        const int32_t bi = cur.nb++;
+                        h_eptrs.push_back(eptr);
+                        const int32_t local_off = cur.n_pairs;
+                        for (int32_t i = 0; i < take; ++i) {
+                            h_toks.push_back(b[pos + i].tok);
+                            h_slots.push_back(b[pos + i].slot);
+                        }
+                        for (int32_t to = 0; to < take; to += 64) {
+                            const int32_t tc = std::min<int32_t>(64, take - to);
+                            h_tiles.push_back({bi, local_off + to, tc});
+                            ++cur.n_tiles;
+                        }
+                        cur.n_pairs += take;
+                        pos += take;
+                    }
+                }
+                flush_batch();
+
+                if (!h_toks.empty()) {
+                    q_compute.memcpy(d_esimd_tok,   h_toks.data(),  h_toks.size()  * sizeof(int32_t));
+                    q_compute.memcpy(d_esimd_slot,  h_slots.data(), h_slots.size() * sizeof(int32_t));
+                    q_compute.memcpy(d_esimd_tiles, h_tiles.data(), h_tiles.size() * sizeof(gpu::EsimdMoeTile));
+                    q_compute.memcpy(d_esimd_ptrs,  h_eptrs.data(), h_eptrs.size() * sizeof(uint8_t *));
+                    static const bool ep = (std::getenv("QWEN4_ESIMD_PROF") != nullptr);
+                    static double ep_t[8] = {};
+                    auto ep_step = [&](int k, auto fn) {
+                        if (!ep) { fn(); return; }
+                        const auto t0 = std::chrono::steady_clock::now();
+                        fn();
+                        q_compute.wait_and_throw();
+                        ep_t[k] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    };
+                    if (ep) { q_compute.wait_and_throw(); }
+                    for (const auto & ba : batches) {
+                        const int32_t * b_tok  = d_esimd_tok   + ba.pair_off;
+                        const int32_t * b_slot = d_esimd_slot  + ba.pair_off;
+                        const gpu::EsimdMoeTile * b_tiles = d_esimd_tiles + ba.tile_off;
+                        uint8_t * const * b_ptrs = d_esimd_ptrs + ba.exp_off;
+
+                        ep_step(0, [&]{ gpu::launch_moe_gather_bf16_esimd(q_compute, d_hc_bf16_super, b_tok, d_esimd_a, ba.n_pairs); });
+                        ep_step(1, [&]{ gpu::launch_moe_unpack_gu_iq4xs_to_vnni2(q_compute, b_ptrs, ba.nb, d_esimd_w); });
+                        ep_step(2, [&]{ gpu::launch_esimd_bf16_grouped_gemm<2 * D_FF_EXP, D_MODEL>(
+                            q_compute, b_tiles, ba.n_tiles, d_esimd_a, d_esimd_w, d_esimd_c); });
+                        ep_step(3, [&]{ gpu::launch_moe_swiglu_gu_to_bf16_esimd(q_compute, d_esimd_c, d_esimd_a, ba.n_pairs); });
+                        ep_step(4, [&]{ gpu::launch_moe_unpack_down_q4k_to_vnni2(q_compute, b_ptrs, ba.nb, d_esimd_w); });
+                        ep_step(5, [&]{ gpu::launch_esimd_bf16_grouped_gemm<D_MODEL, D_FF_EXP, true>(
+                            q_compute, b_tiles, ba.n_tiles, d_esimd_a, d_esimd_w, nullptr, b_tok, b_slot, d_tokexp_super); });
+                    }
+                    ep_step(7, [&]{ gpu::launch_moe_reduce_hc_add_bf16_esimd(
+                        q_compute, d_tokexp_super, d_top_w_super, d_hc_inj_super, d_res_super, n_tokens); });
+                    if (ep && il == N_LAYERS - 1) {
+                        std::fprintf(stderr, "ESIMD-MOE-PROF (40L ms): gather=%.1f unpack_gu=%.1f gemm_gu=%.1f swiglu=%.1f unpack_dn=%.1f gemm_dn=%.1f scatter=%.1f reduce=%.1f\n",
+                                     ep_t[0], ep_t[1], ep_t[2], ep_t[3], ep_t[4], ep_t[5], ep_t[6], ep_t[7]);
+                        for (int k = 0; k < 8; ++k) ep_t[k] = 0.0;
+                    }
+                }
+                q_compute.wait_and_throw();
+                if (prof_pf) {
+                    st.prof_pf_moe_gpu_cached_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tm0).count();
+                }
+            } else {
+                // Ensure cur_buf stage_pool is finished on GPU before il+2 reuses it
+                q_compute.wait_and_throw();
+            }
         }
         if (prefetcher.joinable()) prefetcher.join();
 

@@ -1,0 +1,39 @@
+{
+  "timestamp": "2026-12-11T15:06:24",
+  "git_sha": "f3f9539",
+  "suite": "16k_cpp",
+  "tag": "esimd_moe_fused",
+  "extra_env": {},
+  "returncode": 0,
+  "metrics": {
+    "prefill_tokens": 16136,
+    "prefill_s": 9.83,
+    "prefill_tok_s": 1641.49,
+    "decode_tokens": 16,
+    "decode_s": 0.468,
+    "decode_tok_s": 34.2,
+    "mtp": {
+      "drafted": 11,
+      "accepted": 4,
+      "acceptance_pct": 36.4,
+      "draft_s": 0.019,
+      "verify_s": 0.419
+    },
+    "profile_sum_ms": 9554.4,
+    "profile_tok_s": 1688.86,
+    "profile_breakdown_ms": {
+      "emb_ple": 769.2,
+      "hc": 1401.5,
+      "gdn_proj": 929.8,
+      "gdn_core": 1126.3,
+      "qsa_proj": 375.6,
+      "qsa_cpu": 2493.2,
+      "moe_r_sh": 355.3,
+      "moe_cached": 2081.0,
+      "moe_stream": 21.7,
+      "moe_cpu": 0.0,
+      "lm_head": 0.8
+    },
+    "generated_text": "将架构总结为3个要点。"
+  }
+}

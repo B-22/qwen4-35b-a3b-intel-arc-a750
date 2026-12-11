@@ -1,0 +1,24 @@
+{
+  "timestamp": "2026-12-11T15:08:28",
+  "git_sha": "f3f9539",
+  "suite": "256_decode",
+  "tag": "pre_lto",
+  "extra_env": {},
+  "returncode": 0,
+  "metrics": {
+    "prefill_tokens": 30,
+    "prefill_s": 0.207,
+    "prefill_tok_s": 144.85,
+    "decode_tokens": 256,
+    "decode_s": 3.144,
+    "decode_tok_s": 81.43,
+    "mtp": {
+      "drafted": 132,
+      "accepted": 124,
+      "acceptance_pct": 93.9,
+      "draft_s": 0.233,
+      "verify_s": 2.91
+    },
+    "generated_text": "#include <iostream>"
+  }
+}

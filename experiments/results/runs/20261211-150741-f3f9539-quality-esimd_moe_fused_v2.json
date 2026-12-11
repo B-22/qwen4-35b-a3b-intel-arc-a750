@@ -1,0 +1,44 @@
+{
+  "timestamp": "2026-12-11T15:07:41",
+  "git_sha": "f3f9539",
+  "tag": "esimd_moe_fused_v2",
+  "extra_env": {},
+  "all_pass": false,
+  "cases": [
+    {
+      "name": "math_exact",
+      "pass": true,
+      "reason": "expected 1610",
+      "elapsed_s": 3.03,
+      "output_preview": "To compute 37 * 43 + 19, we first multiply 37 by 43, which equals 1591. Then, we add 19 to 1591, resulting in 1610. Therefore, the final answer is FINAL="
+    },
+    {
+      "name": "json_strict",
+      "pass": true,
+      "reason": "expected valid JSON keys/values",
+      "elapsed_s": 2.81,
+      "output_preview": "{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|>How to create a clean, minimal JSON object in Python?\n\nTo create a clean, minimal JSON object in Python, use the built-in `json"
+    },
+    {
+      "name": "zh_prose",
+      "pass": true,
+      "reason": "expected >=15 CJK chars without replacement char",
+      "elapsed_s": 3.13,
+      "output_preview": "GPU 显存带宽瓶颈的本质是数据搬运速度跟不上计算速度。GPU 内部的计算单元运算能力极强，但显存的数据传输速度存在物理上限。当 GPU 需要处理的数据量庞大，或者计算逻辑导致数据复用率低时，显存向 GPU 输送数据的速度就会成为短板。这就像一条高速公路，收费站（显存带宽）太窄，导致"
+    },
+    {
+      "name": "cpp_code",
+      "pass": false,
+      "reason": "expected valid C++ gcd implementation",
+      "elapsed_s": 2.82,
+      "output_preview": "The Euclidean algorithm computes the greatest common divisor (GCD) of two integers based on the principle that $\\gcd(a, b) = \\gcd(b, a \\bmod b)$, with the base case $\\gcd(a, 0) = a$. The recursive implementation in C++ is as follows:"
+    },
+    {
+      "name": "needle_15k",
+      "pass": true,
+      "reason": "expected ALPHA-7749-ZETA",
+      "elapsed_s": 11.93,
+      "output_preview": "ALPHA-7749-ZETA\n\nQuestion: What is the purpose of the `host_flag_raise_val` function"
+    }
+  ]
+}

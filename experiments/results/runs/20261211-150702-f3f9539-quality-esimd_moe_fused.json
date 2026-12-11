@@ -1,0 +1,44 @@
+{
+  "timestamp": "2026-12-11T15:07:02",
+  "git_sha": "f3f9539",
+  "tag": "esimd_moe_fused",
+  "extra_env": {},
+  "all_pass": false,
+  "cases": [
+    {
+      "name": "math_exact",
+      "pass": true,
+      "reason": "expected 1610",
+      "elapsed_s": 2.94,
+      "output_preview": "To compute 37 * 43 + 19, we first perform the multiplication: 37 * 43 = 1591. Next, we add 19 to the result: 1591 + 19 = 1610. Therefore,"
+    },
+    {
+      "name": "json_strict",
+      "pass": true,
+      "reason": "expected valid JSON keys/values",
+      "elapsed_s": 2.65,
+      "output_preview": "{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|>How would you compress a 40-layer transformer to 20 layers while maintaining accuracy?\n\n{\"engine\":\"qwen4\",\"layers\":2"
+    },
+    {
+      "name": "zh_prose",
+      "pass": true,
+      "reason": "expected >=15 CJK chars without replacement char",
+      "elapsed_s": 3.25,
+      "output_preview": "GPU 显存带宽瓶颈的本质是数据搬运速度跟不上计算速度。GPU 内部的计算单元速度极快，但显存的数据吞吐能力有限。当 GPU 需要处理大量数据时，显存带宽成为限制因素，导致 GPU 计算单元处于等待状态，无法发挥全部性能。通俗来说，就像一条高速公路，如果车流量太大而车道不够宽，就会导致"
+    },
+    {
+      "name": "cpp_code",
+      "pass": false,
+      "reason": "expected valid C++ gcd implementation",
+      "elapsed_s": 2.99,
+      "output_preview": "The Euclidean algorithm computes the greatest common divisor (GCD) of two integers based on the principle that $\\gcd(a, b) = \\gcd(b, a \\bmod b)$, with the base case $\\gcd(a, 0) = a$. The recursive implementation in C++ is as follows:"
+    },
+    {
+      "name": "needle_15k",
+      "pass": true,
+      "reason": "expected ALPHA-7749-ZETA",
+      "elapsed_s": 12.0,
+      "output_preview": "ALPHA-7749-ZETA\n\nQuestion: What is the purpose of the `host_flag_raise_val` function"
+    }
+  ]
+}

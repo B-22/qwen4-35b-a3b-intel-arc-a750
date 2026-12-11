@@ -269,3 +269,40 @@ experiments:
     root_cause: "Tile 从 128x64 缩半至 64x32 且 Q6_K 解码期仅 64/128 线程工作，算力损失大于省去 ~47 GB gate_f16 读写的 ~110 ms 收益。"
     retest_condition: "仅当保持 BM=128, BN=64 且 128 线程满载解码（或直接走 WIP-001 oneMKL FP16）时重测。"
     doc: experiments/kernels/2026-12-11-negative-results-registry.md
+
+  - id: HW-005
+    date: "2026-12-11"
+    category: hardware
+    title: "ESIMD 64x64 SLM 共享 BF16->FP32 分组矩阵微基准与 VNNI-2 精度校验"
+    evidence_level: microbenchmark
+    status: verified_hardware
+    metrics:
+      moe_gu_tflops: "28.70 TFLOPS (40L eq 766.1 ms, 0 spill in 128-GRF)"
+      moe_dn_tflops: "25.85 TFLOPS (40L eq 425.4 ms, 0 spill in 128-GRF)"
+      vnni2_max_abs_diff: "2.4e-7 vs CPU FP32 ref"
+      lgrf_128x64_tflops: "19.47 TFLOPS (slower due to halved XVE thread occupancy 4 vs 8)"
+    doc: experiments/hardware/2026-12-11-a750-hardware-roofline.md
+
+  - id: PROD-007
+    date: "2026-12-11"
+    category: kernels
+    title: "Phase B: 单次启动 ESIMD BF16 Grouped MoE 预填 + 融合 scatter epilogue + Pool3 23/23/54%"
+    evidence_level: end_to_end
+    status: verified_prod
+    metrics:
+      prefill_16k_tok_s: "1523.36 -> 1641.49 (+7.8%, profile 1688.86)"
+      prefill_15k_needle_tok_s: "1516.9 -> 1610.45 (100% ALPHA-7749-ZETA recall)"
+      moe_cached_ms: "2652.6 -> 2081.0 (-571.6 ms, -21.5%)"
+      quality_regression: "5/5 ALL PASS"
+    doc: experiments/kernels/2026-12-11-esimd-bf16-grouped-moe.md
+
+  - id: PROD-008
+    date: "2026-12-11"
+    category: compiler
+    title: "Host-only ThinLTO + PGO (icpx 2026.0 + oneAPI llvm-profdata v10)"
+    evidence_level: end_to_end
+    status: verified_prod
+    metrics:
+      decode_256_median_tok_s: "81.05 -> 81.82 (+0.95%, 3-run [81.83, 81.53, 81.82])"
+      prefill_16k_tok_s: "1642.78 -> 1642.19 (GPU-bound, neutral)"
+    doc: experiments/compiler/2026-12-11-toolchain-status.md

@@ -33,3 +33,12 @@
   - `HC w_down_inject (4096×260×8192)`：`0.511 ms` / **`34.12 TFLOPS`**
   - `HC w_up FP16 (4096×8192×256)`：`0.657 ms` / **`26.17 TFLOPS`**（BF16 为 `0.816 ms`）
   - `MoE 64 experts gate+up gemm_batch (M=512, N=1024, K=2048)`：`2.399 ms` / **`57.28 TFLOPS`**（40 层等效 `384 ms`）
+
+## 4. ESIMD BF16→FP32 SLM 共享分组矩阵核（`bench_esimd_slm_grouped.cpp` / `verify_esimd_bf16_vnni.cpp`）
+
+- **架构**：16 ESIMD 线程/WG（4×4）、8 KB SLM（`4 KB A + 4 KB B`）、`64×64` tile、128-GRF 模式 **0 寄存器溢出**。
+- **精度校验**：VNNI-2 BF16 布局对比 CPU FP32 参考 `max_abs_diff = 2.4e-7`。
+- **实测吞吐**（单次启动覆盖全部 256 专家）：
+  - `MoE gate+up (256×512×1024×2048)`：`19.153 ms` / **`28.70 TFLOPS`**（40 层等效 `766.1 ms`）
+  - `MoE down (256×512×2048×512)`：`10.635 ms` / **`25.85 TFLOPS`**（40 层等效 `425.4 ms`）
+  - 对照：`128×64` 256-GRF 模式因 XVE 线程占用从 8 减半至 4，吞吐反降至 **`19.47 TFLOPS`**。

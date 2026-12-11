@@ -1,0 +1,26 @@
+{
+  "timestamp": "2026-12-11T14:59:48",
+  "git_sha": "f3f9539",
+  "suite": "15k_needle",
+  "tag": "no_esimd_check",
+  "extra_env": {
+    "QWEN4_NO_ESIMD_MOE": "1"
+  },
+  "returncode": 0,
+  "metrics": {
+    "prefill_tokens": 15091,
+    "prefill_s": 9.949,
+    "prefill_tok_s": 1516.9,
+    "decode_tokens": 20,
+    "decode_s": 0.426,
+    "decode_tok_s": 46.9,
+    "mtp": {
+      "drafted": 12,
+      "accepted": 7,
+      "acceptance_pct": 58.3,
+      "draft_s": 0.025,
+      "verify_s": 0.368
+    },
+    "generated_text": "ALPHA-7749-ZETA"
+  }
+}

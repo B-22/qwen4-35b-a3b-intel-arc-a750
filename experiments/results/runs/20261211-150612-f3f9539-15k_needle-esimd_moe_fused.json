@@ -1,0 +1,39 @@
+{
+  "timestamp": "2026-12-11T15:06:12",
+  "git_sha": "f3f9539",
+  "suite": "15k_needle",
+  "tag": "esimd_moe_fused",
+  "extra_env": {},
+  "returncode": 0,
+  "metrics": {
+    "prefill_tokens": 15091,
+    "prefill_s": 9.371,
+    "prefill_tok_s": 1610.45,
+    "decode_tokens": 20,
+    "decode_s": 0.528,
+    "decode_tok_s": 37.89,
+    "mtp": {
+      "drafted": 12,
+      "accepted": 8,
+      "acceptance_pct": 66.7,
+      "draft_s": 0.021,
+      "verify_s": 0.504
+    },
+    "profile_sum_ms": 9098.4,
+    "profile_tok_s": 1658.64,
+    "profile_breakdown_ms": {
+      "emb_ple": 745.2,
+      "hc": 1352.1,
+      "gdn_proj": 901.6,
+      "gdn_core": 1049.7,
+      "qsa_proj": 359.6,
+      "qsa_cpu": 2327.9,
+      "moe_r_sh": 358.9,
+      "moe_cached": 1982.4,
+      "moe_stream": 20.2,
+      "moe_cpu": 0.0,
+      "lm_head": 0.8
+    },
+    "generated_text": "ALPHA-7749-ZETA"
+  }
+}

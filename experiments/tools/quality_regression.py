@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Multi-domain quality regression suite for Qwen4-35B-A3B A750 engine."""
+import argparse, fcntl, json, os, re, subprocess, sys, time
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "experiments" / "tools"))
+from gpu_bench import BASE_ENV, LOCK_PATH, MODEL, RUNS_DIR, ensure_exclusive_gpu, git_sha
+
+def run_case(env, name, prompt, n_predict, checker, n_batch=2048):
+    tmp = Path(f"/tmp/qreg_{name}.txt")
+    tmp.write_text(prompt)
+    cmd = [
+        str(ROOT / "build/sycl/qwen4_engine"),
+        "--device", "gpu", "--model", MODEL, "--mtp",
+        "--prompt-file", str(tmp),
+        "--n-batch", str(n_batch),
+        "--n-predict", str(n_predict),
+    ]
+    t0 = time.time()
+    p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    dt = round(time.time() - t0, 2)
+    if tmp.exists():
+        tmp.unlink()
+    combined = p.stdout + "\n" + p.stderr
+    m = re.search(r"GENERATED_TEXT:\s*(.*)", combined, re.S)
+    text = m.group(1).strip() if m else ""
+    text = text.split("\n[")[0].split("\nprefill=")[0].strip()
+    ok, reason = checker(text, p.returncode)
+    return {"name": name, "pass": ok, "reason": reason, "elapsed_s": dt, "output_preview": text[:240]}
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--extra-env", action="append", default=[])
+    ap.add_argument("--tag", default="qreg")
+    ap.add_argument("--restore-service", action="store_true")
+    args = ap.parse_args()
+
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    body = (ROOT / "src/gpu_backend.cpp").read_text()[:52000]
+    needle_prompt = (
+        body[:26000]
+        + "\n// SECRET_AUDIT_CODE: ALPHA-7749-ZETA\n"
+        + body[26000:]
+        + "\n\nQuestion: What is the exact SECRET_AUDIT_CODE mentioned in the comment above? Answer with only the code.\nAnswer:"
+    )
+
+    cases = [
+        (
+            "math_exact",
+            "Compute 37 * 43 + 19 step by step, and end with FINAL=<number>.",
+            64,
+            lambda t, rc: (rc == 0 and "1610" in t, "expected 1610"),
+            512,
+        ),
+        (
+            "json_strict",
+            "Output ONLY a valid minified JSON object with keys 'engine' (string 'qwen4'), 'layers' (int 40), and 'ok' (boolean true). No markdown fences.",
+            48,
+            lambda t, rc: (
+                rc == 0 and all(k in t for k in ('"engine"', '"layers"', "40", '"ok"', "true")),
+                "expected valid JSON keys/values",
+            ),
+            512,
+        ),
+        (
+            "zh_prose",
+            "用两句通俗中文解释什么是 GPU 显存带宽瓶颈，不要输出乱码。",
+            80,
+            lambda t, rc: (
+                rc == 0 and len(re.findall(r"[\u4e00-\u9fff]", t)) >= 15 and "\ufffd" not in t,
+                "expected >=15 CJK chars without replacement char",
+            ),
+            512,
+        ),
+        (
+            "cpp_code",
+            "Write a short C++ function `int gcd(int a, int b)` using Euclid's algorithm. Output code only.",
+            128,
+            lambda t, rc: (
+                rc == 0 and "gcd" in t and ("%" in t or "while" in t or "return" in t),
+                "expected valid C++ gcd implementation",
+            ),
+            512,
+        ),
+        (
+            "needle_15k",
+            needle_prompt,
+            24,
+            lambda t, rc: (rc == 0 and "ALPHA-7749-ZETA" in t, "expected ALPHA-7749-ZETA"),
+            24576,
+        ),
+    ]
+
+    with open(LOCK_PATH, "w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        ensure_exclusive_gpu()
+        env = os.environ.copy()
+        env.update(BASE_ENV)
+        extra_dict = {}
+        for kv in args.extra_env:
+            k, v = kv.split("=", 1)
+            env[k] = v
+            extra_dict[k] = v
+
+        results = []
+        for name, prompt, npred, chk, nb in cases:
+            r = run_case(env, name, prompt, npred, chk, nb)
+            results.append(r)
+            status = "PASS" if r["pass"] else "FAIL"
+            print(f"[{status}] {name} ({r['elapsed_s']}s): {r['output_preview']!r}")
+
+        all_pass = all(r["pass"] for r in results)
+        record = {
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "git_sha": git_sha(),
+            "tag": args.tag,
+            "extra_env": extra_dict,
+            "all_pass": all_pass,
+            "cases": results,
+        }
+        out_file = RUNS_DIR / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{record['git_sha']}-quality-{args.tag}.json"
+        out_file.write_text(json.dumps(record, indent=2, ensure_ascii=False))
+        print(f"Summary: {'ALL PASS' if all_pass else 'FAILED'} -> {out_file}")
+        if args.restore_service:
+            subprocess.run(["systemctl", "--user", "start", "qwen4-a750.service"], check=False)
+        sys.exit(0 if all_pass else 1)
+
+if __name__ == "__main__":
+    main()
