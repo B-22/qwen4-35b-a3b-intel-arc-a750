@@ -3961,7 +3961,8 @@ struct Qwen4GpuEngine::Impl {
         const size_t min_prefill_io =
             static_cast<size_t>(B) * (3 * N_Q_HEADS * HEAD_DIM * sizeof(float) + 2 * QSA_KV_ROW * sizeof(uint16_t)) +
             static_cast<size_t>(idx_score_chunk) * max_blocks * sizeof(float) + (1 << 20);
-        h_io_bytes = std::max<size_t>({size_t(32) << 20, static_cast<size_t>(B) * 64 * 1024 + (8 << 20), min_prefill_io});
+        const int32_t B_io = std::min<int32_t>(B, 6144);
+        h_io_bytes = std::max<size_t>({size_t(32) << 20, static_cast<size_t>(B_io) * 64 * 1024 + (8 << 20), min_prefill_io});
         h_io_stage = host_new<uint8_t>(h_io_bytes);
         h_moe_meta_bytes = std::max<size_t>(256 << 10, static_cast<size_t>(B) * 256 + (32 << 10));
         h_moe_meta = host_new<uint8_t>(h_moe_meta_bytes);
@@ -6406,7 +6407,7 @@ struct Qwen4GpuEngine::Impl {
                                      std::chrono::steady_clock::now() - tc0).count()));
     }
 
-    void moe_prefill_layer(int32_t il, int32_t n_tokens) {
+    void moe_prefill_layer(int32_t il, int32_t n_tokens, const std::array<uint8_t *, N_EXPERTS> * layer_stage_ptrs = nullptr) {
         flush_promotions();
         const auto & dl = d_layers[il];
         const auto & lw = weights->layers[il];
@@ -6448,12 +6449,21 @@ struct Qwen4GpuEngine::Impl {
         float *   h_x_cpu    = reinterpret_cast<float *>(h_io_stage + off_x);
         float *   h_cpu_acc  = reinterpret_cast<float *>(h_io_stage + off_cpu_acc);
 
-        q_dma.ext_oneapi_submit_barrier({ev_router});
-        q_dma.memcpy(h_top_idx, d_top_idx, static_cast<size_t>(n_tokens) * N_EXPERTS_USED * sizeof(int32_t));
-        q_dma.memcpy(h_top_w,   d_top_w,   static_cast<size_t>(n_tokens) * N_EXPERTS_USED * sizeof(float));
-        sycl::event ev_top = q_dma.ext_oneapi_submit_barrier();
-        sycl::event ev_x   = q_dma.memcpy(h_x_cpu, d_hc_mixed, x_bytes);
-        (void)ev_x.get_info<sycl::info::event::command_execution_status>();
+        sycl::event ev_top;
+        sycl::event ev_x;
+        if (layer_stage_ptrs) {
+            q_compute.memcpy(h_top_idx, d_top_idx, static_cast<size_t>(n_tokens) * N_EXPERTS_USED * sizeof(int32_t));
+            q_compute.memcpy(h_top_w,   d_top_w,   static_cast<size_t>(n_tokens) * N_EXPERTS_USED * sizeof(float));
+            ev_top = q_compute.ext_oneapi_submit_barrier();
+            ev_x   = ev_top;
+        } else {
+            q_dma.ext_oneapi_submit_barrier({ev_router});
+            q_dma.memcpy(h_top_idx, d_top_idx, static_cast<size_t>(n_tokens) * N_EXPERTS_USED * sizeof(int32_t));
+            q_dma.memcpy(h_top_w,   d_top_w,   static_cast<size_t>(n_tokens) * N_EXPERTS_USED * sizeof(float));
+            ev_top = q_dma.ext_oneapi_submit_barrier();
+            ev_x   = q_dma.memcpy(h_x_cpu, d_hc_mixed, x_bytes);
+            (void)ev_x.get_info<sycl::info::event::command_execution_status>();
+        }
 
         if (prof) {
             ev_shexp_flush.wait_and_throw();
@@ -6545,6 +6555,9 @@ struct Qwen4GpuEngine::Impl {
                 slots[s].last_use_fwd = current_fwd_id;
                 slots[s].freq = std::min<uint32_t>(slots[s].freq + 1, 16);
                 append_gpu_bucket(e, cached_plans, slots[s].ptr);
+                ++st.prefill_gpu_experts;
+            } else if (layer_stage_ptrs && (*layer_stage_ptrs)[e] != nullptr) {
+                append_gpu_bucket(e, cached_plans, (*layer_stage_ptrs)[e]);
                 ++st.prefill_gpu_experts;
             } else {
                 uncached_cands.push_back({e, m});
@@ -6914,6 +6927,392 @@ struct Qwen4GpuEngine::Impl {
         }
     }
 
+    bool run_layer_major_prefill(
+            Qwen4State & host_state,
+            const int32_t * tokens,
+            int32_t n_tokens,
+            float * out_logits,
+            ForwardCapture & capture) {
+        static const bool lm_disabled = (std::getenv("QWEN4_NO_LAYER_MAJOR") != nullptr);
+        constexpr int32_t SUB_CHUNK = 4096;
+        if (lm_disabled || !pf_borrow_on || n_tokens <= SUB_CHUNK || n_tokens > 24576) return false;
+
+        const UnionOffsets uoff_sub = compute_union_for(SUB_CHUNK, false);
+        size_t poff = 0;
+        auto push_p = [&](size_t bytes) -> size_t {
+            poff = align_up(poff, 64);
+            size_t r = poff;
+            poff += bytes;
+            return r;
+        };
+        const size_t p_res_super = push_p(static_cast<size_t>(n_tokens) * HC_DIM * sizeof(float));
+        const size_t p_emb       = push_p(static_cast<size_t>(SUB_CHUNK) * D_MODEL * sizeof(float));
+        const size_t p_hc_mixed  = push_p(static_cast<size_t>(SUB_CHUNK) * D_MODEL * sizeof(float));
+        const size_t p_hc_mq8    = push_p(static_cast<size_t>(SUB_CHUNK) * (D_MODEL / 32) * sizeof(gpu::BlockQ8_1));
+        const size_t p_hc_inject = push_p(static_cast<size_t>(SUB_CHUNK) * HC_MULT * sizeof(float));
+        const size_t p_block_out = push_p(static_cast<size_t>(SUB_CHUNK) * D_MODEL * sizeof(float));
+        const size_t p_union     = push_p(uoff_sub.total_bytes);
+        const size_t need_contig = (poff + EXP_TOTAL_BYTES - 1) / EXP_TOTAL_BYTES;
+        constexpr size_t STAGE_SLOTS = 2 * static_cast<size_t>(N_EXPERTS); // 512 double-buffered whole-layer slots
+
+        // Pre-borrow any needed elastic VRAM KV pages BEFORE borrowing Pool 3 tail / spawning prefetcher,
+        // so slots[] and slot_of[][] remain 100% immutable during the 40-layer double-buffered loop.
+        if (kv_grow_on) {
+            const int32_t end_pos = host_state.n_pos + n_tokens;
+            const int32_t end_pg  = (end_pos - 1) / KV_PAGE_TOKENS;
+            for (int32_t pg = 1; pg <= end_pg && pg < qsa_max_pages && qsa_vram_slabs_used < kv_grow_max_pages; ++pg) {
+                if (!qsa_page_in_vram[pg]) {
+                    qsa_borrow_vram_page(pg);
+                }
+            }
+        }
+        if (slots.size() <= need_contig + STAGE_SLOTS + 256) return false;
+        const size_t contig_start = slots.size() - need_contig;
+        uint8_t * contig_base = slots[contig_start].ptr;
+        if (slots.back().ptr != contig_base + (need_contig - 1) * EXP_TOTAL_BYTES) return false;
+
+        if (g_exec) {
+            promo_drain();
+            promo_apply_upto(UINT64_MAX);
+        }
+        q_compute.wait_and_throw();
+        q_dma.wait_and_throw();
+
+        std::vector<uint8_t *> borrowed_ptrs;
+        borrowed_ptrs.reserve(need_contig + STAGE_SLOTS);
+        auto evict_tail = [&](size_t count, uint8_t ** out_ptrs) {
+            const size_t new_n = slots.size() - count;
+            for (size_t i = 0; i < count; ++i) {
+                const size_t s_i = new_n + i;
+                const int32_t s_il = slots[s_i].layer;
+                const int32_t s_e  = slots[s_i].exp;
+                if (slots[s_i].state != SlotState::FREE && s_il >= 0 && s_e >= 0) {
+                    if (slot_of[s_il][s_e] == static_cast<int32_t>(s_i)) {
+                        slot_of[s_il][s_e] = -1;
+                        if (layer_cached_cnt[s_il] > 0) --layer_cached_cnt[s_il];
+                        record_slot_ptr(s_il, s_e, nullptr, false);
+                    }
+                } else {
+                    if (n_free_slots > 0) --n_free_slots;
+                }
+                if (out_ptrs) out_ptrs[i] = slots[s_i].ptr;
+                borrowed_ptrs.push_back(slots[s_i].ptr);
+            }
+            slots.resize(new_n);
+            if (clock_hand >= static_cast<int32_t>(new_n)) clock_hand = 0;
+        };
+
+        // 1) Evict contiguous block for res_hc_super + SUB_CHUNK scratch + union
+        evict_tail(need_contig, nullptr);
+        // 2) Evict 2x256 non-contiguous slots for double-buffered whole-layer MoE staging
+        std::array<std::array<uint8_t *, N_EXPERTS>, 2> stage_pool{};
+        evict_tail(N_EXPERTS, stage_pool[0].data());
+        evict_tail(N_EXPERTS, stage_pool[1].data());
+        slot_ptrs_full_sync_needed = true;
+
+        float * d_res_super = reinterpret_cast<float *>(contig_base + p_res_super);
+        d_emb         = reinterpret_cast<float *>(contig_base + p_emb);
+        d_hc_mixed    = reinterpret_cast<float *>(contig_base + p_hc_mixed);
+        d_hc_mixed_q8 = reinterpret_cast<gpu::BlockQ8_1 *>(contig_base + p_hc_mq8);
+        d_hc_inject   = reinterpret_cast<float *>(contig_base + p_hc_inject);
+        d_block_out   = reinterpret_cast<float *>(contig_base + p_block_out);
+        bind_union(contig_base + p_union, uoff_sub);
+
+        std::thread prefetcher;
+        struct LmGuard {
+            Impl & self;
+            std::thread & th;
+            std::vector<uint8_t *> & borrowed;
+            ~LmGuard() {
+                if (th.joinable()) th.join();
+                self.q_compute.wait_and_throw();
+                self.q_dma.wait_and_throw();
+                self.d_emb         = self.d_emb_dec;
+                self.d_res_hc      = self.d_res_hc_dec;
+                self.d_hc_mixed    = self.d_hc_mixed_dec;
+                self.d_hc_mixed_q8 = self.d_hc_mixed_q8_dec;
+                self.d_hc_inject   = self.d_hc_inject_dec;
+                self.d_block_out   = self.d_block_out_dec;
+                self.bind_union(self.d_decode_union_base, self.decode_uoff);
+                // Restore in exact LIFO-by-group order (stage1, stage0, then contig ascending)
+                // so the contiguous chunk_2 tail remains strictly ascending for subsequent super-chunks.
+                const size_t n_tot = borrowed.size();
+                const size_t n_stage = 2 * static_cast<size_t>(N_EXPERTS);
+                const size_t n_contig = (n_tot >= n_stage) ? (n_tot - n_stage) : 0;
+                auto push_range = [&](size_t b, size_t e) {
+                    for (size_t i = b; i < e; ++i) {
+                        SlotMeta sm;
+                        sm.ptr = borrowed[i];
+                        self.slots.push_back(sm);
+                        ++self.n_free_slots;
+                    }
+                };
+                if (n_tot >= n_stage) {
+                    push_range(n_contig + N_EXPERTS, n_tot);
+                    push_range(n_contig, n_contig + N_EXPERTS);
+                    push_range(0, n_contig);
+                } else {
+                    push_range(0, n_tot);
+                }
+                borrowed.clear();
+            }
+        } lm_guard{*this, prefetcher, borrowed_ptrs};
+
+        ++current_fwd_id;
+        token_evictions = 0;
+        st.last_ubatch = std::max(st.last_ubatch, n_tokens);
+        host_state.scratch.ensure(SUB_CHUNK, host_state.max_ctx);
+        if (host_state.scratch.ple_emb.size() < static_cast<size_t>(n_tokens) * PLE_EMB_DIM) {
+            host_state.scratch.ple_emb.resize(static_cast<size_t>(n_tokens) * PLE_EMB_DIM);
+        }
+        const bool prof_pf = opts.profile;
+        if (prof_pf) st.prefill_profile_tokens += n_tokens;
+        auto prof_sync = [&](double & acc_ms, auto fn) {
+            if (!prof_pf) { fn(); return; }
+            const auto t0 = std::chrono::steady_clock::now();
+            fn();
+            q_compute.wait_and_throw();
+            acc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+
+        if (bridge_on) pool->suspend();
+
+        // Step 1: Embedding + PLE hash/gather once for entire super-chunk
+        const auto te0 = std::chrono::steady_clock::now();
+        const size_t emb_row_bytes = (static_cast<size_t>(D_MODEL) / 256) * sizeof(BlockQ5_K);
+        float * h_emb = reinterpret_cast<float *>(h_io_stage);
+        for (int32_t c0 = 0; c0 < n_tokens; c0 += SUB_CHUNK) {
+            const int32_t cnt = std::min<int32_t>(SUB_CHUNK, n_tokens - c0);
+            for (int32_t t = 0; t < cnt; ++t) {
+                const int32_t gt = c0 + t;
+                if (capture.emb_overrides && capture.emb_overrides[gt]) {
+                    std::memcpy(h_emb + static_cast<size_t>(t) * D_MODEL, capture.emb_overrides[gt], D_MODEL * sizeof(float));
+                } else {
+                    dequantize_row(GGMLType::Q5_K, weights->token_embd.data + static_cast<size_t>(tokens[gt]) * emb_row_bytes,
+                                   h_emb + static_cast<size_t>(t) * D_MODEL, D_MODEL);
+                }
+            }
+            q_compute.memcpy(d_emb, h_emb, static_cast<size_t>(cnt) * D_MODEL * sizeof(float));
+            gpu::launch_expand_emb_to_hc(q_compute, d_emb, d_res_super + static_cast<size_t>(c0) * HC_DIM, cnt);
+            q_compute.wait_and_throw();
+        }
+        float * h_ple = host_state.scratch.ple_emb.data();
+        ple_hash_and_gather(*weights, host_state.ple, tokens, n_tokens, h_ple);
+        if (prof_pf) {
+            st.prof_pf_emb_ple_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
+        }
+
+        // Step 2: Double-buffered async whole-layer uncached expert prefetcher on q_dma
+        std::array<std::array<uint8_t *, N_EXPERTS>, 2> layer_ptrs{};
+        auto launch_prefetch = [&](int32_t target_il, int buf_idx) {
+            layer_ptrs[buf_idx].fill(nullptr);
+            std::vector<int32_t> uncached;
+            uncached.reserve(N_EXPERTS);
+            for (int32_t e = 0; e < N_EXPERTS; ++e) {
+                if (slot_of[target_il][e] < 0) {
+                    layer_ptrs[buf_idx][e] = stage_pool[buf_idx][uncached.size()];
+                    uncached.push_back(e);
+                }
+            }
+            const auto & lw = weights->layers[target_il];
+            const auto & dsts = layer_ptrs[buf_idx];
+            prefetcher = std::thread([this, &lw, uncached = std::move(uncached), dsts]() {
+                const int32_t n_u = static_cast<int32_t>(uncached.size());
+                if (n_u == 0) return;
+                st.pf_stream_experts += static_cast<uint64_t>(n_u);
+                st.pf_stream_bytes   += static_cast<uint64_t>(n_u) * EXP_TOTAL_BYTES;
+                std::array<sycl::event, 2> set_ev{};
+                std::array<bool, 2> set_busy{false, false};
+                for (int32_t g = 0, g0 = 0; g0 < n_u; ++g, g0 += PF_STREAM_GROUP) {
+                    const int32_t gn = std::min<int32_t>(PF_STREAM_GROUP, n_u - g0);
+                    const int parity = g & 1;
+                    const int set = parity * PF_STREAM_GROUP;
+                    if (set_busy[parity]) {
+                        set_ev[parity].wait_and_throw();
+                        set_busy[parity] = false;
+                    }
+                    #pragma omp parallel for num_threads(3) schedule(static) if(gn >= 4)
+                    for (int32_t j = 0; j < gn; ++j) {
+                        const int32_t e = uncached[g0 + j];
+                        pack_expert_bytes(lw, e, h_prefill_exp[set + j]);
+                    }
+                    for (int32_t j = 0; j < gn; ++j) {
+                        const int32_t e = uncached[g0 + j];
+                        q_dma.memcpy(dsts[e], h_prefill_exp[set + j], EXP_TOTAL_BYTES);
+                    }
+                    set_ev[parity] = q_dma.ext_oneapi_submit_barrier();
+                    set_busy[parity] = true;
+                }
+                for (int p_i = 0; p_i < 2; ++p_i) {
+                    if (set_busy[p_i]) set_ev[p_i].wait_and_throw();
+                }
+            });
+        };
+
+        const int32_t base_pos = host_state.n_pos;
+        launch_prefetch(0, 0);
+
+        // Step 3: Layer-major outer loop across all 40 trunk layers
+        for (int32_t il = 0; il < N_LAYERS; ++il) {
+            const auto & dl = d_layers[il];
+            const int cur_buf = il & 1;
+            const auto tw0 = std::chrono::steady_clock::now();
+            if (prefetcher.joinable()) prefetcher.join();
+            const double wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+            st.pf_stream_ms += wait_ms;
+            if (prof_pf) st.prof_pf_moe_gpu_stream_ms += wait_ms;
+
+            if (il + 1 < N_LAYERS) {
+                launch_prefetch(il + 1, (il + 1) & 1);
+            }
+
+            for (int32_t c0 = 0; c0 < n_tokens; c0 += SUB_CHUNK) {
+                const int32_t cnt = std::min<int32_t>(SUB_CHUNK, n_tokens - c0);
+                d_res_hc = d_res_super + static_cast<size_t>(c0) * HC_DIM;
+
+                if (il == PLE_LAYER) {
+                    prof_sync(st.prof_pf_emb_ple_ms, [&]() {
+                        const float * h_ple_sub = h_ple + static_cast<size_t>(c0) * PLE_EMB_DIM;
+                        for (int32_t p0 = 0; p0 < cnt; p0 += PLE_PF_CHUNK) {
+                            const int32_t pcnt = std::min<int32_t>(PLE_PF_CHUNK, cnt - p0);
+                            const size_t cbytes = static_cast<size_t>(pcnt) * PLE_EMB_DIM * sizeof(float);
+                            float * h_ple_s = reinterpret_cast<float *>(h_io_stage);
+                            std::memcpy(h_ple_s, h_ple_sub + static_cast<size_t>(p0) * PLE_EMB_DIM, cbytes);
+                            q_compute.memcpy(d_pf_ple_emb, h_ple_s, cbytes).wait_and_throw();
+                            float * res_slice = d_res_hc + static_cast<size_t>(p0) * HC_DIM;
+                            bf16_t1(dl.ple_key,   PLE_EMB_DIM, HC_DIM,  d_pf_ple_emb, PLE_EMB_DIM, d_ple_key, HC_DIM,  pcnt);
+                            bf16_t1(dl.ple_value, PLE_EMB_DIM, D_MODEL, d_pf_ple_emb, PLE_EMB_DIM, d_ple_val, D_MODEL, pcnt);
+                            ple_rmsnorm(d_ple_key, dl.ple_norm_key,   d_ple_key,      pcnt * HC_MULT, HC_MULT, D_MODEL);
+                            ple_rmsnorm(res_slice, dl.ple_norm_query, d_pf_ple_query, pcnt * HC_MULT, HC_MULT, D_MODEL);
+                            ple_gate(d_ple_key, d_pf_ple_query, d_ple_val, d_ple_gated, pcnt);
+                            ple_rmsnorm(d_ple_gated, dl.ple_norm_conv, d_ple_normed, pcnt * HC_MULT, HC_MULT, D_MODEL);
+                            gpu::launch_ple_conv1d_silu_update_add(q_compute, d_ple_normed, dl.ple_conv1d, d_ple_conv_hist,
+                                                                   d_ple_gated, d_ple_conv_out, res_slice, pcnt, nullptr);
+                        }
+                    });
+                }
+
+                prof_sync(st.prof_pf_hc_ms, [&]() {
+                    hc_mix_gpu(d_res_hc, dl.hc_attn_norm, dl.hc_attn_down_inject, dl.hc_attn_up,
+                               true, d_hc_mixed, d_hc_inject, cnt, false, nullptr, nullptr);
+                });
+
+                if (is_recr_layer(il)) {
+                    const int32_t ri = recr_layer_index(il);
+                    prof_sync(st.prof_pf_gdn_proj_ms, [&]() {
+                        gpu::launch_matmul_q8_1_batch<GGMLType::Q5_K>(
+                            q_compute, dl.attn_qkv_gate, D_MODEL, SSM_QKV_GATE_ROWS, d_hc_mixed_q8, d_gdn_qkvz, SSM_QKV_GATE_ROWS, cnt, false);
+                        gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
+                            q_compute, dl.ssm_beta_alpha, D_MODEL, 2 * SSM_DT_RANK, d_hc_mixed_q8, d_gdn_ba, 2 * SSM_DT_RANK, cnt, false);
+                    });
+                    prof_sync(st.prof_pf_gdn_core_ms, [&]() {
+                        for (int32_t t0 = 0; t0 < cnt; t0 += GDN_PF_CHUNK) {
+                            const int32_t chunk = std::min<int32_t>(GDN_PF_CHUNK, cnt - t0);
+                            const float * qkvz_c = d_gdn_qkvz + static_cast<size_t>(t0) * SSM_QKV_GATE_ROWS;
+                            const float * ba_c   = d_gdn_ba   + static_cast<size_t>(t0) * 2 * SSM_DT_RANK;
+                            auto * attn_q8_c     = d_gdn_attn_q8 + static_cast<size_t>(t0) * (SSM_VAL_DIM / 32);
+                            gpu::launch_deltanet_conv_silu_update(
+                                q_compute, qkvz_c, dl.ssm_conv1d, d_recr_conv_hist[ri], d_gdn_conv_out,
+                                chunk, recr_conv_ring_pos[ri], false);
+                            recr_conv_ring_pos[ri] = 3;
+                            gpu::launch_deltanet_l2_norm_qk(q_compute, d_gdn_conv_out, chunk);
+                            gpu::launch_deltanet_recurrent_fused(
+                                q_compute, d_gdn_conv_out, qkvz_c, ba_c,
+                                dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
+                                d_recr_ssm_state[ri], d_gdn_attn_out, chunk, attn_q8_c, nullptr);
+                        }
+                    });
+                    prof_sync(st.prof_pf_gdn_proj_ms, [&]() {
+                        mm_q8_soa_batch(dl.ssm_out, SSM_VAL_DIM, D_MODEL, d_gdn_attn_q8, d_block_out, D_MODEL, cnt, false);
+                    });
+                } else {
+                    qsa_layer_gpu(il, host_state, base_pos + c0, cnt, false, nullptr);
+                }
+
+                prof_sync(st.prof_pf_hc_ms, [&]() {
+                    hc_mix_gpu(d_res_hc, dl.hc_ffn_norm, dl.hc_ffn_down_inject, dl.hc_ffn_up,
+                               true, d_hc_mixed, d_hc_inject, cnt, false, d_block_out, d_hc_inject);
+                });
+
+                moe_prefill_layer(il, cnt, &layer_ptrs[cur_buf]);
+                prof_sync(st.prof_pf_hc_ms, [&]() {
+                    gpu::launch_hc_combine_add(q_compute, d_res_hc, d_block_out, d_hc_inject, cnt);
+                });
+            }
+            // Ensure cur_buf stage_pool is finished on GPU before il+2 reuses it
+            q_compute.wait_and_throw();
+        }
+        if (prefetcher.joinable()) prefetcher.join();
+
+        // Step 4: Final norm, MTP GPU prefill, and lm_head
+        d_res_hc = d_res_super;
+        if (out_logits) {
+            float * last_res_hc = d_res_super + static_cast<size_t>(n_tokens - 1) * HC_DIM;
+            prof_sync(st.prof_pf_hc_ms, [&]() {
+                hc_mix_gpu(last_res_hc, d_output_hc_norm, d_output_hc_down, d_output_hc_up,
+                           false, d_hc_mixed, nullptr, 1);
+            });
+            if (capture.mtp_prev && !std::getenv("QWEN4_NO_MTP_GPU_PREFILL") && weights->mtp) {
+                std::string err;
+                if (!mtp_dense_base && !setup_mtp_dense(*weights, err)) {
+                    std::fprintf(stderr, "MTP: draft prefill stays on the host: %s\n", err.c_str());
+                }
+                if (d_mtp.eh_proj) {
+                    if (capture.mtp_qsa && !std::getenv("QWEN4_NO_MTP_QSA_GPU_PREFILL")) {
+                        mtp_prefill_qsa_gpu(n_tokens, capture.mtp_prev, *capture.mtp_qsa, capture.mtp_pos);
+                        capture.mtp_qsa_filled = true;
+                    } else if (capture.mtp_res) {
+                        mtp_prefill_eh(n_tokens, capture.mtp_prev, capture.mtp_res);
+                        capture.mtp_res_filled = true;
+                    }
+                }
+            }
+            const auto tl0 = std::chrono::steady_clock::now();
+            if (lm_head_q4) mm_t1<GGMLType::Q4_K>(d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits);
+            else mm_t1<GGMLType::Q6_K>(d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits);
+            const size_t lbytes = static_cast<size_t>(VOCAB_SIZE) * sizeof(float);
+            q_compute.memcpy(h_io_stage, d_logits, lbytes).wait_and_throw();
+            std::memcpy(out_logits, h_io_stage, lbytes);
+            if (prof_pf) {
+                st.prof_pf_lm_head_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+            }
+        } else {
+            q_compute.wait_and_throw();
+            if (capture.mtp_prev && !std::getenv("QWEN4_NO_MTP_GPU_PREFILL") && weights->mtp) {
+                std::string err;
+                if (!mtp_dense_base && !setup_mtp_dense(*weights, err)) {
+                    std::fprintf(stderr, "MTP: draft prefill stays on the host: %s\n", err.c_str());
+                }
+                if (d_mtp.eh_proj) {
+                    if (capture.mtp_qsa && !std::getenv("QWEN4_NO_MTP_QSA_GPU_PREFILL")) {
+                        mtp_prefill_qsa_gpu(n_tokens, capture.mtp_prev, *capture.mtp_qsa, capture.mtp_pos);
+                        capture.mtp_qsa_filled = true;
+                    } else if (capture.mtp_res) {
+                        mtp_prefill_eh(n_tokens, capture.mtp_prev, capture.mtp_res);
+                        capture.mtp_res_filled = true;
+                    }
+                }
+            }
+        }
+        if (capture.residuals) {
+            if (capture.mtp_qsa_filled || capture.mtp_res_filled) {
+                const size_t row_bytes = static_cast<size_t>(HC_DIM) * sizeof(float);
+                q_compute.memcpy(h_io_stage, d_res_super + static_cast<size_t>(n_tokens - 1) * HC_DIM, row_bytes).wait_and_throw();
+                std::memcpy(capture.residuals + static_cast<size_t>(n_tokens - 1) * HC_DIM, h_io_stage, row_bytes);
+            } else {
+                for (int32_t c0 = 0; c0 < n_tokens; c0 += SUB_CHUNK) {
+                    const int32_t cnt = std::min<int32_t>(SUB_CHUNK, n_tokens - c0);
+                    const size_t bytes = static_cast<size_t>(cnt) * HC_DIM * sizeof(float);
+                    q_compute.memcpy(h_io_stage, d_res_super + static_cast<size_t>(c0) * HC_DIM, bytes).wait_and_throw();
+                    std::memcpy(capture.residuals + static_cast<size_t>(c0) * HC_DIM, h_io_stage, bytes);
+                }
+            }
+        }
+
+        host_state.n_pos += n_tokens;
+        return true;
+    }
+
     void forward(
             Qwen4State & host_state,
             const int32_t * tokens,
@@ -6927,6 +7326,11 @@ struct Qwen4GpuEngine::Impl {
             throw std::out_of_range("the requested tokens exceed the GPU context capacity");
         }
         const bool verify_pair = capture.first_logits != nullptr;
+        if (!verify_pair && !(dbg && !dbg->dir.empty()) && n_tokens > 4096) {
+            if (run_layer_major_prefill(host_state, tokens, n_tokens, out_logits, capture)) {
+                return;
+            }
+        }
         if (n_tokens > 1 && !verify_pair) {
             st.last_ubatch = std::max(st.last_ubatch, n_tokens);
         }
