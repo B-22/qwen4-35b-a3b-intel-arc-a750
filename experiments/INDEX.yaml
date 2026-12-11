@@ -1,0 +1,256 @@
+schema_version: 1
+repo: qwen4-35b-a3b-intel-arc-a750
+hardware_target: "Intel Arc A750 8GB (DG2 acm-g10, 28 Xe-cores / 448 XVE, 2400 MHz, 512 GB/s theoretical / 422.9 GB/s measured GDDR6) + Ryzen 5 7500F (6C/12T AVX-512 VNNI, amd_lbr_v2) + 31 GiB DDR5-6400"
+toolchain: "Intel oneAPI 2026.0.0 (icpx -fsycl -fsycl-targets=spir64_gen -Xs '-device acm-g10'), oneMKL 2026.0, Level Zero / intel-compute-runtime 26.35, Linux xe driver"
+prod_branch: perf/strata-sycl-opt
+prod_head: 9ea9cba
+last_updated: "2026-12-11"
+
+experiments:
+  # ==================== HARDWARE CAPABILITIES & MICROBENCHMARKS ====================
+  - id: HW-001
+    date: "2026-12-10"
+    category: hardware
+    title: "A750 满频 GDDR6 连续流读 Roofline 与 PCIe 4.0 x16 实测"
+    evidence_level: hardware_capability
+    status: verified_hardware
+    commit_or_branch: 85f94e3
+    metrics:
+      gddr6_stream_read_gbps: 422.9
+      gddr6_theoretical_gbps: 512.0
+      pcie_h2d_d2h_gbps: "21-22 (128MB pinned)"
+      sycl_esimd_graph_switch_us: 0.01
+    doc: experiments/hardware/2026-12-11-a750-hardware-roofline.md
+
+  - id: HW-002
+    date: "2026-12-11"
+    category: hardware
+    title: "Level Zero 原生虚拟显存管理 (VMM) API 支持探针"
+    evidence_level: hardware_capability
+    status: verified_hardware
+    commit_or_branch: perf/strata-sycl-opt
+    metrics:
+      page_size_mib: 2
+      apis_verified: ["zeVirtualMemQueryPageSize", "zeVirtualMemReserve", "zePhysicalMemCreate", "zeVirtualMemMap", "zeVirtualMemUnmap"]
+      result: "All ZE_RESULT_SUCCESS on xe + compute-runtime 26.35"
+    notes: "更正早期误判：Level Zero 在 A750 上原生支持 VMM，只是 Strata SYCL 后端尚未实现。"
+    doc: experiments/hardware/2026-12-11-a750-hardware-roofline.md
+
+  - id: HW-003
+    date: "2026-12-11"
+    category: hardware
+    title: "Xe-HPG 原生低比特 ESIMD DPAS (W8A8 / W4A8 / W4A4) 硬件实测"
+    evidence_level: microbenchmark
+    status: verified_hardware
+    commit_or_branch: perf/strata-sycl-opt
+    repro_src: experiments/hardware/bench_xmx_dpas.cpp
+    repro_cmd: "icpx -fsycl -O3 -fsycl-targets=spir64_gen -Xs '-device acm-g10' experiments/hardware/bench_xmx_dpas.cpp -qmkl=parallel -o /tmp/bench_xmx_dpas && ONEAPI_DEVICE_SELECTOR=level_zero:gpu /tmp/bench_xmx_dpas"
+    metrics:
+      esimd_reg_w8a8_tops: 56.65
+      esimd_reg_w4a8_u4xs8_tops: 67.93
+      esimd_reg_w4a4_u4xs4_tops: 136.85
+      w4a8_vs_w8a8_ratio: 1.20
+      w4a4_vs_w8a8_ratio: 2.41
+    notes: "首次在 A750 上实测确认 W4A8 (u4xs8) 与 W4A4 (u4xs4) 原生编译与执行通过。尚未在真实 Q4_K / IQ4_XS 算子上验证端到端收益。"
+    doc: experiments/hardware/2026-12-11-a750-hardware-roofline.md
+
+  - id: HW-004
+    date: "2026-12-11"
+    category: hardware
+    title: "oneMKL FP16 / BF16->FP32 GEMM 与 48MB 解包写带宽微基准"
+    evidence_level: microbenchmark
+    status: verified_hardware
+    commit_or_branch: perf/strata-sycl-opt
+    repro_src: experiments/hardware/bench_mkl_bf16.cpp
+    repro_cmd: "icpx -fsycl -O3 -fsycl-targets=spir64_gen -Xs '-device acm-g10' experiments/hardware/bench_mkl_bf16.cpp -qmkl=parallel -o /tmp/bench_mkl_bf16 && ONEAPI_DEVICE_SELECTOR=level_zero:gpu /tmp/bench_mkl_bf16"
+    metrics:
+      mkl_bf16_gdn_qkvz_tflops: 61.72
+      mkl_bf16_gdn_ssm_out_tflops: 48.14
+      mkl_bf16_qsa_qkv_tflops: 58.47
+      mkl_bf16_hc_down_tflops: 34.12
+      mkl_fp16_hc_up_tflops: 26.17
+      mkl_bf16_batch64_moe_tflops: 57.28
+      unpack_48mb_bf16_ms: 0.120
+      unpack_write_gbps: 419.3
+    doc: experiments/hardware/2026-12-11-a750-hardware-roofline.md
+
+  # ==================== VERIFIED PRODUCTION OPTIMIZATIONS ====================
+  - id: PROD-001
+    date: "2026-12-08"
+    category: runtime
+    title: "xe 驱动 BIAS_UNCACHED 锁页内存修复 + 基础 XMX/AVX-512/head_alias/INT8 KV"
+    evidence_level: end_to_end
+    status: verified_prod
+    commit_or_branch: 259634f
+    notes: "解决 xe 驱动 GPU L3 缓存宿主锁页内存导致的叠词/复读根因。"
+    doc: experiments/runtime/2026-12-11-scheduling-vram-ple.md
+
+  - id: PROD-002
+    date: "2026-12-10"
+    category: runtime
+    title: "Q4_K 补齐 lm_head (+54 槽) + K8V4 QSA KV (+12~36 槽) + BF16 d_tok_exp 根治 Layer 32-35 NaN"
+    evidence_level: end_to_end
+    status: verified_prod
+    commit_or_branch: "a16d27e..319e697"
+    metrics:
+      long_ctx_decode_gain_pct: "+4.6%"
+      kl_q6_vs_q4_lm_head: "0.0020-0.0049 (Top-1 100%)"
+    doc: experiments/runtime/2026-12-11-scheduling-vram-ple.md
+
+  - id: PROD-003
+    date: "2026-12-10"
+    category: kernels
+    title: "Dec2Q4_K lm_head (-1.30 ms/步) + 认证无损阈值采样 + Q8_0 SoA 无损重排 (-0.55 ms/步, +18 槽)"
+    evidence_level: end_to_end
+    status: verified_prod
+    commit_or_branch: "c42ec58..85f94e3"
+    metrics:
+      ssm_out_bw_gbps: "268.9 -> 348.3 (+29.5%)"
+      verify2_step_saving_ms: -1.85
+    doc: experiments/runtime/2026-12-11-scheduling-vram-ple.md
+
+  - id: PROD-004
+    date: "2026-12-11"
+    category: runtime
+    title: "无损 BF16 O_DIRECT PLE + io_uring QD=512 页合并 (7x PLE 提速) + QSAROWS + 弹性 KV 回收"
+    evidence_level: end_to_end
+    status: verified_prod
+    commit_or_branch: "af9a786..231772e"
+    fallback_env: "QWEN4_PLE_NO_URING=1"
+    metrics:
+      ple_4k_rand_kiops: "48.8 -> 177.1 (3.63x)"
+      prefill_18k_emb_ple_ms: "6530.7 -> 929.7 (7.02x, -5.60s)"
+      decode_ple_ms_per_step: "0.441 -> 0.256"
+    doc: experiments/runtime/2026-12-11-scheduling-vram-ple.md
+
+  - id: PROD-005
+    date: "2026-12-11"
+    category: runtime
+    title: "Pool 3 动态预填借用 (+144 常驻 MoE 槽至 2,931) + 双缓冲整层 Layer-Major Super-Chunk (--n-batch 24576)"
+    evidence_level: end_to_end
+    status: verified_prod
+    commit_or_branch: "23087d4..9ea9cba"
+    fallback_env: "QWEN4_NO_PF_BORROW=1, QWEN4_NO_LAYER_MAJOR=1"
+    metrics:
+      moe_stream_18k_ms: "3719.8 -> 82.0 (45x)"
+      moe_cpu_18k_ms: "341.0 -> 0.0-12.0"
+      prefill_18k_tok_s: "903.4 -> 1329.5 (+47.2%)"
+      prefill_82k_tok_s: "943.7 -> 1279.8 (+35.6%)"
+      decode_256tok_exclusive_gpu_tok_s: 81.37
+    doc: experiments/runtime/2026-12-11-scheduling-vram-ple.md
+
+  # ==================== VERIFIED WIP / EXPERIMENTAL BRANCHES ====================
+  - id: WIP-001
+    date: "2026-12-11"
+    category: kernels
+    title: "预解包 + oneMKL BF16/FP16 稠密预填 (Phase A 已验证) + 整层批量 MoE 预填 (Phase B 待编译)"
+    evidence_level: kernel_ab
+    status: verified_wip
+    commit_or_branch: "exp/mkl-bf16-prefill (d7656cf)"
+    fallback_env: "QWEN4_NO_MKL_DENSE=1, QWEN4_NO_MKL_MOE=1"
+    metrics:
+      phase_a_16k_prefill_tok_s: "1278.65 -> 1523.36 (+19.1%, -2.03s)"
+      phase_a_gdn_proj_ms: "1771.9 -> 841.2 (2.11x)"
+      phase_a_hc_ms: "1945.4 -> 1473.9 (1.32x)"
+      phase_a_qsa_proj_ms: "502.6 -> 345.7 (1.45x)"
+      phase_a_moe_r_sh_ms: "432.0 -> 351.6 (1.23x)"
+      phase_b_status: "已编码未编译验证，预计再省 ~1.8s (目标 >1800 tok/s)"
+    doc: experiments/kernels/2026-12-11-prefill-mkl-bf16.md
+
+  - id: EXP-001
+    date: "2026-12-10"
+    category: runtime
+    title: "DFlash 2 块并行投机解码 (B=8, NF4 159.9 MiB)"
+    evidence_level: end_to_end
+    status: archived_branch
+    commit_or_branch: "exp/dflash2-b8 (0658fb9)"
+    metrics:
+      eal: "3.49-3.61"
+      decode_tok_s: "26.3-27.3 (vs verify2 73-81)"
+    root_cause: "8 GB A750 MoE 命中率 72-78% 下 8-token 批量验证触发大量 CPU 冷专家 (pf_cpu_moe_ms=41.2 ms/步)。"
+    retest_condition: "仅当显存 >= 16 GB 可常驻 >95% MoE 专家或引入全 GPU 批量验证时值得重测。"
+    doc: experiments/kernels/2026-12-11-negative-results-registry.md
+
+  # ==================== REJECTED / REVERTED EXPERIMENTS (ANTI-DUPLICATION) ====================
+  - id: NEG-001
+    date: "2026-12-09"
+    category: kernels
+    title: "多 token 投机解码 verify3 (NT=3, 4-gram) 与 verify4 (NT=4, K=3)"
+    evidence_level: end_to_end
+    status: rejected_reverted
+    metrics:
+      verify4_step_ms: "31.65 (vs verify2 19.67, 1.61x)"
+      verify3_long_ctx_delta_tok_s: "-3.6 to -13.3"
+    root_cause: "额外状态显存挤占 39-76 个 MoE 槽位，且真实中文/长文期望接受增幅低于多 token 唯一专家数增幅。"
+    retest_condition: "仅当更大显存或草稿接受率 >95% 且单步成本增量 <1.2x 时重测。"
+    doc: experiments/kernels/2026-12-11-negative-results-registry.md
+
+  - id: NEG-002
+    date: "2026-12-09"
+    category: kernels
+    title: "GDN Chunkwise WY XMX (C=64)"
+    evidence_level: kernel_ab
+    status: rejected_reverted
+    metrics:
+      gdn_core_slowdown: "3.0x slower"
+    root_cause: "64x64 三角求逆含 126 次串行屏障与 32 GB 临时读写。"
+    retest_condition: "仅当采用无屏障小块 (C<=16) 或寄存器内 WY 分解时重测。"
+    doc: experiments/kernels/2026-12-11-negative-results-registry.md
+
+  - id: NEG-003
+    date: "2026-12-10"
+    category: kernels
+    title: "解码侧 ESIMD / invoke_simd 与 hc_down uint2 向量化 / Q8_0 SoA"
+    evidence_level: kernel_ab
+    status: rejected_reverted
+    root_cause: "invoke_simd 在 oneAPI 2026 AOT (acm-g10) 下报 ocloc 错误；现有纯 SYCL GemvT2 已达 292.5 GB/s；hc_down 36B 块跨 8B 对齐且受 FP32 转换限制，SoA 反慢 1.160->1.260 ms。"
+    retest_condition: "ESIMD 仅在预填大批量 Grouped GEMM 或 W4A8/W4A4 DPAS 场景重测，不用于单 token 解码。"
+    doc: experiments/kernels/2026-12-11-negative-results-registry.md
+
+  - id: NEG-004
+    date: "2026-12-11"
+    category: kernels
+    title: "FP16 XMX QSA 稀疏预填注意力 (KV_TILE=32, 44.5 KB SLM)"
+    evidence_level: kernel_ab
+    status: rejected_reverted
+    metrics:
+      qsa_cpu_ms: "2528 -> 11376 (4.5x slower)"
+    root_cause: "44.5 KB SLM 将占用率压低至 1 WG/Xe-core (v3 仅 8 KB / 8 WG)，叠加 V 矩阵 16-bit SLM 散射写体冲突；QSA 稀疏预填受限于随机 KV gather 延迟与占用率。"
+    retest_condition: "仅当 SLM <= 16 KB (slm_k/slm_v 复用) 且将 KV gather 与矩阵计算分离为两阶段时重测。"
+    doc: experiments/kernels/2026-12-11-negative-results-registry.md
+
+  - id: NEG-005
+    date: "2026-12-11"
+    category: kernels
+    title: "跨 sub-chunk 统一 MoE 分桶 + 全局 FP32 atomic_ref::fetch_add"
+    evidence_level: kernel_ab
+    status: rejected_reverted
+    metrics:
+      moe_cached_ms: "2748.1 -> 3032.1 (+284 ms slower)"
+    root_cause: "2.64 亿次 L3 全局 FP32 原子加 + down 核 5 寄存器溢出远超 4x 权重读减少带来的 ~150 ms 收益；证明 moe_cached (12 TOPS) 受限于 IQ4_XS/Q4_K 软件反量化而非显存带宽。"
+    retest_condition: "已改由 WIP-001 Phase B 的非原子 BF16 d_tok_exp + 整层预解包 oneMKL gemm_batch 替代验证。"
+    doc: experiments/kernels/2026-12-11-negative-results-registry.md
+
+  - id: NEG-006
+    date: "2026-12-11"
+    category: compiler
+    title: "matmul_xmx_i8_impl<Q8_0> 禁 sub=0..1 展开以消除 7-8 寄存器溢出"
+    evidence_level: kernel_ab
+    status: rejected_reverted
+    metrics:
+      total_prefill_delta_ms: "+200 ms slower (gdn_proj +110, hc +45, qsa_proj +27, moe_r_sh +17)"
+    root_cause: "虽然 AOT 溢出告警归零，但破坏了双子块 DPAS 流水线 ILP；轻度溢出的实际代价低于丢 ILP。"
+    retest_condition: "仅在 IGC ShaderDump 定位具体溢出变量并保留 ILP 的前提下重测。"
+    doc: experiments/kernels/2026-12-11-negative-results-registry.md
+
+  - id: NEG-007
+    date: "2026-12-11"
+    category: kernels
+    title: "FP16 XMX HC_UPMIX 小 Tile (BM=64, BN=32) 四流融合"
+    evidence_level: kernel_ab
+    status: rejected_reverted
+    metrics:
+      hc_ms: "1941.3 -> 2261.3 (+320 ms slower)"
+    root_cause: "Tile 从 128x64 缩半至 64x32 且 Q6_K 解码期仅 64/128 线程工作，算力损失大于省去 ~47 GB gate_f16 读写的 ~110 ms 收益。"
+    retest_condition: "仅当保持 BM=128, BN=64 且 128 线程满载解码（或直接走 WIP-001 oneMKL FP16）时重测。"
+    doc: experiments/kernels/2026-12-11-negative-results-registry.md
