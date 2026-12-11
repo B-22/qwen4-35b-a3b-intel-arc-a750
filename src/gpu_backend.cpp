@@ -2648,6 +2648,15 @@ struct Qwen4GpuEngine::Impl {
     bool q8_soa_on = false;
     std::vector<uint8_t> h_output_packed;
     uint8_t * d_decode_union_base = nullptr;
+    bool pf_borrow_on = false;
+    float * d_emb_dec = nullptr;
+    float * d_res_hc_dec = nullptr;
+    float * d_hc_mixed_dec = nullptr;
+    gpu::BlockQ8_1 * d_hc_mixed_q8_dec = nullptr;
+    float * d_hc_inject_dec = nullptr;
+    float * d_block_out_dec = nullptr;
+
+
     struct UnionOffsets {
         size_t total_bytes = 0;
         std::array<size_t, PF_DEV_STAGES> u_stage_exp{};
@@ -2663,6 +2672,107 @@ struct Qwen4GpuEngine::Impl {
         size_t u_pf_sh_gate = 0, u_pf_sh_up = 0, u_pf_sh_out = 0, u_pf_sh_hid_q8 = 0, u_tok_exp = 0, u_pf_cpu_out = 0;
     };
     UnionOffsets decode_uoff{}, prefill_uoff{}, prefill_uoff_small{}, prefill_uoff_med{};
+
+    UnionOffsets compute_union_for(int32_t UB, bool for_decode) const {
+        UnionOffsets o;
+        auto push_u = [&](size_t & u, size_t bytes) -> size_t {
+            u = align_up(u, 64);
+            size_t r = u;
+            u += bytes;
+            return r;
+        };
+        const int32_t u_idx_chunk = for_decode ? decode_scratch_rows : idx_score_chunk;
+        const int32_t u_max_tiles = for_decode ? 16 : std::max<int32_t>(
+            1024, (UB * N_EXPERTS_USED + gpu::MOE_PREFILL_TM - 1) / gpu::MOE_PREFILL_TM + N_EXPERTS);
+
+        size_t u_hc = 0;
+        const size_t hc_elem_b = (!for_decode && !fast_disabled("pfhcf16") && gpu::xmx_matmul_wanted<GGMLType::Q6_K>(HC_DIM, UB)) ? sizeof(sycl::half) : sizeof(float);
+        o.u_pf_hc_xn        = push_u(u_hc, static_cast<size_t>(UB) * HC_DIM * hc_elem_b);
+        o.u_pf_hc_xn_q8     = push_u(u_hc, static_cast<size_t>(UB) * (HC_DIM / 32) * sizeof(gpu::BlockQ8_1));
+        o.u_pf_hc_lo_inj    = push_u(u_hc, static_cast<size_t>(UB) * HC_DOWN_INJ_ROWS * sizeof(float));
+        o.u_pf_hc_lo_silu   = push_u(u_hc, static_cast<size_t>(UB) * HC_LOW_RANK * sizeof(float));
+        o.u_pf_hc_lo_silu_q8 = push_u(u_hc, static_cast<size_t>(UB) * (HC_LOW_RANK / 32) * sizeof(gpu::BlockQ8_1));
+        o.u_pf_hc_gate      = push_u(u_hc, static_cast<size_t>(UB) * HC_DIM * hc_elem_b);
+
+        size_t u_ple = 0;
+        const size_t ple_rows = static_cast<size_t>(for_decode ? decode_scratch_rows : std::max<int32_t>(decode_scratch_rows, std::min<int32_t>(UB, PLE_PF_CHUNK)));
+        o.u_ple_key      = push_u(u_ple, ple_rows * HC_DIM * sizeof(float));
+        o.u_ple_val      = push_u(u_ple, ple_rows * D_MODEL * sizeof(float));
+        o.u_ple_gated    = push_u(u_ple, ple_rows * HC_DIM * sizeof(float));
+        o.u_ple_normed   = push_u(u_ple, ple_rows * HC_DIM * sizeof(float));
+        o.u_ple_conv_out = push_u(u_ple, ple_rows * HC_DIM * sizeof(float));
+        o.u_pf_ple_emb   = push_u(u_ple, ple_rows * PLE_EMB_DIM * sizeof(float));
+        o.u_pf_ple_query = push_u(u_ple, ple_rows * HC_DIM * sizeof(float));
+
+        size_t u_gdn = 0;
+        const size_t gdn_rows = static_cast<size_t>(for_decode ? decode_scratch_rows : std::max<int32_t>(decode_scratch_rows, std::min<int32_t>(UB, GDN_PF_CHUNK)));
+        o.u_gdn_qkvz     = push_u(u_gdn, static_cast<size_t>(UB) * SSM_QKV_GATE_ROWS * sizeof(float));
+        o.u_gdn_ba       = push_u(u_gdn, static_cast<size_t>(UB) * 2 * SSM_DT_RANK * sizeof(float));
+        o.u_gdn_attn_q8  = push_u(u_gdn, static_cast<size_t>(UB) * (SSM_VAL_DIM / 32) * sizeof(gpu::BlockQ8_1));
+        o.u_gdn_attn_out = push_u(u_gdn, gdn_rows * SSM_VAL_DIM * sizeof(float));
+        o.u_gdn_conv_out = push_u(u_gdn, gdn_rows * SSM_CONV_DIM * sizeof(float));
+
+        size_t u_qsa = 0;
+        constexpr int32_t QSA_QKV_TOTAL = N_Q_HEADS * HEAD_DIM * 2 + 2 * N_KV_HEADS * HEAD_DIM;
+        const size_t qsa_ub = for_decode ? static_cast<size_t>(UB) : std::min<size_t>(static_cast<size_t>(UB), 4096);
+        o.u_qsa_q        = push_u(u_qsa, qsa_ub * N_Q_HEADS * HEAD_DIM * sizeof(float));
+        o.u_qsa_gate     = push_u(u_qsa, qsa_ub * N_Q_HEADS * HEAD_DIM * sizeof(float));
+        o.u_idx_q        = push_u(u_qsa, qsa_ub * IDX_HEADS * IDX_DIM * sizeof(float));
+        o.u_idx_k_raw    = push_u(u_qsa, qsa_ub * IDX_DIM * sizeof(float));
+        o.u_idx_qk_raw   = push_u(u_qsa, static_cast<size_t>(IDX_HEADS + 1) * IDX_DIM * sizeof(float));
+        const size_t qsa_d2h_bytes = 2 * static_cast<size_t>(N_Q_HEADS) * HEAD_DIM * sizeof(float)
+                                   + 2 * static_cast<size_t>(N_KV_HEADS) * HEAD_DIM * sizeof(uint16_t);
+        o.u_qsa_d2h_pkg   = push_u(u_qsa, qsa_d2h_bytes);
+        o.u_qsa_k_scratch = push_u(u_qsa, qsa_ub * N_KV_HEADS * HEAD_DIM * sizeof(uint16_t));
+        o.u_qsa_v_scratch = push_u(u_qsa, qsa_ub * N_KV_HEADS * HEAD_DIM * sizeof(uint16_t));
+        size_t u_qsa_p1 = u_qsa, u_qsa_p2 = u_qsa;
+        o.u_qsa_qkv_raw   = push_u(u_qsa_p1, qsa_ub * QSA_QKV_TOTAL * sizeof(float));
+        (void)push_u(u_qsa_p2, static_cast<size_t>(decode_scratch_rows) * QSA_QKV_TOTAL * sizeof(float));
+        o.u_idx_scores    = push_u(u_qsa_p2, static_cast<size_t>(u_idx_chunk) * max_blocks * sizeof(float));
+        o.u_qsa_kqv_out   = push_u(u_qsa_p2, qsa_ub * N_Q_HEADS * HEAD_DIM * sizeof(float));
+        o.u_qsa_kqv_q8    = push_u(u_qsa_p2, qsa_ub * (N_Q_HEADS * HEAD_DIM / 32) * sizeof(gpu::BlockQ8_1));
+        constexpr size_t PF_ROWS = static_cast<size_t>(N_KV_HEADS) * PF_ATTN_SPLITS * GQA_GROUP;
+        o.u_pf_sel_pos    = push_u(u_qsa_p2, static_cast<size_t>(u_idx_chunk) * gpu::QSA_SEL_MAX * sizeof(int32_t));
+        o.u_pf_sel_blk    = push_u(u_qsa_p2, static_cast<size_t>(u_idx_chunk) * IDX_TOP_BLOCKS * sizeof(int32_t));
+        o.u_pf_sel_n      = push_u(u_qsa_p2, static_cast<size_t>(u_idx_chunk) * sizeof(int32_t));
+        o.u_pf_part_o     = push_u(u_qsa_p2, static_cast<size_t>(u_idx_chunk) * PF_ROWS * HEAD_DIM * sizeof(float));
+        o.u_pf_part_ml    = push_u(u_qsa_p2, static_cast<size_t>(u_idx_chunk) * PF_ROWS * 2 * sizeof(float));
+        u_qsa = std::max(u_qsa_p1, u_qsa_p2);
+
+        size_t u_moe = 0;
+        o.u_moe_logits   = push_u(u_moe, static_cast<size_t>(UB) * (N_EXPERTS + 1) * sizeof(float));
+        o.u_top_idx      = push_u(u_moe, static_cast<size_t>(UB) * N_EXPERTS_USED * sizeof(int32_t));
+        o.u_top_w        = push_u(u_moe, static_cast<size_t>(UB) * N_EXPERTS_USED * sizeof(float));
+        o.u_ctrl_pkg     = push_u(u_moe, decode_scratch_rows * (gpu::CTRL_PKG_HDR_BYTES + D_MODEL * sizeof(float)));
+        o.u_hit_plan     = push_u(u_moe, decode_scratch_rows * sizeof(gpu::DeviceHitPlan));
+        o.u_sh_glogit    = push_u(u_moe, static_cast<size_t>(UB) * sizeof(float));
+        o.u_sh_gate      = push_u(u_moe, static_cast<size_t>(decode_scratch_rows) * D_FF_SHEXP * sizeof(float));
+        o.u_sh_up        = push_u(u_moe, static_cast<size_t>(decode_scratch_rows) * D_FF_SHEXP * sizeof(float));
+        o.u_sh_out       = push_u(u_moe, static_cast<size_t>(decode_scratch_rows) * D_MODEL * sizeof(float));
+        o.u_hit_hid      = push_u(u_moe, static_cast<size_t>(N_EXPERTS_USED) * D_FF_EXP * sizeof(float));
+        o.u_sh_hid_q8    = push_u(u_moe, static_cast<size_t>(decode_scratch_rows) * (D_FF_SHEXP / 32) * sizeof(gpu::BlockQ8_1));
+        o.u_hit_hid_q8   = push_u(u_moe, static_cast<size_t>(decode_scratch_rows) * N_EXPERTS_USED * (D_FF_EXP / 32) * sizeof(gpu::BlockQ8_1));
+        o.u_cpu_out      = push_u(u_moe, static_cast<size_t>(decode_scratch_rows) * D_MODEL * sizeof(float));
+        o.u_moe_hid_q8   = push_u(u_moe, static_cast<size_t>(UB) * N_EXPERTS_USED * (D_FF_EXP / 32) * sizeof(gpu::BlockQ8_1));
+        o.u_bucket_tiles = push_u(u_moe, static_cast<size_t>(u_max_tiles) * sizeof(gpu::PrefillBucketTile));
+        o.u_gpu_slot_msk = push_u(u_moe, static_cast<size_t>(UB) * sizeof(uint8_t));
+        o.u_tok_list     = push_u(u_moe, static_cast<size_t>(UB) * N_EXPERTS_USED * sizeof(int32_t));
+        o.u_slot_list    = push_u(u_moe, static_cast<size_t>(UB) * N_EXPERTS_USED * sizeof(int32_t));
+        if (!for_decode) {
+            for (auto & se : o.u_stage_exp) se = push_u(u_moe, EXP_TOTAL_BYTES);
+        }
+        size_t u_moe_p1 = u_moe, u_moe_p2 = u_moe;
+        o.u_pf_sh_gate   = push_u(u_moe_p1, static_cast<size_t>(UB) * D_FF_SHEXP * sizeof(float));
+        o.u_pf_sh_up     = push_u(u_moe_p1, static_cast<size_t>(UB) * D_FF_SHEXP * sizeof(float));
+        o.u_pf_sh_out    = push_u(u_moe_p1, static_cast<size_t>(UB) * D_MODEL * sizeof(float));
+        o.u_pf_sh_hid_q8 = push_u(u_moe_p1, static_cast<size_t>(UB) * (D_FF_SHEXP / 32) * sizeof(gpu::BlockQ8_1));
+        o.u_tok_exp      = push_u(u_moe_p2, static_cast<size_t>(UB) * N_EXPERTS_USED * D_MODEL * sizeof(sycl::half));
+        o.u_pf_cpu_out   = o.u_stage_exp[0];
+        u_moe = std::max(u_moe_p1, u_moe_p2);
+
+        o.total_bytes = std::max({u_hc, u_ple, u_gdn, u_qsa, u_moe});
+        return o;
+    }
 
     void bind_union(uint8_t * base, const UnionOffsets & u) {
         d_union_base  = base;
@@ -4223,24 +4333,26 @@ struct Qwen4GpuEngine::Impl {
         const size_t off_qsa_sel_n      = alloc2(4 * sizeof(int32_t));
 
         decode_scratch_rows = decode_rows;
-        const size_t off_emb          = alloc2(static_cast<size_t>(B) * D_MODEL * sizeof(float));
+        pf_borrow_on = (opts.vram_cache_mb > 0) && (B > decode_rows) && (std::getenv("QWEN4_NO_PF_BORROW") == nullptr);
+        const int32_t pool2_b = pf_borrow_on ? decode_rows : B;
+        const size_t off_emb          = alloc2(static_cast<size_t>(pool2_b) * D_MODEL * sizeof(float));
         // The MTP draft can consume both verifier rows directly, including when
         // an embedding caller supplies two host residuals and a batch size of one.
-        const int residual_rows = w.mtp ? std::max(B, 2) : B;
+        const int residual_rows = w.mtp ? std::max(pool2_b, 2) : pool2_b;
         const size_t off_res_hc       = alloc2(static_cast<size_t>(residual_rows) * HC_DIM * sizeof(float));
         // Dedicated decode_rows scratch keeps decode/verify command graphs free of union aliasing;
-        // batch-sized prefill HC/PLE/stage temporaries share d_union_base below.
+        // batch-sized prefill HC/PLE/stage temporaries share d_union_base (or Pool 3 borrow) below.
         const size_t off_hc_xn        = alloc2(static_cast<size_t>(decode_rows) * HC_DIM * sizeof(float));
         const size_t off_hc_xn_q8     = alloc2(static_cast<size_t>(decode_rows) * (HC_DIM / 32) * sizeof(gpu::BlockQ8_1));
         const size_t off_hc_lo_inj    = alloc2(static_cast<size_t>(decode_rows) * HC_DOWN_INJ_ROWS * sizeof(float));
         const size_t off_hc_lo_silu   = alloc2(static_cast<size_t>(decode_rows) * HC_LOW_RANK * sizeof(float));
         const size_t off_hc_lo_silu_q8 = alloc2(static_cast<size_t>(decode_rows) * (HC_LOW_RANK / 32) * sizeof(gpu::BlockQ8_1));
         const size_t off_hc_gate      = alloc2(static_cast<size_t>(decode_rows) * HC_DIM * sizeof(float));
-        const size_t off_hc_mixed     = alloc2(static_cast<size_t>(B) * D_MODEL * sizeof(float));
-        const size_t off_hc_mixed_q8  = alloc2(static_cast<size_t>(B) * (D_MODEL / 32) * sizeof(gpu::BlockQ8_1));
+        const size_t off_hc_mixed     = alloc2(static_cast<size_t>(pool2_b) * D_MODEL * sizeof(float));
+        const size_t off_hc_mixed_q8  = alloc2(static_cast<size_t>(pool2_b) * (D_MODEL / 32) * sizeof(gpu::BlockQ8_1));
         const size_t off_slot_ptrs    = alloc2(static_cast<size_t>(N_LAYERS) * N_EXPERTS * sizeof(uint8_t *));
-        const size_t off_hc_inject    = alloc2(static_cast<size_t>(B) * HC_MULT * sizeof(float));
-        const size_t off_block_out    = alloc2(static_cast<size_t>(B) * D_MODEL * sizeof(float));
+        const size_t off_hc_inject    = alloc2(static_cast<size_t>(pool2_b) * HC_MULT * sizeof(float));
+        const size_t off_block_out    = alloc2(static_cast<size_t>(pool2_b) * D_MODEL * sizeof(float));
         const size_t off_ple_emb      = alloc2(static_cast<size_t>(decode_rows) * PLE_EMB_DIM * sizeof(float));
         const size_t off_logits       = alloc2(static_cast<size_t>(decode_rows) * VOCAB_SIZE * sizeof(float));
 
@@ -4370,7 +4482,7 @@ struct Qwen4GpuEngine::Impl {
             }
         }
 
-        const size_t union_alloc_bytes = head_alias_on ? decode_uoff.total_bytes : prefill_uoff.total_bytes;
+        const size_t union_alloc_bytes = (head_alias_on || pf_borrow_on) ? decode_uoff.total_bytes : prefill_uoff.total_bytes;
         const size_t off_union = alloc2(union_alloc_bytes);
         size_t off_first_ple = 0;
         std::array<size_t, N_RECR_LAYERS> off_first_ssm{};
@@ -4466,7 +4578,13 @@ struct Qwen4GpuEngine::Impl {
         d_ple_emb        = p2f(off_ple_emb);
         d_logits         = p2f(off_logits);
         d_decode_union_base = d_state_scratch + off_union;
-        bind_union(d_decode_union_base, head_alias_on ? decode_uoff : prefill_uoff);
+        bind_union(d_decode_union_base, (head_alias_on || pf_borrow_on) ? decode_uoff : prefill_uoff);
+        d_emb_dec         = d_emb;
+        d_res_hc_dec      = d_res_hc;
+        d_hc_mixed_dec    = d_hc_mixed;
+        d_hc_mixed_q8_dec = d_hc_mixed_q8;
+        d_hc_inject_dec   = d_hc_inject;
+        d_block_out_dec   = d_block_out;
 
         // Pool 3: Strata MoE expert cache (split across up to 3 chunks <= 4 GiB each)
         std::memset(slot_of, -1, sizeof(slot_of));
@@ -6812,7 +6930,65 @@ struct Qwen4GpuEngine::Impl {
         if (n_tokens > 1 && !verify_pair) {
             st.last_ubatch = std::max(st.last_ubatch, n_tokens);
         }
-        const bool using_head_alias = head_alias_on && (n_tokens > decode_scratch_rows) && !verify_pair;
+        std::vector<uint8_t *> pf_borrowed_ptrs;
+        bool using_pf_borrow = false;
+        if (pf_borrow_on && (n_tokens > decode_scratch_rows) && !verify_pair) {
+            const UnionOffsets cur_uoff = compute_union_for(n_tokens, false);
+            size_t poff = 0;
+            auto push_p = [&](size_t bytes) -> size_t {
+                poff = align_up(poff, 64);
+                size_t r = poff;
+                poff += bytes;
+                return r;
+            };
+            const size_t p_emb       = push_p(static_cast<size_t>(n_tokens) * D_MODEL * sizeof(float));
+            const size_t p_res_hc    = push_p(static_cast<size_t>(n_tokens) * HC_DIM * sizeof(float));
+            const size_t p_hc_mixed  = push_p(static_cast<size_t>(n_tokens) * D_MODEL * sizeof(float));
+            const size_t p_hc_mq8    = push_p(static_cast<size_t>(n_tokens) * (D_MODEL / 32) * sizeof(gpu::BlockQ8_1));
+            const size_t p_hc_inject = push_p(static_cast<size_t>(n_tokens) * HC_MULT * sizeof(float));
+            const size_t p_block_out = push_p(static_cast<size_t>(n_tokens) * D_MODEL * sizeof(float));
+            const size_t p_union     = push_p(cur_uoff.total_bytes);
+            const size_t need_slots  = (poff + EXP_TOTAL_BYTES - 1) / EXP_TOTAL_BYTES;
+            if (slots.size() > need_slots + 256) {
+                const size_t new_n = slots.size() - need_slots;
+                uint8_t * base = slots[new_n].ptr;
+                if (slots.back().ptr == base + (need_slots - 1) * EXP_TOTAL_BYTES) {
+                    if (g_exec) {
+                        promo_drain();
+                        promo_apply_upto(UINT64_MAX);
+                    }
+                    q_compute.wait_and_throw();
+                    q_dma.wait_and_throw();
+                    pf_borrowed_ptrs.reserve(need_slots);
+                    for (size_t s_i = new_n; s_i < slots.size(); ++s_i) {
+                        const int32_t s_il = slots[s_i].layer;
+                        const int32_t s_e  = slots[s_i].exp;
+                        if (slots[s_i].state != SlotState::FREE && s_il >= 0 && s_e >= 0) {
+                            if (slot_of[s_il][s_e] == static_cast<int32_t>(s_i)) {
+                                slot_of[s_il][s_e] = -1;
+                                if (layer_cached_cnt[s_il] > 0) --layer_cached_cnt[s_il];
+                                record_slot_ptr(s_il, s_e, nullptr, false);
+                            }
+                        } else {
+                            if (n_free_slots > 0) --n_free_slots;
+                        }
+                        pf_borrowed_ptrs.push_back(slots[s_i].ptr);
+                    }
+                    slots.resize(new_n);
+                    if (clock_hand >= static_cast<int32_t>(new_n)) clock_hand = 0;
+                    slot_ptrs_full_sync_needed = true;
+                    d_emb         = reinterpret_cast<float *>(base + p_emb);
+                    d_res_hc      = reinterpret_cast<float *>(base + p_res_hc);
+                    d_hc_mixed    = reinterpret_cast<float *>(base + p_hc_mixed);
+                    d_hc_mixed_q8 = reinterpret_cast<gpu::BlockQ8_1 *>(base + p_hc_mq8);
+                    d_hc_inject   = reinterpret_cast<float *>(base + p_hc_inject);
+                    d_block_out   = reinterpret_cast<float *>(base + p_block_out);
+                    bind_union(base + p_union, cur_uoff);
+                    using_pf_borrow = true;
+                }
+            }
+        }
+        const bool using_head_alias = !using_pf_borrow && head_alias_on && (n_tokens > decode_scratch_rows) && !verify_pair;
         if (using_head_alias) {
             const UnionOffsets & cur_uoff = (n_tokens <= 256) ? prefill_uoff_small
                                           : (n_tokens <= 1024 ? prefill_uoff_med : prefill_uoff);
@@ -6825,11 +7001,31 @@ struct Qwen4GpuEngine::Impl {
         }
         struct UnionGuard {
             Impl & self;
-            bool active;
+            bool active_alias;
+            bool active_borrow;
+            std::vector<uint8_t *> & borrowed;
             ~UnionGuard() {
-                if (active) self.bind_union(self.d_decode_union_base, self.decode_uoff);
+                if (active_borrow) {
+                    self.q_compute.wait_and_throw();
+                    self.d_emb         = self.d_emb_dec;
+                    self.d_res_hc      = self.d_res_hc_dec;
+                    self.d_hc_mixed    = self.d_hc_mixed_dec;
+                    self.d_hc_mixed_q8 = self.d_hc_mixed_q8_dec;
+                    self.d_hc_inject   = self.d_hc_inject_dec;
+                    self.d_block_out   = self.d_block_out_dec;
+                    self.bind_union(self.d_decode_union_base, self.decode_uoff);
+                    for (uint8_t * ptr : borrowed) {
+                        SlotMeta sm;
+                        sm.ptr = ptr;
+                        self.slots.push_back(sm);
+                        ++self.n_free_slots;
+                    }
+                    borrowed.clear();
+                } else if (active_alias) {
+                    self.bind_union(self.d_decode_union_base, self.decode_uoff);
+                }
             }
-        } union_guard{*this, using_head_alias};
+        } union_guard{*this, using_head_alias, using_pf_borrow, pf_borrowed_ptrs};
         if (verify_pair) {
             assert(n_tokens == 2 && out_logits && d_first_ple_hist);
             first_ple_tokens = {host_state.ple.prev_tokens.back(), tokens[0]};
@@ -7241,7 +7437,7 @@ struct Qwen4GpuEngine::Impl {
             if (has_dbg) {
                 dump_gpu_f32_tensor(q_compute, h_io_stage, h_io_bytes, dbg, "result_norm", d_hc_mixed, D_MODEL, 1, 1);
             }
-            if (using_head_alias && capture.mtp_prev &&
+            if ((using_head_alias || using_pf_borrow) && capture.mtp_prev &&
                 !std::getenv("QWEN4_NO_MTP_GPU_PREFILL") && weights->mtp) {
                 std::string err;
                 if (!mtp_dense_base && !setup_mtp_dense(*weights, err)) {
