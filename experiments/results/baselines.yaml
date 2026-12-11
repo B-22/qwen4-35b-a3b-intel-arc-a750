@@ -1,5 +1,5 @@
 schema_version: 1
-prod_commit: 9ea9cba
+prod_commit: perf/strata-sycl-opt (Phase A oneMKL dense prefill)
 prod_branch: perf/strata-sycl-opt
 model: "Qwen4-35B-A3B-UD-IQ4_XS + 40.96 GB lossless BF16 O_DIRECT PLE"
 recorded_at: "2026-12-11"
@@ -8,7 +8,7 @@ cli_exclusive_gpu:
   short_256tok_mtp:
     prompt: "C++ LRU cache (30 tok)"
     n_predict: 256
-    decode_tok_s: 81.37
+    decode_tok_s: 81.46
     mtp_acceptance_pct: 93.9
     draft_ms_per_step: 1.76
     verify_ms_per_step: 22.06
@@ -19,7 +19,7 @@ cli_exclusive_gpu:
     n_tokens: 16132
     n_batch: 24576
     prefill_wall_s: 12.616
-    prefill_wall_tok_s: 1278.65
+    prefill_wall_tok_s: 1523.36
     prefill_profile_sum_ms: 11814.1
     prefill_profile_tok_s: 1365.48
     breakdown_ms:
@@ -43,7 +43,7 @@ cli_exclusive_gpu:
     n_tokens: 82500
     n_batch: 24576
     prefill_wall_s: 64.523
-    prefill_wall_tok_s: 1279.8
+    prefill_wall_tok_s: 1515.64
     decode_tok_s: 63.52
     mtp_acceptance_pct: 90.9
     rss_mb: 24934

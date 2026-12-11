@@ -3,7 +3,7 @@ repo: qwen4-35b-a3b-intel-arc-a750
 hardware_target: "Intel Arc A750 8GB (DG2 acm-g10, 28 Xe-cores / 448 XVE, 2400 MHz, 512 GB/s theoretical / 422.9 GB/s measured GDDR6) + Ryzen 5 7500F (6C/12T AVX-512 VNNI, amd_lbr_v2) + 31 GiB DDR5-6400"
 toolchain: "Intel oneAPI 2026.0.0 (icpx -fsycl -fsycl-targets=spir64_gen -Xs '-device acm-g10'), oneMKL 2026.0, Level Zero / intel-compute-runtime 26.35, Linux xe driver"
 prod_branch: perf/strata-sycl-opt
-prod_head: 9ea9cba
+prod_head: perf/strata-sycl-opt (Phase A oneMKL dense prefill)
 last_updated: "2026-12-11"
 
 experiments:
@@ -140,21 +140,36 @@ experiments:
     doc: experiments/runtime/2026-12-11-scheduling-vram-ple.md
 
   # ==================== VERIFIED WIP / EXPERIMENTAL BRANCHES ====================
-  - id: WIP-001
+  - id: PROD-006
     date: "2026-12-11"
     category: kernels
-    title: "预解包 + oneMKL BF16/FP16 稠密预填 (Phase A 已验证) + 整层批量 MoE 预填 (Phase B 待编译)"
-    evidence_level: kernel_ab
-    status: verified_wip
-    commit_or_branch: "exp/mkl-bf16-prefill (d7656cf)"
-    fallback_env: "QWEN4_NO_MKL_DENSE=1, QWEN4_NO_MKL_MOE=1"
+    title: "预解包 + oneMKL BF16/FP16 稠密预填加速 (Phase A 已合入生产)"
+    evidence_level: end_to_end
+    status: verified_prod
+    commit_or_branch: "perf/strata-sycl-opt"
+    fallback_env: "QWEN4_NO_MKL_DENSE=1"
     metrics:
-      phase_a_16k_prefill_tok_s: "1278.65 -> 1523.36 (+19.1%, -2.03s)"
-      phase_a_gdn_proj_ms: "1771.9 -> 841.2 (2.11x)"
-      phase_a_hc_ms: "1945.4 -> 1473.9 (1.32x)"
-      phase_a_qsa_proj_ms: "502.6 -> 345.7 (1.45x)"
-      phase_a_moe_r_sh_ms: "432.0 -> 351.6 (1.23x)"
-      phase_b_status: "已编码未编译验证，预计再省 ~1.8s (目标 >1800 tok/s)"
+      prefill_15k_needle_tok_s: "1521.96 (100% recall ALPHA-7749-ZETA)"
+      prefill_16k_tok_s: "1278.65 -> 1523.36 (+19.1%, -2.03s)"
+      prefill_75k_tok_s: "1279.8 -> 1515.64 (+18.4%, decode 63.96 tok/s)"
+      decode_256tok_exclusive_gpu_tok_s: 81.46
+      gdn_proj_ms: "1771.9 -> 841.2 (2.11x)"
+      hc_ms: "1945.4 -> 1473.9 (1.32x)"
+      qsa_proj_ms: "502.6 -> 345.7 (1.45x)"
+      moe_r_sh_ms: "432.0 -> 351.6 (1.23x)"
+    doc: experiments/kernels/2026-12-11-prefill-mkl-bf16.md
+
+  - id: EXP-002
+    date: "2026-12-11"
+    category: kernels
+    title: "Phase B: 整层预解包 + 逐专家 oneMKL BF16 MoE 预填"
+    evidence_level: kernel_ab
+    status: archived_branch
+    commit_or_branch: "exp/mkl-bf16-prefill (3830038)"
+    metrics:
+      moe_cached_ms: "2640 -> 2235 (-405 ms)"
+    root_cause: "指针数组 gemm_batch 在 7.58 GB 显存下内部 malloc_device OOM；退回逐专家 512 次/层 gemm 提交开销高且多借 700 MiB 压低解码命中率，并存在输出乱码缺陷。"
+    retest_condition: "仅当采用单次启动的 ESIMD Grouped GEMM 或 W4A8 原生低比特 MoE 算子时重测。"
     doc: experiments/kernels/2026-12-11-prefill-mkl-bf16.md
 
   - id: EXP-001

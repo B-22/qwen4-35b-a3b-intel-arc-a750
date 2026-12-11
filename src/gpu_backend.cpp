@@ -5,6 +5,7 @@
 #include "gpu_kernels.hpp"
 #include "qsa_sparse_gpu.hpp"
 #include "moe_prefill_gpu.hpp"
+#include "mkl_prefill.hpp"
 #include "gemv_fast2.hpp"
 #include "gemv_next.hpp"
 #include "gemv_t2.hpp"
@@ -2655,6 +2656,12 @@ struct Qwen4GpuEngine::Impl {
     gpu::BlockQ8_1 * d_hc_mixed_q8_dec = nullptr;
     float * d_hc_inject_dec = nullptr;
     float * d_block_out_dec = nullptr;
+    uint16_t * d_mkl_w_bf16 = nullptr;     // prefill-only scratch [12288 * 2048] BF16/FP16 (48 MiB)
+    uint16_t * d_mkl_a_bf16 = nullptr;     // prefill-only scratch [SUB_CHUNK * HC_DIM] BF16/FP16 (64 MiB)
+    static bool mkl_dense_on() {
+        static const bool on = (std::getenv("QWEN4_NO_MKL_DENSE") == nullptr);
+        return on;
+    }
 
 
     struct UnionOffsets {
@@ -4976,13 +4983,25 @@ struct Qwen4GpuEngine::Impl {
             gpu::launch_hc_combine_rmsnorm_f16(
                 q_compute, d_res_in, pending_block_out, pending_inject, w_norm, xn_f16, xn_q8, n_tokens);
             const int32_t down_rows = HC_DOWN_INJ_ROWS;
-            gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
-                q_compute, w_down_inject, HC_DIM, down_rows, xn_q8, lo_inj, down_rows, n_tokens, false);
+            if (mkl_dense_on() && d_mkl_w_bf16 && n_tokens >= 256) {
+                gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, false>(
+                    q_compute, w_down_inject, HC_DIM, down_rows, xn_q8, lo_inj, down_rows, n_tokens,
+                    d_mkl_w_bf16, d_mkl_a_bf16);
+            } else {
+                gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
+                    q_compute, w_down_inject, HC_DIM, down_rows, xn_q8, lo_inj, down_rows, n_tokens, false);
+            }
             gpu::launch_hc_scale_silu_inject(
                 q_compute, lo_inj, down_rows, true, lo_silu, d_inject_out, n_tokens, lo_silu_q8);
-            const size_t up_rb = gpu::gpu_dense_row_bytes(GGMLType::Q6_K, HC_LOW_RANK);
-            gpu::launch_matmul_q8_1_xmx_f16<GGMLType::Q6_K>(
-                q_compute, w_up, up_rb, HC_LOW_RANK, HC_DIM, lo_silu_q8, gate_f16, HC_DIM, n_tokens);
+            if (mkl_dense_on() && d_mkl_w_bf16 && n_tokens >= 256) {
+                gpu::launch_mkl_matmul_q8_1_f16<GGMLType::Q6_K>(
+                    q_compute, w_up, HC_LOW_RANK, HC_DIM, lo_silu_q8, gate_f16, HC_DIM, n_tokens,
+                    reinterpret_cast<sycl::half *>(d_mkl_w_bf16), reinterpret_cast<sycl::half *>(d_mkl_a_bf16));
+            } else {
+                const size_t up_rb = gpu::gpu_dense_row_bytes(GGMLType::Q6_K, HC_LOW_RANK);
+                gpu::launch_matmul_q8_1_xmx_f16<GGMLType::Q6_K>(
+                    q_compute, w_up, up_rb, HC_LOW_RANK, HC_DIM, lo_silu_q8, gate_f16, HC_DIM, n_tokens);
+            }
             gpu::launch_hc_stream_mix_f16(q_compute, xn_f16, gate_f16, d_mixed_out, n_tokens, d_hc_mixed_q8);
             return;
         }
@@ -5494,6 +5513,17 @@ struct Qwen4GpuEngine::Impl {
     void mm_q8_soa_batch(const uint8_t * w, int32_t n_in, int32_t n_out,
                          const gpu::BlockQ8_1 * x_q8, float * y, int32_t y_stride,
                          int32_t n_tokens, bool verify_pair = false) {
+        if (!verify_pair && mkl_dense_on() && d_mkl_w_bf16 && n_tokens >= 256 &&
+            static_cast<size_t>(n_in) * static_cast<size_t>(n_out) <= 12288ull * 2048ull) {
+            if (q8_soa_on) {
+                gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, true>(
+                    q_compute, w, n_in, n_out, x_q8, y, y_stride, n_tokens, d_mkl_w_bf16, d_mkl_a_bf16);
+            } else {
+                gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, false>(
+                    q_compute, w, n_in, n_out, x_q8, y, y_stride, n_tokens, d_mkl_w_bf16, d_mkl_a_bf16);
+            }
+            return;
+        }
         if (!q8_soa_on) {
             gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(q_compute, w, n_in, n_out, x_q8, y, y_stride, n_tokens, verify_pair);
             return;
@@ -6428,13 +6458,23 @@ struct Qwen4GpuEngine::Impl {
             n_tokens, N_EXPERTS + 1, d_shexp_gate_logit);
         sycl::event ev_router = q_compute.ext_oneapi_submit_barrier();
 
-        gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
-            q_compute, dl.ffn_gate_shexp, D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_gate, D_FF_SHEXP, n_tokens);
-        gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
-            q_compute, dl.ffn_up_shexp,   D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_up,   D_FF_SHEXP, n_tokens);
-        gpu::launch_swiglu_quantize_q8_1_batch(q_compute, d_pf_shexp_gate, d_pf_shexp_up, d_pf_shexp_hidden_q8, D_FF_SHEXP, n_tokens);
-        gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
-            q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, n_tokens);
+        if (mkl_dense_on() && d_mkl_w_bf16 && n_tokens >= 256) {
+            gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, false>(
+                q_compute, dl.ffn_gate_shexp, D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_gate, D_FF_SHEXP, n_tokens, d_mkl_w_bf16, d_mkl_a_bf16);
+            gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, false>(
+                q_compute, dl.ffn_up_shexp,   D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_up,   D_FF_SHEXP, n_tokens, d_mkl_w_bf16, d_mkl_a_bf16);
+            gpu::launch_swiglu_quantize_q8_1_batch(q_compute, d_pf_shexp_gate, d_pf_shexp_up, d_pf_shexp_hidden_q8, D_FF_SHEXP, n_tokens);
+            gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, false>(
+                q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, n_tokens, d_mkl_w_bf16, d_mkl_a_bf16);
+        } else {
+            gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
+                q_compute, dl.ffn_gate_shexp, D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_gate, D_FF_SHEXP, n_tokens);
+            gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
+                q_compute, dl.ffn_up_shexp,   D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_up,   D_FF_SHEXP, n_tokens);
+            gpu::launch_swiglu_quantize_q8_1_batch(q_compute, d_pf_shexp_gate, d_pf_shexp_up, d_pf_shexp_hidden_q8, D_FF_SHEXP, n_tokens);
+            gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
+                q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, n_tokens);
+        }
         gpu::launch_shexp_gate_scale(q_compute, d_shexp_gate_logit, d_pf_shexp_out, d_block_out, n_tokens);
         sycl::event ev_shexp_flush = q_compute.ext_oneapi_submit_barrier();
         (void)ev_shexp_flush.get_info<sycl::info::event::command_execution_status>();
@@ -6951,6 +6991,8 @@ struct Qwen4GpuEngine::Impl {
         const size_t p_hc_mq8    = push_p(static_cast<size_t>(SUB_CHUNK) * (D_MODEL / 32) * sizeof(gpu::BlockQ8_1));
         const size_t p_hc_inject = push_p(static_cast<size_t>(SUB_CHUNK) * HC_MULT * sizeof(float));
         const size_t p_block_out = push_p(static_cast<size_t>(SUB_CHUNK) * D_MODEL * sizeof(float));
+        const size_t p_mkl_w     = mkl_dense_on() ? push_p(static_cast<size_t>(SSM_QKV_GATE_ROWS) * D_MODEL * sizeof(uint16_t)) : 0;
+        const size_t p_mkl_a     = mkl_dense_on() ? push_p(static_cast<size_t>(SUB_CHUNK) * HC_DIM * sizeof(uint16_t)) : 0;
         const size_t p_union     = push_p(uoff_sub.total_bytes);
         const size_t need_contig = (poff + EXP_TOTAL_BYTES - 1) / EXP_TOTAL_BYTES;
         constexpr size_t STAGE_SLOTS = 2 * static_cast<size_t>(N_EXPERTS); // 512 double-buffered whole-layer slots
@@ -7016,6 +7058,8 @@ struct Qwen4GpuEngine::Impl {
         d_hc_mixed_q8 = reinterpret_cast<gpu::BlockQ8_1 *>(contig_base + p_hc_mq8);
         d_hc_inject   = reinterpret_cast<float *>(contig_base + p_hc_inject);
         d_block_out   = reinterpret_cast<float *>(contig_base + p_block_out);
+        d_mkl_w_bf16  = mkl_dense_on() ? reinterpret_cast<uint16_t *>(contig_base + p_mkl_w) : nullptr;
+        d_mkl_a_bf16  = mkl_dense_on() ? reinterpret_cast<uint16_t *>(contig_base + p_mkl_a) : nullptr;
         bind_union(contig_base + p_union, uoff_sub);
 
         std::thread prefetcher;
@@ -7033,6 +7077,8 @@ struct Qwen4GpuEngine::Impl {
                 self.d_hc_mixed_q8 = self.d_hc_mixed_q8_dec;
                 self.d_hc_inject   = self.d_hc_inject_dec;
                 self.d_block_out   = self.d_block_out_dec;
+                self.d_mkl_w_bf16  = nullptr;
+                self.d_mkl_a_bf16  = nullptr;
                 self.bind_union(self.d_decode_union_base, self.decode_uoff);
                 // Restore in exact LIFO-by-group order (stage1, stage0, then contig ascending)
                 // so the contiguous chunk_2 tail remains strictly ascending for subsequent super-chunks.
@@ -7200,8 +7246,13 @@ struct Qwen4GpuEngine::Impl {
                 if (is_recr_layer(il)) {
                     const int32_t ri = recr_layer_index(il);
                     prof_sync(st.prof_pf_gdn_proj_ms, [&]() {
-                        gpu::launch_matmul_q8_1_batch<GGMLType::Q5_K>(
-                            q_compute, dl.attn_qkv_gate, D_MODEL, SSM_QKV_GATE_ROWS, d_hc_mixed_q8, d_gdn_qkvz, SSM_QKV_GATE_ROWS, cnt, false);
+                        if (mkl_dense_on() && d_mkl_w_bf16 && cnt >= 256) {
+                            gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q5_K, false>(
+                                q_compute, dl.attn_qkv_gate, D_MODEL, SSM_QKV_GATE_ROWS, d_hc_mixed_q8, d_gdn_qkvz, SSM_QKV_GATE_ROWS, cnt, d_mkl_w_bf16, d_mkl_a_bf16);
+                        } else {
+                            gpu::launch_matmul_q8_1_batch<GGMLType::Q5_K>(
+                                q_compute, dl.attn_qkv_gate, D_MODEL, SSM_QKV_GATE_ROWS, d_hc_mixed_q8, d_gdn_qkvz, SSM_QKV_GATE_ROWS, cnt, false);
+                        }
                         gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
                             q_compute, dl.ssm_beta_alpha, D_MODEL, 2 * SSM_DT_RANK, d_hc_mixed_q8, d_gdn_ba, 2 * SSM_DT_RANK, cnt, false);
                     });
