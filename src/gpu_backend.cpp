@@ -6048,36 +6048,61 @@ struct Qwen4GpuEngine::Impl {
                 kv = with_hcache(kv, qi);
             }
             constexpr size_t QROW = static_cast<size_t>(N_Q_HEADS) * HEAD_DIM;
+            static const bool qp = (std::getenv("QWEN4_QSA_PROF") != nullptr);
+            static double qp_t[5] = {};
+            auto qp_step = [&](int k, auto fn) {
+                if (!qp) { fn(); return; }
+                const auto t0 = std::chrono::steady_clock::now();
+                fn();
+                q_compute.wait_and_throw();
+                qp_t[k] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            };
+            if (qp) q_compute.wait_and_throw();
             for (int32_t c0 = 0; c0 < n_tokens; c0 += idx_score_chunk) {
                 const int32_t cnt = std::min(idx_score_chunk, n_tokens - c0);
                 const int32_t max_nv = (start_pos + c0 + cnt) / IDX_KPOOL;
                 if (max_nv > IDX_TOP_BLOCKS) {
                     static const bool no_idx_xmx = std::getenv("QWEN4_NO_IDX_XMX") != nullptr;
-                    if (!no_idx_xmx && cnt >= 16 && max_nv >= 2048 && !gpu::xmx_disabled()) {
-                        gpu::launch_qsa_indexer_score_xmx(
-                            q_compute, d_idx_q + static_cast<size_t>(c0) * IDX_HEADS * IDX_DIM,
-                            d_qsa_pooled_k[qi], d_idx_scores, cnt, max_nv);
-                    } else {
-                        gpu::launch_qsa_indexer_score(
-                            q_compute, d_idx_q + static_cast<size_t>(c0) * IDX_HEADS * IDX_DIM,
-                            d_qsa_pooled_k[qi], d_idx_scores, cnt, max_nv);
-                    }
+                    qp_step(0, [&]{
+                        if (!no_idx_xmx && cnt >= 16 && max_nv >= 2048 && !gpu::xmx_disabled()) {
+                            gpu::launch_qsa_indexer_score_xmx(
+                                q_compute, d_idx_q + static_cast<size_t>(c0) * IDX_HEADS * IDX_DIM,
+                                d_qsa_pooled_k[qi], d_idx_scores, cnt, max_nv);
+                        } else {
+                            gpu::launch_qsa_indexer_score(
+                                q_compute, d_idx_q + static_cast<size_t>(c0) * IDX_HEADS * IDX_DIM,
+                                d_qsa_pooled_k[qi], d_idx_scores, cnt, max_nv);
+                        }
+                    });
                 }
-                gpu::launch_qsa_select_blocks_radix<1>(
-                    q_compute, d_idx_scores, max_nv, d_pf_sel_blocks, d_pf_sel_pos, d_pf_sel_n,
-                    start_pos + c0, nullptr, cnt);
+                qp_step(1, [&]{
+                    gpu::launch_qsa_select_blocks_radix<1>(
+                        q_compute, d_idx_scores, max_nv, d_pf_sel_blocks, d_pf_sel_pos, d_pf_sel_n,
+                        start_pos + c0, nullptr, cnt);
+                });
                 if (kv.cache_blocks > 0) {
-                    gpu::launch_qsa_host_cache_fill_pf(
-                        q_compute, d_pf_sel_blocks, cnt, start_pos + c0, kv,
-                        d_qsa_hc_k[qi], d_qsa_hc_v[qi], d_qsa_hc_tags[qi]);
+                    qp_step(2, [&]{
+                        gpu::launch_qsa_host_cache_fill_pf(
+                            q_compute, d_pf_sel_blocks, cnt, start_pos + c0, kv,
+                            d_qsa_hc_k[qi], d_qsa_hc_v[qi], d_qsa_hc_tags[qi]);
+                    });
                 }
-                gpu::launch_qsa_attn_sel_v3<0, PF_ATTN_SPLITS, gpu::QSA_SPARSE_TILE>(
-                    q_compute, d_qsa_q + static_cast<size_t>(c0) * QROW, nullptr, kv,
-                    d_pf_sel_pos, d_pf_sel_n, d_pf_part_o, d_pf_part_ml, cnt);
-                gpu::launch_qsa_attn_merge_v2<0, PF_ATTN_SPLITS>(
-                    q_compute, d_pf_part_o, d_pf_part_ml, d_qsa_gate + static_cast<size_t>(c0) * QROW, nullptr,
-                    d_qsa_kqv_out + static_cast<size_t>(c0) * QROW,
-                    d_qsa_kqv_q8 + static_cast<size_t>(c0) * (QROW / 32), cnt);
+                qp_step(3, [&]{
+                    gpu::launch_qsa_attn_sel_v3<0, PF_ATTN_SPLITS, gpu::QSA_SPARSE_TILE>(
+                        q_compute, d_qsa_q + static_cast<size_t>(c0) * QROW, nullptr, kv,
+                        d_pf_sel_pos, d_pf_sel_n, d_pf_part_o, d_pf_part_ml, cnt);
+                });
+                qp_step(4, [&]{
+                    gpu::launch_qsa_attn_merge_v2<0, PF_ATTN_SPLITS>(
+                        q_compute, d_pf_part_o, d_pf_part_ml, d_qsa_gate + static_cast<size_t>(c0) * QROW, nullptr,
+                        d_qsa_kqv_out + static_cast<size_t>(c0) * QROW,
+                        d_qsa_kqv_q8 + static_cast<size_t>(c0) * (QROW / 32), cnt);
+                });
+            }
+            if (qp && qi == N_QSA_LAYERS - 1) {
+                std::fprintf(stderr, "QSA-PROF (10L ms): indexer=%.1f radix=%.1f hcache=%.1f attn_v3=%.1f merge=%.1f\n",
+                             qp_t[0], qp_t[1], qp_t[2], qp_t[3], qp_t[4]);
+                for (int k = 0; k < 5; ++k) qp_t[k] = 0.0;
             }
             if (prof_pf) {
                 q_compute.wait_and_throw();

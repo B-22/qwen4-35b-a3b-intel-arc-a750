@@ -306,3 +306,28 @@ experiments:
       decode_256_median_tok_s: "81.05 -> 81.82 (+0.95%, 3-run [81.83, 81.53, 81.82])"
       prefill_16k_tok_s: "1642.78 -> 1642.19 (GPU-bound, neutral)"
     doc: experiments/compiler/2026-12-11-toolchain-status.md
+
+  - id: NEG-008
+    date: "2026-12-11"
+    category: kernels
+    title: "FP32 SIMT Tile-Union QSA 稀疏预填注意力 (R=2/4, 8 KB SLM, 0 spill)"
+    evidence_level: end_to_end
+    status: rejected_reverted
+    metrics:
+      adj_jaccard_16k_cpp: "60.26% (R=2 U=647.3 / 1.264x, R=4 U=808.8 / 1.580x)"
+      qsa_cpu_ms: "2511.3 -> 2919.6 (R=2, +408 ms) / 3073.3 (R=4, +562 ms)"
+      prefill_16k_tok_s: "1635.06 -> 1569.30 (R=2) / 1544.43 (R=4)"
+    root_cause: "A750 16 MB L2 已自动去重并发相邻 token 共享 KV；真实 16K 代码 Jaccard 仅 60.3% 导致 R=2/4 并集膨胀 1.264x/1.580x，纯 FP32 SIMT 核无法像 Tensor Core MMA 那样倍增算力，反因额外 barrier 与未选中 subgroup 空转严格按并集膨胀率退化。"
+    retest_condition: "仅当配合低 SLM (<=16 KB) 的 XMX DPAS 矩阵核（如 R=2 使 M=16 喂入 ESIMD BF16/FP16 DPAS）抵消 1.264x 并集膨胀时重测；归档代码见 experiments/kernels/qsa_union_gpu_archived.hpp。"
+    doc: experiments/kernels/2026-12-11-qsa-tile-union-analysis.md
+
+  - id: EXP-004
+    date: "2026-12-11"
+    category: runtime
+    title: "A750 专用 Model Packer (.a750pack v1) 可行性评估与格式设计"
+    evidence_level: hardware_capability
+    status: verified_wip
+    metrics:
+      dense_soa_q5k_est: "-0.4~0.6 ms/step decode (0 extra RAM)"
+      dual_expert_copy_ram: "39 GB > 31 GiB RAM (rejected; must keep single shared RAM expert layout)"
+    doc: experiments/runtime/2026-12-11-model-packer-feasibility.md

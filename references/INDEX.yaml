@@ -1,0 +1,168 @@
+schema_version: 1
+updated: "2026-12-11"
+description: >
+  Upstream open-source reference registry for the Intel Arc A750 (DG2 acm-g10, Xe-HPG, 8 GB VRAM)
+  Qwen4-35B-A3B SYCL inference engine. Tracks exact upstream paths, licenses, hardware applicability,
+  and adopted/candidate techniques so agents reuse proven implementations instead of reinventing kernels.
+
+references:
+  - id: REF-VLLM-55394
+    group: inference
+    name: "vLLM Tile-Union QSA Sparse Prefill"
+    repo: "https://github.com/vllm-project/vllm/issues/55394"
+    license: "Apache-2.0"
+    target_arch: "CUDA (GB10 sm_121) -> algorithm portable to Xe-HPG SYCL"
+    key_paths:
+      - "vllm/models/qwen4_exp/nvidia/ops/qsa.py"
+    engine_mapping: "src/qsa_union_gpu.hpp (launch_qsa_union_build + launch_qsa_attn_union_v1)"
+    status: "tested_simt_reverted_need_xmx"
+    notes: "Shares KV gather across R=2..4 adjacent queries via block union + per-query membership mask; 87-94% adjacent Jaccard overlap on Qwen4; preserves exact per-query attention scope."
+
+  - id: REF-FLASHINFER-MSA
+    group: inference
+    name: "FlashInfer Union-Tile Sparse Attention (SM12x CuTe DSL)"
+    repo: "https://github.com/flashinfer-ai/flashinfer"
+    license: "Apache-2.0"
+    target_arch: "CUDA SM120/SM121 -> algorithm portable"
+    key_paths:
+      - "flashinfer/msa_ops/cute_dsl/sparse_prefill_sm12x.py"
+      - "docs/api/attention.rst"
+    engine_mapping: "src/qsa_union_gpu.hpp"
+    status: "referenced"
+    notes: "On-device union metadata builder, per-query independent masking, shared KV load, single-pass online softmax, and QToken-KvBlock-Sparse-Attention (4-token blocks matching IDX_KPOOL=4)."
+
+  - id: REF-VLLM-XPU
+    group: intel
+    name: "vLLM XPU Kernels (SYCL/DPC++ & oneDNN)"
+    repo: "https://github.com/vllm-project/vllm-xpu-kernels"
+    license: "Apache-2.0"
+    target_arch: "Intel XPU (Xe-HPG / Xe2; verify Xe2-only intrinsics on DG2)"
+    key_paths:
+      - "csrc/hisparse.cpp"
+      - "csrc/ngram_embedding_kernels.cpp"
+      - "csrc/moe/"
+      - "csrc/attention/"
+      - "csrc/fused_qknorm_rope.cpp"
+      - "csrc/quant_asm_entry.cpp"
+    engine_mapping: "src/qsa_union_gpu.hpp (SLM open-addressing hash union), src/qsa_sparse_gpu.hpp, src/moe_esimd_bf16.hpp"
+    status: "referenced"
+    notes: "Contains SYCL HiSparse SLM hash-table union, MoE align/sum/gather, GDN attention, and quantized GEMM dispatch."
+
+  - id: REF-LLAMACPP-SYCL
+    group: intel
+    name: "llama.cpp SYCL Backend (ggml-sycl)"
+    repo: "https://github.com/ggml-org/llama.cpp"
+    license: "MIT"
+    target_arch: "Intel Arc A-series (Xe-HPG, NW=8, MR=16, 256 GRF) & Xe2 (NW=16, MR=32)"
+    key_paths:
+      - "ggml/src/ggml-sycl/fused-gemm-esimd.cpp"
+      - "ggml/src/ggml-sycl/fattn-sparse.cpp"
+      - "ggml/src/ggml-sycl/fattn-dpas.cpp"
+      - "ggml/src/ggml-sycl/gated_delta_net.cpp"
+      - "ggml/src/ggml-sycl/dsv4-hc.cpp"
+      - "ggml/src/ggml-sycl/lightning-indexer.cpp"
+    engine_mapping: "src/moe_esimd_bf16.hpp (in-register ESIMD dequant -> DPAS reference), src/gpu_kernels.hpp"
+    status: "referenced"
+    notes: "fused-gemm-esimd.cpp explicitly supports grouped_gemm_xehpg (Arc A, NW=8, MR=16) with in-register dequantization directly to DPAS operand A without SLM staging."
+
+  - id: REF-STRATA
+    group: inference
+    name: "Strata (.strata v1.0 Model Packer & Heterogeneous Engine)"
+    repo: "https://github.com/Niko1221/Strata"
+    license: "MIT"
+    target_arch: "CUDA primary (SYCL backend partial)"
+    key_paths:
+      - "tools/squant/strata_format.py"
+      - "tools/squant/pack_engram_vision.py"
+      - "tools/squant/codecs.py"
+      - "tools/squant/pipeline.py"
+      - "docs/QSAROWS.md"
+    engine_mapping: "src/gpu_backend.cpp (Pool 3 borrow, Layer-Major, QSAROWS), experiments/runtime/2026-12-11-model-packer-feasibility.md"
+    status: "adopted_partial"
+    notes: "Native .strata v1.0 container: 4 KiB-aligned GPU Trunk Arena, 64 MiB Hot-Engram Seed Cache, Rank-Ordered 4 KiB-aligned Expert Body Arena, Golden Self-Check Vectors."
+
+  - id: REF-ONEDNN
+    group: intel
+    name: "oneDNN (UXL Foundation) + nGEN JIT"
+    repo: "https://github.com/uxlfoundation/oneDNN"
+    license: "Apache-2.0"
+    target_arch: "Intel Xe-HPG (DG2 acm-g10) native JIT"
+    key_paths:
+      - "src/gpu/intel/jit/ngen/"
+      - "src/gpu/intel/jit/gemm/"
+    engine_mapping: "Candidate native ISA generator for W4A8 DPAS Q4_K / IQ4_XS"
+    status: "candidate"
+    notes: "Reference for direct Xe-HPG binary emission loaded via Level Zero zeModuleCreate."
+
+  - id: REF-OPENVINO
+    group: intel
+    name: "OpenVINO & NNCF"
+    repo: "https://github.com/openvinotoolkit/openvino"
+    license: "Apache-2.0"
+    target_arch: "Intel Xe-HPG (DG2) OpenCL/SYCL/oneDNN"
+    key_paths:
+      - "src/plugins/intel_gpu/src/kernel_selector/cl_kernels/"
+    engine_mapping: "INT4/W4A8 weight-only GEMM & offline model pre-packing reference"
+    status: "candidate"
+    notes: "Mature Intel GPU INT4 weight-only GEMM kernels and offline graph/weight pre-compilation."
+
+  - id: REF-FLUTE
+    group: quantization
+    name: "FLUTE (Fast Lookup Table Engine for Non-Uniform Quantization)"
+    repo: "https://github.com/HanGuo97/flute"
+    license: "Apache-2.0"
+    target_arch: "CUDA -> offline LUT weight repacking algorithm portable to Xe-HPG"
+    key_paths:
+      - "flute/csrc/"
+    engine_mapping: "Candidate offline IQ4_XS nibble/scale repacking for Model Packer"
+    status: "candidate"
+    notes: "Offline weight reordering + vectorized LUT dequantization tailored for non-uniform 4-bit codebooks like IQ4_XS."
+
+  - id: REF-MARLIN-BITBLAS
+    group: quantization
+    name: "Marlin & BitBLAS (Hardware-Aware Offline Weight Repacking)"
+    repo: "https://github.com/IST-DASLab/marlin"
+    license: "Apache-2.0 / MIT"
+    target_arch: "CUDA -> offline VNNI/DPAS tile-interleaved layout concept portable"
+    key_paths:
+      - "marlin/marlin_cuda_kernel.cu"
+      - "https://github.com/microsoft/BitBLAS"
+    engine_mapping: "Model Packer offline Q4_K / Q5_K DPAS-native tile packing"
+    status: "candidate"
+    notes: "Pre-shuffles 4-bit weights offline to match hardware MMA/DPAS register fragments so decode/prefill loads avoid bit-scatter."
+
+  - id: REF-KTRANSFORMERS
+    group: inference
+    name: "KTransformers (KT-Kernel AVX-512 / AMD Zen4 CPU MoE)"
+    repo: "https://github.com/kvcache-ai/ktransformers"
+    license: "Apache-2.0"
+    target_arch: "x86-64 AVX-512 VNNI (Ryzen 5 7500F Zen 4)"
+    key_paths:
+      - "csrc/ktransformers_ext/operators/llamafile/"
+    engine_mapping: "src/cpu_ops.cpp (CPU cold-expert MoE decode bridge)"
+    status: "candidate"
+    notes: "AVX-512 VNNI + AMX/BLIS offline-repacked CPU MoE kernels for cold expert decode latency reduction."
+
+  - id: REF-FLA
+    group: inference
+    name: "Flash Linear Attention (Gated DeltaNet)"
+    repo: "https://github.com/fla-org/flash-linear-attention"
+    license: "MIT"
+    target_arch: "Triton -> chunkwise WY-representation algorithm portable to SYCL/ESIMD"
+    key_paths:
+      - "fla/ops/gated_delta_rule/"
+    engine_mapping: "src/gpu_kernels.hpp (launch_deltanet_recurrent_fused, 1126 ms on 16K)"
+    status: "candidate"
+    notes: "Chunkwise parallel WY-representation turns sequential GDN recurrence into matrix-multiply blocks suitable for XMX."
+
+  - id: REF-TRITON-XPU
+    group: intel
+    name: "Intel XPU Backend for Triton"
+    repo: "https://github.com/intel/intel-xpu-backend-for-triton"
+    license: "MIT"
+    target_arch: "Intel XPU (verify DG2 acm-g10 support per op)"
+    key_paths:
+      - "third_party/intel/"
+    engine_mapping: "Automated kernel autotuning candidate"
+    status: "candidate"
+    notes: "Enables automated tile/SLM/GRF autotuning once DG2 compatibility is verified."

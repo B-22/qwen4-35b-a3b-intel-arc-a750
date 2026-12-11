@@ -8,7 +8,7 @@
 
 任何新优化或假设在写代码前，**必须按顺序完成以下 3 步**：
 
-1. **检索历史实验总索引**：先读 `experiments/INDEX.yaml` 与 `experiments/results/baselines.yaml`，确认目标方向是否已有 `HW-*`、`PROD-*`、`WIP-*`、`EXP-*` 或 `NEG-*` 记录。
+1. **检索历史实验与上游源码参考库**：先读 `experiments/INDEX.yaml`、`experiments/results/baselines.yaml` 与 `references/INDEX.yaml`（优先复用成熟开源实现，而非从零造轮子），可用 `python3 experiments/tools/validate_index.py --check "<关键词>"` 快速检重，确认目标方向是否已有 `HW-*`、`PROD-*`、`WIP-*`、`EXP-*` 或 `NEG-*` 记录。
 2. **核查新增技术变量**：
    - 若命中 `NEG-*`（已证伪/回退），**除非明确满足其 `retest_condition` 或引入了全新的硬件/算法/编译器变量**，否则禁止重复实现。
    - 若命中 `HW-*`（已验证硬件能力，如 `W4A8`/`W4A4` DPAS、Level Zero VMM、GDDR6 422.9 GB/s），直接复用结论，不要重复写探针验证硬件是否支持。

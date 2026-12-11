@@ -5,6 +5,7 @@
 ## 目录结构
 
 - `INDEX.yaml`：**唯一结构化实验总索引**（所有新实验必须先查后做、做完必登）
+- `../references/INDEX.yaml`：**上游开源源码参考索引**（vLLM / FlashInfer / llama.cpp SYCL / Strata / oneDNN / FLUTE / Marlin / KTransformers / FLA 等）
 - `hardware/`：硬件物理能力与独立微基准（源码 + 实测报告）
 - `kernels/`：算子级 A/B 实测、已证伪/回退算子台账、WIP 算子分支记录
 - `compiler/`：工具链（SYCL / IGC / LTO / PGO / BOLT / nGEN）现状与编译优化实验
