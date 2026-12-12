@@ -60,3 +60,16 @@ exact_4k_dec12:
   warm_layer_major_prefill_tok_s: 1305.18
   combined_prefill_tok_s: [1308.51, 1303.30]
   combined_decode_tok_s: [69.49, 69.74]
+
+exact_dec12_256:
+  seed: agent_seed_tokens_7cb5fbe61e19
+  max_ctx: 131072
+  n_batch: 24576
+  n_predict: 256
+  vram_slots: 2939
+  ctrl16: {prefill_tok_s: 1735.25, decode_tok_s: 71.86}
+  ctrl16b: {prefill_tok_s: 1715.64, decode_tok_s: 71.22}
+  final4: {prefill_tok_s: 1165.56, decode_tok_s: 74.3}
+  final16: {prefill_tok_s: 1778.02, decode_tok_s: 72.65}
+  final16b: {prefill_tok_s: 1785.48, decode_tok_s: 72.94}
+  final32: {prefill_tok_s: 1811.1, decode_tok_s: 71.53}

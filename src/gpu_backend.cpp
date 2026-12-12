@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <filesystem>
 #include <immintrin.h>
 #include <map>
@@ -1427,13 +1428,18 @@ struct Qwen4GpuEngine::Impl {
             static_assert(PKG_BYTES == QSA_PKG_BYTES && D_FF_SHEXP == D_FF_EXP);
 
             q_compute.memcpy(d_emb, h_v_emb_pin, static_cast<size_t>(2) * D_MODEL * sizeof(float));
-            q_compute.memcpy(d_ple_emb, h_v_ple_pin, static_cast<size_t>(2) * PLE_EMB_DIM * sizeof(float));
+            if (!late_ple_copy())
+                q_compute.memcpy(d_ple_emb, h_v_ple_pin, static_cast<size_t>(2) * PLE_EMB_DIM * sizeof(float));
             q_compute.memcpy(d_v_pos, h_v_pos_p, 2 * sizeof(int32_t));
             q_compute.memcpy(d_v_ring, h_v_ring_p, 2 * sizeof(int32_t));
             gpu::launch_expand_emb_to_hc(q_compute, d_emb, d_res_hc, NT);
             for (int32_t il = 0; il < N_LAYERS; ++il) {
                 const auto & dl = d_layers[il];
                 if (il == PLE_LAYER) {
+                    // Layer zero already waits for the host expert results. Its
+                    // release also publishes both PLE rows, with no extra spin.
+                    if (late_ple_copy())
+                        gpu::hcdec::launch_ple_wait_copy_t2(q_compute, d_ple_emb, h_v_ple_pin, nullptr, 0);
                     bf16_t2(dl.ple_key,   PLE_EMB_DIM, HC_DIM,  d_ple_emb, d_ple_key);
                     bf16_t2(dl.ple_value, PLE_EMB_DIM, D_MODEL, d_ple_emb, d_ple_val);
                     ple_rmsnorm(d_ple_key, dl.ple_norm_key,   d_ple_key, NT * HC_MULT, HC_MULT, D_MODEL);
@@ -1753,6 +1759,12 @@ struct Qwen4GpuEngine::Impl {
         std::array<float, PLE_EMB_DIM> values{};
     } draft_ple;
 
+    static bool late_ple_copy() {
+        static_assert(PLE_LAYER == 1);
+        static const bool active = !std::getenv("QWEN4_NO_PLE_LATE") && !std::getenv("QWEN4_NO_PLE_OVERLAP");
+        return active;
+    }
+
     void run_verify_step(Qwen4State & host_state, const int32_t * tokens, float * out_logits, ForwardCapture & capture) {
         using clk = std::chrono::steady_clock;
         const auto us = [](clk::time_point a, clk::time_point b) {
@@ -1768,18 +1780,21 @@ struct Qwen4GpuEngine::Impl {
                            weights->token_embd.data + static_cast<size_t>(tokens[t]) * emb_row_bytes,
                            h_v_emb_pin + static_cast<size_t>(t) * D_MODEL, D_MODEL);
         }
-        const auto t_ple0 = clk::now();
-        float * h_ple = host_state.scratch.ple_emb.data();
-        if (draft_ple.token == tokens[0] && draft_ple.history == host_state.ple.prev_tokens) {
-            std::copy_n(draft_ple.values.data(), PLE_EMB_DIM, h_ple);
-            host_state.ple.prev_tokens = first_ple_tokens;
-            ple_hash_and_gather(*weights, host_state.ple, tokens + 1, 1, h_ple + PLE_EMB_DIM);
-        } else {
-            ple_hash_and_gather(*weights, host_state.ple, tokens, 2, h_ple);
-        }
-        draft_ple.token = -1;
-        std::memcpy(h_v_ple_pin, h_ple, static_cast<size_t>(2) * PLE_EMB_DIM * sizeof(float));
-        st.verify_pre_ple_ms += us(t_ple0, clk::now()) * 1e-3;
+        auto gather_ple = [&] {
+            const auto t_ple0 = clk::now();
+            float * h_ple = host_state.scratch.ple_emb.data();
+            if (draft_ple.token == tokens[0] && draft_ple.history == host_state.ple.prev_tokens) {
+                std::copy_n(draft_ple.values.data(), PLE_EMB_DIM, h_ple);
+                host_state.ple.prev_tokens = first_ple_tokens;
+                ple_hash_and_gather(*weights, host_state.ple, tokens + 1, 1, h_ple + PLE_EMB_DIM);
+            } else {
+                ple_hash_and_gather(*weights, host_state.ple, tokens, 2, h_ple);
+            }
+            draft_ple.token = -1;
+            std::memcpy(h_v_ple_pin, h_ple, static_cast<size_t>(2) * PLE_EMB_DIM * sizeof(float));
+            st.verify_pre_ple_ms += us(t_ple0, clk::now()) * 1e-3;
+        };
+        if (!late_ple_copy()) gather_ple();
         h_v_pos_p[0]  = start_pos;
         h_v_pos_p[1]  = start_pos + 1;
         h_v_ring_p[0] = recr_conv_ring_pos[0];
@@ -1897,6 +1912,19 @@ struct Qwen4GpuEngine::Impl {
         bool failed = false;
         int32_t failed_layer = -1;
         const char * failed_what = nullptr;
+        std::exception_ptr gather_error;
+        if (late_ple_copy()) {
+            try {
+                gather_ple();
+                host_publish();
+            } catch (...) {
+                // Drain the submitted graph via its existing failure path.
+                gather_error = std::current_exception();
+                failed = true;
+                failed_what = "PLE gather";
+                failed_layer = 0;
+            }
+        }
         for (int32_t il = 0; il < N_LAYERS; ++il) {
             if (!is_recr_layer(il)) {
                 const auto ta = clk::now();
@@ -1982,6 +2010,7 @@ struct Qwen4GpuEngine::Impl {
         const auto t2 = clk::now();
         if (!failed) st.verify_layer_us[N_LAYERS] += us(t_vmark, t2);
         ev.wait_and_throw();
+        if (gather_error) std::rethrow_exception(gather_error);
         const auto t3 = clk::now();
         if (failed || promo_copy_failed()) {
             std::fflush(stdout);
@@ -7239,8 +7268,9 @@ struct Qwen4GpuEngine::Impl {
     }
 
     // A single full sub-chunk also benefits from the layer-major kernels.
+    static constexpr int32_t LM_CHUNK = 4096;
     static bool layer_major_size(int32_t count) {
-        static const int32_t first = std::getenv("QWEN4_NO_4K_LAYER_MAJOR") ? 4097 : 4096;
+        static const int32_t first = std::getenv("QWEN4_NO_4K_LAYER_MAJOR") ? LM_CHUNK + 1 : LM_CHUNK;
         return count >= first && count <= 24576;
     }
 
@@ -7251,7 +7281,7 @@ struct Qwen4GpuEngine::Impl {
             float * out_logits,
             ForwardCapture & capture) {
         static const bool lm_disabled = (std::getenv("QWEN4_NO_LAYER_MAJOR") != nullptr);
-        constexpr int32_t SUB_CHUNK = 4096;
+        constexpr int32_t SUB_CHUNK = LM_CHUNK;
         if (lm_disabled || !pf_borrow_on || !layer_major_size(n_tokens)) return false;
 
         const UnionOffsets uoff_sub = compute_union_for(SUB_CHUNK, false);
@@ -7461,6 +7491,16 @@ struct Qwen4GpuEngine::Impl {
 
         if (bridge_on) pool->suspend();
 
+        // No layer reads PLE before layer 1. The future joins before reading
+        // scratch and on exceptional exit, before any state can be recycled.
+        static const bool pipeline_ple = !std::getenv("QWEN4_NO_PF_PIPELINE");
+        float * h_ple = host_state.scratch.ple_emb.data();
+        std::future<void> gather;
+        if (pipeline_ple) {
+            gather = std::async(std::launch::async, [this, &host_state, tokens, n_tokens, h_ple] {
+                ple_hash_and_gather(*weights, host_state.ple, tokens, n_tokens, h_ple);
+            });
+        }
         // Step 1: Embedding + PLE hash/gather once for entire super-chunk
         const auto te0 = std::chrono::steady_clock::now();
         const size_t emb_row_bytes = (static_cast<size_t>(D_MODEL) / 256) * sizeof(BlockQ5_K);
@@ -7480,8 +7520,7 @@ struct Qwen4GpuEngine::Impl {
             gpu::launch_expand_emb_to_hc(q_compute, d_emb, d_res_super + static_cast<size_t>(c0) * HC_DIM, cnt);
             q_compute.wait_and_throw();
         }
-        float * h_ple = host_state.scratch.ple_emb.data();
-        ple_hash_and_gather(*weights, host_state.ple, tokens, n_tokens, h_ple);
+        if (!pipeline_ple) ple_hash_and_gather(*weights, host_state.ple, tokens, n_tokens, h_ple);
         if (prof_pf) {
             st.prof_pf_emb_ple_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
         }
@@ -7556,13 +7595,17 @@ struct Qwen4GpuEngine::Impl {
 
                 if (il == PLE_LAYER) {
                     prof_sync(st.prof_pf_emb_ple_ms, [&]() {
+                        if (gather.valid()) gather.get();
                         const float * h_ple_sub = h_ple + static_cast<size_t>(c0) * PLE_EMB_DIM;
                         for (int32_t p0 = 0; p0 < cnt; p0 += PLE_PF_CHUNK) {
                             const int32_t pcnt = std::min<int32_t>(PLE_PF_CHUNK, cnt - p0);
                             const size_t cbytes = static_cast<size_t>(pcnt) * PLE_EMB_DIM * sizeof(float);
-                            float * h_ple_s = reinterpret_cast<float *>(h_io_stage);
-                            std::memcpy(h_ple_s, h_ple_sub + static_cast<size_t>(p0) * PLE_EMB_DIM, cbytes);
-                            q_compute.memcpy(d_pf_ple_emb, h_ple_s, cbytes).wait_and_throw();
+                            const size_t offset = static_cast<size_t>(p0) * PLE_EMB_DIM;
+                            const bool staged = pipeline_ple && static_cast<size_t>(cnt) * PLE_EMB_DIM * sizeof(float) <= h_io_bytes;
+                            float * h_ple_s = reinterpret_cast<float *>(h_io_stage) + (staged ? offset : 0);
+                            std::memcpy(h_ple_s, h_ple_sub + offset, cbytes);
+                            auto upload = q_compute.memcpy(d_pf_ple_emb, h_ple_s, cbytes);
+                            if (!staged || p0 + pcnt == cnt) upload.wait_and_throw();
                             float * res_slice = d_res_hc + static_cast<size_t>(p0) * HC_DIM;
                             bf16_t1(dl.ple_key,   PLE_EMB_DIM, HC_DIM,  d_pf_ple_emb, PLE_EMB_DIM, d_ple_key, HC_DIM,  pcnt);
                             bf16_t1(dl.ple_value, PLE_EMB_DIM, D_MODEL, d_pf_ple_emb, PLE_EMB_DIM, d_ple_val, D_MODEL, pcnt);

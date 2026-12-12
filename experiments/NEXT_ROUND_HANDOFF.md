@@ -1,8 +1,8 @@
 # A750 Qwen4-35B-A3B 下一轮性能优化交接单
-> 2026-12-12 更新见 INDEX.yaml 的 PROD-016/017。已完成整块 4096 分派、PLE 第一阶段、CPU 冷专家预取和服务修复。下文第二阶段、GDN 与草稿核改写仍属实验方案。
+> 2026-12-12 现行版本见 INDEX.yaml 的 PROD-016 至 PROD-018。已完成 4096 分派、服务修复、CPU 预取、PLE 两阶段重叠、预填流水与 QSA 合并扫描。16K 固定输入生成 256 个 token，两轮预填均值 1781.75，解码 72.80 tok/s。128K 配置有 2939 槽。GDN 分块与 KV 暂存试验见 NEG-013/014。以下为历史计划，复测见 results/runs/20261212-a750-exact-ab.json。
 
 > 生成时间：2026-12-11 17:44（供新会话 / 其他 AI 直接续接，无需重读整个代码库）
-> 当前生产基线：分支 `perf/strata-sycl-opt` @ `c5cba8b`（线上服务 `qwen4-a750.service` 运行中，5/5 质量回归全通过）
+> 12 月 11 日生产基线：分支 `perf/strata-sycl-opt` @ `c5cba8b`（线上服务 `qwen4-a750.service` 运行中，5/5 质量回归全通过）
 > 知识库与防重索引：`experiments/INDEX.yaml`（39 条，0 ERROR；动手前必查，禁止重复 `NEG-001`..`NEG-012`）
 
 ---

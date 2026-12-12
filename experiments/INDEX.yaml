@@ -547,3 +547,46 @@ experiments:
     fallback_env: "QWEN4_NO_LONG_DEFAULT=1, QWEN4_NO_PREFIX_RETAIN=1"
     retest_condition: "变更请求解析、聊天模板或缓存淘汰后复测"
     doc: src/server.cpp
+
+  - id: NEG-013
+    date: "2026-12-12"
+    category: kernels
+    title: "复用 oneMKL 暂存区展开 QSA KV（通用与 ESIMD 两版）"
+    status: rejected_reverted
+    evidence_level: kernel_ab
+    commit_or_branch: perf/strata-sycl-opt
+    root_cause: "32K 双路径首次分歧在第 190 个输出 Token。关掉 KV 暂存后恢复，底层数值差别尚未定位。"
+    metrics:
+      hash_32k: "be9e749954 -> 241769314c"
+    retest_condition: "逐层核对第 1 个变化的 KV 行及 logits，覆盖跨页、缓存命中与混合驻留。"
+    doc: experiments/results/runs/20261212-a750-exact-ab.json
+
+  - id: NEG-014
+    date: "2026-12-12"
+    category: kernels
+    title: "GDN 递归预填 TB=16 并省略循环末尾屏障"
+    status: rejected_reverted
+    evidence_level: kernel_ab
+    commit_or_branch: perf/strata-sycl-opt
+    root_cause: "同开 PLE 延迟拷贝，16K 吞吐无正收益。"
+    metrics:
+      baseline_trial_tok_s: "1838.63 -> 1816.86"
+    retest_condition: "有减少递归依赖、共享内存或寄存器压力的新内核后再试"
+    doc: experiments/results/runs/20261212-a750-exact-ab.json
+
+  - id: PROD-018
+    date: "2026-12-12"
+    category: runtime
+    title: "预填与层零并行读取 PLE，验证复用层零同步，QSA 合并等值与大于计数扫描"
+    status: verified_prod
+    evidence_level: kernel_ab
+    commit_or_branch: perf/strata-sycl-opt
+    root_cause: "首层不使用 PLE，原路径串行等待读盘。每个选择块至多 4096 个键，可用两个 16 位域精确扫描。"
+    fallback_env: "QWEN4_NO_PF_PIPELINE=1, QWEN4_NO_PLE_LATE=1, QWEN4_NO_PACKED_RADIX=1"
+    retest_condition: "更换驱动、模型或修改图同步后重跑同 seed 256 输出并比对 token_sha。"
+    metrics:
+      prefill_decode_4k: "1165.56/74.3"
+      prefill_decode_16k_control: "1735.25/71.86, 1715.64/71.22"
+      prefill_decode_16k: "1778.02/72.65, 1785.48/72.94"
+      prefill_decode_32k: "1811.1/71.53"
+    doc: experiments/results/runs/20261212-a750-exact-ab.json

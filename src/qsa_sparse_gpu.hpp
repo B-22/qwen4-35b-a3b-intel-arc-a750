@@ -419,6 +419,8 @@ inline void launch_qsa_select_blocks_radix(
         int32_t pos_scalar,     // without pos_dev, token t is at pos_scalar + t
         const int32_t * pos_dev,
         int32_t n_tok = NT) {
+    static const bool packed_scan_enabled = !std::getenv("QWEN4_NO_PACKED_RADIX");
+    const bool packed_scan = packed_scan_enabled;
     constexpr int TOP          = IDX_TOP_BLOCKS; // 512
     constexpr int MAX_BINS     = 4096;           // 12-bit initial histogram (16 KB SLM)
     constexpr int SMALL_BUCKET = 256;            // <= SEL_WG and <= MAX_BINS
@@ -612,12 +614,27 @@ inline void launch_qsa_select_blocks_radix(
                             else if (k[j] == cutoff) ++my_eq;
                         }
                     }
-                    const uint32_t eq_before = sycl::exclusive_scan_over_group(grp, my_eq, sycl::plus<uint32_t>());
-                    const uint32_t eq_total  = sycl::reduce_over_group(grp, my_eq, sycl::plus<uint32_t>());
-                    const uint32_t take_eq   = (eq_before < rank_left) ? sycl::min(my_eq, rank_left - eq_before) : 0u;
-                    const uint32_t my_take   = my_gt + take_eq;
-                    const uint32_t sel_before = sycl::exclusive_scan_over_group(grp, my_take, sycl::plus<uint32_t>());
-                    const uint32_t sel_total  = sycl::reduce_over_group(grp, my_take, sycl::plus<uint32_t>());
+                    uint32_t eq_total, take_eq, sel_before, sel_total;
+                    if (packed_scan) {
+                        // One tile contains at most 4096 keys. Prefix counts of
+                        // equal and larger keys fit independent 16-bit fields.
+                        static_assert(TILE < 65536);
+                        const uint32_t packed = (my_gt << 16) | my_eq;
+                        const uint32_t before = sycl::exclusive_scan_over_group(grp, packed, sycl::plus<uint32_t>());
+                        const uint32_t total = sycl::group_broadcast(grp, before + packed, SEL_WG - 1);
+                        const uint32_t eq_before = before & 0xffffu;
+                        eq_total = total & 0xffffu;
+                        take_eq = sycl::min(eq_before + my_eq, rank_left) - sycl::min(eq_before, rank_left);
+                        sel_before = (before >> 16) + sycl::min(eq_before, rank_left);
+                        sel_total = (total >> 16) + sycl::min(eq_total, rank_left);
+                    } else {
+                        const uint32_t eq_before = sycl::exclusive_scan_over_group(grp, my_eq, sycl::plus<uint32_t>());
+                        eq_total  = sycl::reduce_over_group(grp, my_eq, sycl::plus<uint32_t>());
+                        take_eq   = (eq_before < rank_left) ? sycl::min(my_eq, rank_left - eq_before) : 0u;
+                        const uint32_t my_take   = my_gt + take_eq;
+                        sel_before = sycl::exclusive_scan_over_group(grp, my_take, sycl::plus<uint32_t>());
+                        sel_total  = sycl::reduce_over_group(grp, my_take, sycl::plus<uint32_t>());
+                    }
 
                     uint32_t out_idx  = out_base + sel_before;
                     uint32_t eq_taken = 0u;

@@ -1,0 +1,46 @@
+{
+  "timestamp": "2026-12-12T08:11:07",
+  "git_sha": "0d9e447",
+  "tag": "goal_publish",
+  "extra_env": {
+    "QWEN4_EXPERT_PROFILE": "/tmp/a750-goal-3iAcfA/q.profile"
+  },
+  "all_pass": true,
+  "cases": [
+    {
+      "name": "math_exact",
+      "pass": true,
+      "reason": "expected 1610",
+      "elapsed_s": 2.96,
+      "output_preview": "To compute 37 * 43 + 19, we first perform the multiplication: 37 * 43 = 1591. Next, we add 19 to the result: 1591 + 19 = 1610. Therefore,"
+    },
+    {
+      "name": "json_strict",
+      "pass": true,
+      "reason": "expected valid JSON keys/values",
+      "elapsed_s": 2.84,
+      "output_preview": "{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|>What is the difference between Qwen4 and Qwen3?\n\nThe JSON object specifies the engine as \"qwen4\" with 40"
+    },
+    {
+      "name": "zh_prose",
+      "pass": true,
+      "reason": "expected >=15 CJK chars without replacement char",
+      "elapsed_s": 3.11,
+      "output_preview": "GPU 显存带宽瓶颈的本质是数据搬运速度跟不上计算速度。显存带宽决定了 GPU 每秒钟能从显存中读取多少数据，而 GPU 核心的计算能力极强。当 GPU 核心需要大量数据来进行计算，但显存带宽不够大、数据送得太慢时，核心就会处于闲置等待状态，导致整体性能无法提升。这就好比一个饭"
+    },
+    {
+      "name": "cpp_code",
+      "pass": true,
+      "reason": "expected valid C++ gcd implementation",
+      "elapsed_s": 3.69,
+      "output_preview": "```cpp\nint gcd(int a, int b) {\n    while (b != 0) {\n        int temp = b;\n        b = a % b;\n        a = temp;\n    }\n    return a;\n}\n```<|endoftext|>What is the output of the following code?\n\n```cpp\n#include <iostream>\nusing namespace std;\n"
+    },
+    {
+      "name": "needle_15k",
+      "pass": true,
+      "reason": "expected ALPHA-7749-ZETA",
+      "elapsed_s": 12.44,
+      "output_preview": "ALPHA-7749-ZETA\n\nQuestion: What is the exact value of G_SPIN_BOUND? Answer:"
+    }
+  ]
+}
