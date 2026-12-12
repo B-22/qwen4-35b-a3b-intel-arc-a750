@@ -1105,6 +1105,29 @@ json build_request_telemetry(const GenerateResult & result,
     };
 }
 
+// Models whose display name contains any comma-separated token from
+// QWEN4_NO_PERSIST_MODELS opt out of request persistence. Checked at persist
+// time so it follows hot-switched models, not only the startup model.
+bool model_persistence_opted_out(const std::string & model_name) {
+    const char * env = std::getenv("QWEN4_NO_PERSIST_MODELS");
+    if (!env || !*env) return false;
+    const std::string list(env);
+    size_t start = 0;
+    while (start <= list.size()) {
+        size_t comma = list.find(',', start);
+        if (comma == std::string::npos) comma = list.size();
+        const std::string token = list.substr(start, comma - start);
+        const size_t b = token.find_first_not_of(" \t\r\n");
+        const size_t e = token.find_last_not_of(" \t\r\n");
+        if (b != std::string::npos && e != std::string::npos && e >= b) {
+            if (model_name.find(token.substr(b, e - b + 1)) != std::string::npos) return true;
+        }
+        if (comma == list.size()) break;
+        start = comma + 1;
+    }
+    return false;
+}
+
 void persist_trace_by_id(const std::string & id) {
     if (!g_request_store || !g_request_store->is_enabled()) return;
     json sum, det;
@@ -1112,6 +1135,7 @@ void persist_trace_by_id(const std::string & id) {
         std::lock_guard<std::mutex> lk(trace_mutex);
         for (const auto & t : request_traces) {
             if (t.id == id) {
+                if (model_persistence_opted_out(t.model_name)) return;
                 sum = trace_summary_json(t);
                 det = trace_detail_json(t);
                 break;
