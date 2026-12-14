@@ -248,11 +248,21 @@ void MoeWorkerPool::stage1_task(Job & job, uint32_t t) {
     const uint8_t * up_base   = lw.ffn_up_exps.expert_ptr(e, EXP_UP_BYTES);
     const int32_t r0 = c * S1_ROWS;
 
+    int active_rows[BRIDGE_MAX_ROWS];
+    const BlockQ8_K * x_ptrs[BRIDGE_MAX_ROWS];
+    int cnt = 0;
     for (int row = 0; row < job.n_rows; ++row) {
-        if (!(job.g_rows[g] & (1u << row))) continue;
+        if (job.g_rows[g] & (1u << row)) {
+            active_rows[cnt] = row;
+            x_ptrs[cnt] = job.xq[row];
+            ++cnt;
+        }
+    }
+    if (cnt == 1) {
+        const int row = active_rows[0];
         float * gd = job.gu[g][row][0] + r0;
         float * ud = job.gu[g][row][1] + r0;
-        const BlockQ8_K * xq = job.xq[row];
+        const BlockQ8_K * xq = x_ptrs[0];
         for (int32_t i = 0; i < S1_ROWS; ++i) {
             const size_t roff = static_cast<size_t>(r0 + i) * GATE_ROW_BYTES;
             _mm_prefetch(gate_base + roff + S1_ROWS * GATE_ROW_BYTES, _MM_HINT_T0);
@@ -260,7 +270,24 @@ void MoeWorkerPool::stage1_task(Job & job, uint32_t t) {
             gd[i] = vec_dot_iq4_xs_q8_K(gate_base + roff, xq, D_MODEL);
             ud[i] = vec_dot_iq4_xs_q8_K(up_base + roff, xq, D_MODEL);
         }
-        // The task completing the expert's last chunk finishes it for this row.
+    } else if (cnt >= 2) {
+        float gd_tmp[BRIDGE_MAX_ROWS];
+        float ud_tmp[BRIDGE_MAX_ROWS];
+        for (int32_t i = 0; i < S1_ROWS; ++i) {
+            const size_t roff = static_cast<size_t>(r0 + i) * GATE_ROW_BYTES;
+            _mm_prefetch(gate_base + roff + 2 * GATE_ROW_BYTES, _MM_HINT_T0);
+            _mm_prefetch(up_base + roff + 2 * GATE_ROW_BYTES, _MM_HINT_T0);
+            vec_dot_iq4_xs_q8_K_multi(gate_base + roff, x_ptrs, cnt, D_MODEL, gd_tmp);
+            vec_dot_iq4_xs_q8_K_multi(up_base + roff, x_ptrs, cnt, D_MODEL, ud_tmp);
+            for (int p = 0; p < cnt; ++p) {
+                const int row = active_rows[p];
+                job.gu[g][row][0][r0 + i] = gd_tmp[p];
+                job.gu[g][row][1][r0 + i] = ud_tmp[p];
+            }
+        }
+    }
+    for (int p = 0; p < cnt; ++p) {
+        const int row = active_rows[p];
         if (job.chunks_done[g][row].fetch_add(1, std::memory_order_acq_rel) == S1_CHUNKS - 1) {
             float * gb = job.gu[g][row][0];
             float * ub = job.gu[g][row][1];
@@ -284,21 +311,40 @@ void MoeWorkerPool::stage3_task(Job & job, uint32_t j) {
     const Qwen4LayerWeights & lw = *job.lw;
     const int32_t r0 = static_cast<int32_t>(j) * S3_ROWS;
     for (int row = 0; row < job.n_rows; ++row) {
-        float * y = job.out->y[row] + r0;
-        const int32_t ng = job.row_ngrp[row];
-        if (ng == 0) {
-            std::memset(y, 0, S3_ROWS * sizeof(float));
-            continue;
+        std::memset(job.out->y[row] + r0, 0, S3_ROWS * sizeof(float));
+    }
+    int active_rows[BRIDGE_MAX_ROWS];
+    const BlockQ8_K * h_ptrs[BRIDGE_MAX_ROWS];
+    float w_vals[BRIDGE_MAX_ROWS];
+    float dots[BRIDGE_MAX_ROWS];
+    for (int32_t g = 0; g < job.n_groups; ++g) {
+        int cnt = 0;
+        for (int row = 0; row < job.n_rows; ++row) {
+            if (job.g_rows[g] & (1u << row)) {
+                active_rows[cnt] = row;
+                h_ptrs[cnt] = job.hq[g][row];
+                w_vals[cnt] = job.g_w[g][row];
+                ++cnt;
+            }
         }
-        // Same accumulation order as moe_cpu_subset_f32: acc = fmaf(w_k, dot_k, acc) in routing order.
-        for (int32_t k = 0; k < ng; ++k) {
-            const int32_t g = job.row_groups[row][k];
-            const uint8_t * down_base = lw.ffn_down_exps.expert_ptr(job.g_exp[g], EXP_DOWN_BYTES);
-            const BlockQ8_K * h = job.hq[g][row];
-            const float wk = job.g_w[g][row];
+        if (cnt == 0) continue;
+        const uint8_t * down_base = lw.ffn_down_exps.expert_ptr(job.g_exp[g], EXP_DOWN_BYTES);
+        if (cnt == 1) {
+            float * y = job.out->y[active_rows[0]] + r0;
+            const BlockQ8_K * h = h_ptrs[0];
+            const float wk = w_vals[0];
             for (int32_t i = 0; i < S3_ROWS; ++i) {
                 const float d = vec_dot_q4_K_q8_K(down_base + static_cast<size_t>(r0 + i) * DOWN_ROW_BYTES, h, D_FF_EXP);
-                y[i] = (k == 0) ? (wk * d) : std::fmaf(wk, d, y[i]);
+                y[i] = std::fmaf(wk, d, y[i]);
+            }
+        } else {
+            for (int32_t i = 0; i < S3_ROWS; ++i) {
+                _mm_prefetch(down_base + static_cast<size_t>(r0 + i + 2) * DOWN_ROW_BYTES, _MM_HINT_T0);
+                vec_dot_q4_K_q8_K_multi(down_base + static_cast<size_t>(r0 + i) * DOWN_ROW_BYTES, h_ptrs, cnt, D_FF_EXP, dots);
+                for (int p = 0; p < cnt; ++p) {
+                    float * y = job.out->y[active_rows[p]] + r0;
+                    y[i] = std::fmaf(w_vals[p], dots[p], y[i]);
+                }
             }
         }
     }
