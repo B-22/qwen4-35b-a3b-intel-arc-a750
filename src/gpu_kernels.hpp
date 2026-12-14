@@ -2651,17 +2651,35 @@ inline void launch_deltanet_conv_silu_l2norm_t1(
         });
 }
 
-template <bool SaveFirst>
+template <typename StateT>
+inline sycl::float4 load_ssm4(const StateT * row, int idx) {
+    if constexpr (std::is_same_v<StateT, sycl::half>) {
+        return reinterpret_cast<const sycl::half4 *>(row)[idx].template convert<float>();
+    } else {
+        return reinterpret_cast<const sycl::float4 *>(row)[idx];
+    }
+}
+
+template <typename StateT>
+inline void store_ssm4(StateT * row, int idx, sycl::float4 v) {
+    if constexpr (std::is_same_v<StateT, sycl::half>) {
+        reinterpret_cast<sycl::half4 *>(row)[idx] = v.template convert<sycl::half>();
+    } else {
+        reinterpret_cast<sycl::float4 *>(row)[idx] = v;
+    }
+}
+
+template <bool SaveFirst, typename StateT = float>
 inline void launch_deltanet_recurrent_prefill_raw(
         sycl::queue & q,
         const float * conv_out,
         const float * ba,
         const float * dt_bias,
         const float * ssm_a,
-        float * ssm_state,
+        StateT * ssm_state,
         float * attn_out,
         int32_t n_tokens,
-        float * first_ssm) {
+        StateT * first_ssm) {
     constexpr int PRE_WG = 256; // 16 SGs/WG = 16 rows/WG -> 8 WGs/head = 256 WGs, zero spill
     constexpr int TB     = 8;
     const float q_scale  = 1.0f / sycl::sqrt(static_cast<float>(SSM_D_STATE));
@@ -2691,10 +2709,10 @@ inline void launch_deltanet_recurrent_prefill_raw(
                 const float sa   = ssm_a[vh];
 
                 const int32_t j = row_blk * 16 + sg_id;
-                float * S_vh = ssm_state + static_cast<size_t>(vh) * SSM_D_STATE * SSM_D_STATE;
-                sycl::float4 * row4 = reinterpret_cast<sycl::float4 *>(S_vh + j * SSM_D_STATE);
-                sycl::float4 s0 = row4[lid];
-                sycl::float4 s1 = row4[16 + lid];
+                StateT * S_vh = ssm_state + static_cast<size_t>(vh) * SSM_D_STATE * SSM_D_STATE;
+                StateT * row_ptr = S_vh + j * SSM_D_STATE;
+                sycl::float4 s0 = load_ssm4(row_ptr, lid);
+                sycl::float4 s1 = load_ssm4(row_ptr, 16 + lid);
 
                 const int i0 = lid * 4;
                 const int i1 = 64 + lid * 4;
@@ -2748,9 +2766,8 @@ inline void launch_deltanet_recurrent_prefill_raw(
                         if constexpr (SaveFirst) {
                             if (t0 == 0 && dt == 0) {
                                 const size_t off = (static_cast<size_t>(vh) * SSM_D_STATE + j) * SSM_D_STATE;
-                                sycl::float4 * first_row = reinterpret_cast<sycl::float4 *>(first_ssm + off);
-                                first_row[lid] = s0;
-                                first_row[16 + lid] = s1;
+                                store_ssm4(first_ssm + off, lid, s0);
+                                store_ssm4(first_ssm + off, 16 + lid, s1);
                             }
                         }
 
@@ -2772,8 +2789,8 @@ inline void launch_deltanet_recurrent_prefill_raw(
                     sycl::group_barrier(item.get_group());
                 }
 
-                row4[lid]      = s0;
-                row4[16 + lid] = s1;
+                store_ssm4(row_ptr, lid, s0);
+                store_ssm4(row_ptr, 16 + lid, s1);
             });
     });
 }
@@ -2825,6 +2842,7 @@ inline void launch_deltanet_rmsnorm_gate_batch(
         });
 }
 
+template <typename StateT = float>
 inline void launch_deltanet_recurrent_fused(
         sycl::queue & q,
         const float * conv_out,
@@ -2833,11 +2851,11 @@ inline void launch_deltanet_recurrent_fused(
         const float * dt_bias,
         const float * ssm_a,
         const float * ssm_norm,
-        float * ssm_state,
+        StateT * ssm_state,
         float * attn_out,
         int32_t n_tokens,
         BlockQ8_1 * attn_out_q8 = nullptr,
-        float * first_ssm = nullptr) {
+        StateT * first_ssm = nullptr) {
     const float q_scale = 1.0f / sycl::sqrt(static_cast<float>(SSM_D_STATE));
 
     if (n_tokens == 1) {
@@ -2885,12 +2903,12 @@ inline void launch_deltanet_recurrent_fused(
                     const sycl::float4 k1(slm[128 + i1 + 0], slm[128 + i1 + 1], slm[128 + i1 + 2], slm[128 + i1 + 3]);
                     const sycl::float4 dec_v(decay);
 
-                    float * S_vh = ssm_state + static_cast<size_t>(vh) * SSM_D_STATE * SSM_D_STATE;
+                    StateT * S_vh = ssm_state + static_cast<size_t>(vh) * SSM_D_STATE * SSM_D_STATE;
                     for (int r = 0; r < 4; ++r) {
                         const int32_t j = sg_id * 4 + r;
-                        sycl::float4 * row4 = reinterpret_cast<sycl::float4 *>(S_vh + j * SSM_D_STATE);
-                        sycl::float4 s0 = row4[lid] * dec_v;
-                        sycl::float4 s1 = row4[16 + lid] * dec_v;
+                        StateT * row_ptr = S_vh + j * SSM_D_STATE;
+                        sycl::float4 s0 = load_ssm4(row_ptr, lid) * dec_v;
+                        sycl::float4 s1 = load_ssm4(row_ptr, 16 + lid) * dec_v;
 
                         const float dot_sk =
                             sycl::fma(s0.x(), k0.x(), sycl::fma(s0.y(), k0.y(), sycl::fma(s0.z(), k0.z(), sycl::fma(s0.w(), k0.w(),
@@ -2901,8 +2919,8 @@ inline void launch_deltanet_recurrent_fused(
 
                         s0 = sycl::fma(del_v, k0, s0);
                         s1 = sycl::fma(del_v, k1, s1);
-                        row4[lid]      = s0;
-                        row4[16 + lid] = s1;
+                        store_ssm4(row_ptr, lid, s0);
+                        store_ssm4(row_ptr, 16 + lid, s1);
 
                         const float dot_sq =
                             sycl::fma(s0.x(), q0.x(), sycl::fma(s0.y(), q0.y(), sycl::fma(s0.z(), q0.z(), sycl::fma(s0.w(), q0.w(),
@@ -2947,15 +2965,16 @@ inline void launch_deltanet_recurrent_fused(
     }
 
     if (first_ssm) {
-        launch_deltanet_recurrent_prefill_raw<true>(q, conv_out, ba, dt_bias, ssm_a,
-                                                   ssm_state, attn_out, n_tokens, first_ssm);
+        launch_deltanet_recurrent_prefill_raw<true, StateT>(q, conv_out, ba, dt_bias, ssm_a,
+                                                           ssm_state, attn_out, n_tokens, first_ssm);
     } else {
-        launch_deltanet_recurrent_prefill_raw<false>(q, conv_out, ba, dt_bias, ssm_a,
-                                                    ssm_state, attn_out, n_tokens, nullptr);
+        launch_deltanet_recurrent_prefill_raw<false, StateT>(q, conv_out, ba, dt_bias, ssm_a,
+                                                            ssm_state, attn_out, n_tokens, nullptr);
     }
     launch_deltanet_rmsnorm_gate_batch(q, qkvz, ssm_norm, attn_out, n_tokens, attn_out_q8);
 }
 
+template <typename StateT = float>
 inline void launch_deltanet_conv_recurrent_t1(
         sycl::queue & q,
         const float * qkvz,
@@ -2966,7 +2985,7 @@ inline void launch_deltanet_conv_recurrent_t1(
         const float * ssm_norm,
         float * conv_hist_ring4,
         int32_t ring_pos,
-        float * ssm_state,
+        StateT * ssm_state,
         float * attn_out,
         BlockQ8_1 * attn_out_q8 = nullptr,
         const int32_t * ring_pos_dev = nullptr) {
@@ -3050,13 +3069,13 @@ inline void launch_deltanet_conv_recurrent_t1(
                 const sycl::float4 k1(slm[128 + i1 + 0], slm[128 + i1 + 1], slm[128 + i1 + 2], slm[128 + i1 + 3]);
                 const sycl::float4 dec_v(decay);
 
-                float * S_vh = ssm_state + static_cast<size_t>(vh) * SSM_D_STATE * SSM_D_STATE;
+                StateT * S_vh = ssm_state + static_cast<size_t>(vh) * SSM_D_STATE * SSM_D_STATE;
                 constexpr int ROWS_PER_SG = 8;
                 for (int r = 0; r < ROWS_PER_SG; ++r) {
                     const int32_t j = sg_id * ROWS_PER_SG + r;
-                    sycl::float4 * row4 = reinterpret_cast<sycl::float4 *>(S_vh + j * SSM_D_STATE);
-                    sycl::float4 sv0 = row4[lid] * dec_v;
-                    sycl::float4 sv1 = row4[16 + lid] * dec_v;
+                    StateT * row_ptr = S_vh + j * SSM_D_STATE;
+                    sycl::float4 sv0 = load_ssm4(row_ptr, lid) * dec_v;
+                    sycl::float4 sv1 = load_ssm4(row_ptr, 16 + lid) * dec_v;
 
                     const float dot_sk =
                         sycl::fma(sv0.x(), k0.x(), sycl::fma(sv0.y(), k0.y(), sycl::fma(sv0.z(), k0.z(), sycl::fma(sv0.w(), k0.w(),
@@ -3067,8 +3086,8 @@ inline void launch_deltanet_conv_recurrent_t1(
 
                     sv0 = sycl::fma(del_v, k0, sv0);
                     sv1 = sycl::fma(del_v, k1, sv1);
-                    row4[lid]      = sv0;
-                    row4[16 + lid] = sv1;
+                    store_ssm4(row_ptr, lid, sv0);
+                    store_ssm4(row_ptr, 16 + lid, sv1);
 
                     const float dot_sq =
                         sycl::fma(sv0.x(), q0.x(), sycl::fma(sv0.y(), q0.y(), sycl::fma(sv0.z(), q0.z(), sycl::fma(sv0.w(), q0.w(),
@@ -3116,6 +3135,7 @@ inline void launch_deltanet_conv_recurrent_t1(
 // Reads ssm_state ONCE per layer, updates token 0 in registers, writes the checkpoint to
 // first_ssm_state, updates token 1 in registers, and writes the final state back to ssm_state.
 // Uses the 8-slot conv ring so both writes (rp&7, (rp+1)&7) are disjoint from all reads.
+template <typename StateT = float>
 inline void launch_deltanet_conv_recurrent_t2(
         sycl::queue & q,
         const float * qkvz,         // [2][SSM_QKV_GATE_ROWS]
@@ -3126,8 +3146,8 @@ inline void launch_deltanet_conv_recurrent_t2(
         const float * ssm_norm,
         float * conv_hist_ring8,
         int32_t ring_pos,
-        float * ssm_state,
-        float * first_ssm_state,    // optional checkpoint of state after token 0
+        StateT * ssm_state,
+        StateT * first_ssm_state,    // optional checkpoint of state after token 0
         float * attn_out,           // [2][SSM_VAL_DIM]
         BlockQ8_1 * attn_out_q8 = nullptr, // [2][SSM_VAL_DIM / 32]
         const int32_t * ring_pos_dev = nullptr) {
@@ -3242,14 +3262,14 @@ inline void launch_deltanet_conv_recurrent_t2(
                 const sycl::float4 dec1_v(dec1);
 
                 const size_t vh_off = static_cast<size_t>(vh) * SSM_D_STATE * SSM_D_STATE;
-                float * S_vh = ssm_state + vh_off;
-                float * F_vh = first_ssm_state ? (first_ssm_state + vh_off) : nullptr;
+                StateT * S_vh = ssm_state + vh_off;
+                StateT * F_vh = first_ssm_state ? (first_ssm_state + vh_off) : nullptr;
                 constexpr int ROWS_PER_SG = 8;
                 for (int r = 0; r < ROWS_PER_SG; ++r) {
                     const int32_t j = sg_id * ROWS_PER_SG + r;
-                    sycl::float4 * row4 = reinterpret_cast<sycl::float4 *>(S_vh + j * SSM_D_STATE);
-                    sycl::float4 sv0 = row4[lid] * dec0_v;
-                    sycl::float4 sv1 = row4[16 + lid] * dec0_v;
+                    StateT * row_ptr = S_vh + j * SSM_D_STATE;
+                    sycl::float4 sv0 = load_ssm4(row_ptr, lid) * dec0_v;
+                    sycl::float4 sv1 = load_ssm4(row_ptr, 16 + lid) * dec0_v;
 
                     // Token 0
                     const float dot_sk0 =
@@ -3260,9 +3280,9 @@ inline void launch_deltanet_conv_recurrent_t2(
                     sv0 = sycl::fma(del0_v, k0a, sv0);
                     sv1 = sycl::fma(del0_v, k0b, sv1);
                     if (F_vh) {
-                        sycl::float4 * frow4 = reinterpret_cast<sycl::float4 *>(F_vh + j * SSM_D_STATE);
-                        frow4[lid]      = sv0;
-                        frow4[16 + lid] = sv1;
+                        StateT * frow = F_vh + j * SSM_D_STATE;
+                        store_ssm4(frow, lid, sv0);
+                        store_ssm4(frow, 16 + lid, sv1);
                     }
                     const float dot_sq0 =
                         sycl::fma(sv0.x(), q0a.x(), sycl::fma(sv0.y(), q0a.y(), sycl::fma(sv0.z(), q0a.z(), sycl::fma(sv0.w(), q0a.w(),
@@ -3280,8 +3300,8 @@ inline void launch_deltanet_conv_recurrent_t2(
                     const sycl::float4 del1_v((slm[640 + j] - sum_sk1) * beta1);
                     sv0 = sycl::fma(del1_v, k1a, sv0);
                     sv1 = sycl::fma(del1_v, k1b, sv1);
-                    row4[lid]      = sv0;
-                    row4[16 + lid] = sv1;
+                    store_ssm4(row_ptr, lid, sv0);
+                    store_ssm4(row_ptr, 16 + lid, sv1);
                     const float dot_sq1 =
                         sycl::fma(sv0.x(), q1a.x(), sycl::fma(sv0.y(), q1a.y(), sycl::fma(sv0.z(), q1a.z(), sycl::fma(sv0.w(), q1a.w(),
                         sycl::fma(sv1.x(), q1b.x(), sycl::fma(sv1.y(), q1b.y(), sycl::fma(sv1.z(), q1b.z(), sv1.w() * q1b.w())))))));

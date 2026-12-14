@@ -835,10 +835,17 @@ struct Qwen4GpuEngine::Impl {
                 if (is_recr_layer(il)) {
                     const int32_t ri = recr_layer_index(il);
                     gdn_qkvz_ba(dl.attn_qkv_gate, dl.ssm_beta_alpha, d_hc_mixed_q8, d_gdn_qkvz, d_gdn_ba);
-                    gpu::launch_deltanet_conv_recurrent_t1(
-                        q_compute, d_gdn_qkvz, d_gdn_ba, dl.ssm_conv1d, dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
-                        d_recr_conv_hist[ri], 0, d_recr_ssm_state[ri],
-                        d_gdn_attn_out, d_gdn_attn_q8, d_g_ring);
+                    if (gdn_fp16_on) {
+                        gpu::launch_deltanet_conv_recurrent_t1<sycl::half>(
+                            q_compute, d_gdn_qkvz, d_gdn_ba, dl.ssm_conv1d, dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
+                            d_recr_conv_hist[ri], 0, reinterpret_cast<sycl::half *>(d_recr_ssm_state[ri]),
+                            d_gdn_attn_out, d_gdn_attn_q8, d_g_ring);
+                    } else {
+                        gpu::launch_deltanet_conv_recurrent_t1<float>(
+                            q_compute, d_gdn_qkvz, d_gdn_ba, dl.ssm_conv1d, dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
+                            d_recr_conv_hist[ri], 0, reinterpret_cast<float *>(d_recr_ssm_state[ri]),
+                            d_gdn_attn_out, d_gdn_attn_q8, d_g_ring);
+                    }
                     mm_q8_soa_t1(dl.ssm_out, SSM_VAL_DIM, D_MODEL, d_gdn_attn_q8, d_block_out);
                     dbg_copy(il == 0 ? "l0_attn" : (il == 1 ? "l1_attn" : "none"), d_block_out);
                     dbg_layer_copy(il, "_attn", d_block_out);
@@ -1474,25 +1481,48 @@ struct Qwen4GpuEngine::Impl {
                             q_compute, dl.attn_qkv_gate, dl.ssm_beta_alpha, d_hc_mixed_q8, d_gdn_qkvz, d_gdn_ba);
                     }
                     if (!fast_disabled("gdn2")) {
-                        gpu::launch_deltanet_conv_recurrent_t2(
-                            q_compute, d_gdn_qkvz, d_gdn_ba,
-                            dl.ssm_conv1d, dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
-                            d_recr_conv_hist[ri], 0, d_recr_ssm_state[ri], d_first_ssm[ri],
-                            d_gdn_attn_out, d_gdn_attn_q8, d_v_ring);
+                        if (gdn_fp16_on) {
+                            gpu::launch_deltanet_conv_recurrent_t2<sycl::half>(
+                                q_compute, d_gdn_qkvz, d_gdn_ba,
+                                dl.ssm_conv1d, dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
+                                d_recr_conv_hist[ri], 0,
+                                reinterpret_cast<sycl::half *>(d_recr_ssm_state[ri]),
+                                reinterpret_cast<sycl::half *>(d_first_ssm[ri]),
+                                d_gdn_attn_out, d_gdn_attn_q8, d_v_ring);
+                        } else {
+                            gpu::launch_deltanet_conv_recurrent_t2<float>(
+                                q_compute, d_gdn_qkvz, d_gdn_ba,
+                                dl.ssm_conv1d, dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
+                                d_recr_conv_hist[ri], 0,
+                                reinterpret_cast<float *>(d_recr_ssm_state[ri]),
+                                reinterpret_cast<float *>(d_first_ssm[ri]),
+                                d_gdn_attn_out, d_gdn_attn_q8, d_v_ring);
+                        }
                     } else {
                         for (int32_t t = 0; t < NT; ++t) {
                             if (t == 1) {
                                 // Token 0 is final either way: its recurrent state is what a rejection restores.
-                                q_compute.memcpy(d_first_ssm[ri], d_recr_ssm_state[ri], NS_FLOATS * sizeof(float));
+                                q_compute.memcpy(d_first_ssm[ri], d_recr_ssm_state[ri], NS_FLOATS * ssm_elem_bytes());
                             }
-                            gpu::launch_deltanet_conv_recurrent_t1(
-                                q_compute,
-                                d_gdn_qkvz + static_cast<size_t>(t) * SSM_QKV_GATE_ROWS,
-                                d_gdn_ba + static_cast<size_t>(t) * 2 * SSM_DT_RANK,
-                                dl.ssm_conv1d, dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
-                                d_recr_conv_hist[ri], 0, d_recr_ssm_state[ri],
-                                d_gdn_attn_out + static_cast<size_t>(t) * SSM_VAL_DIM,
-                                d_gdn_attn_q8 + static_cast<size_t>(t) * (SSM_VAL_DIM / 32), d_v_ring + t);
+                            if (gdn_fp16_on) {
+                                gpu::launch_deltanet_conv_recurrent_t1<sycl::half>(
+                                    q_compute,
+                                    d_gdn_qkvz + static_cast<size_t>(t) * SSM_QKV_GATE_ROWS,
+                                    d_gdn_ba + static_cast<size_t>(t) * 2 * SSM_DT_RANK,
+                                    dl.ssm_conv1d, dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
+                                    d_recr_conv_hist[ri], 0, reinterpret_cast<sycl::half *>(d_recr_ssm_state[ri]),
+                                    d_gdn_attn_out + static_cast<size_t>(t) * SSM_VAL_DIM,
+                                    d_gdn_attn_q8 + static_cast<size_t>(t) * (SSM_VAL_DIM / 32), d_v_ring + t);
+                            } else {
+                                gpu::launch_deltanet_conv_recurrent_t1<float>(
+                                    q_compute,
+                                    d_gdn_qkvz + static_cast<size_t>(t) * SSM_QKV_GATE_ROWS,
+                                    d_gdn_ba + static_cast<size_t>(t) * 2 * SSM_DT_RANK,
+                                    dl.ssm_conv1d, dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
+                                    d_recr_conv_hist[ri], 0, reinterpret_cast<float *>(d_recr_ssm_state[ri]),
+                                    d_gdn_attn_out + static_cast<size_t>(t) * SSM_VAL_DIM,
+                                    d_gdn_attn_q8 + static_cast<size_t>(t) * (SSM_VAL_DIM / 32), d_v_ring + t);
+                            }
                         }
                     }
                     mm_q8_soa_t2(dl.ssm_out, SSM_VAL_DIM, D_MODEL, d_gdn_attn_q8, d_block_out);
@@ -2681,9 +2711,11 @@ struct Qwen4GpuEngine::Impl {
     float * d_ple_conv_hist = nullptr;
     std::array<float *, N_RECR_LAYERS> d_recr_conv_hist{};
     std::array<int32_t, N_RECR_LAYERS> recr_conv_ring_pos{};
-    std::array<float *, N_RECR_LAYERS> d_recr_ssm_state{};
+    bool gdn_fp16_on = false;
+    std::array<uint8_t *, N_RECR_LAYERS> d_recr_ssm_state{};
     float * d_first_ple_hist = nullptr;
-    std::array<float *, N_RECR_LAYERS> d_first_ssm{};
+    std::array<uint8_t *, N_RECR_LAYERS> d_first_ssm{};
+    size_t ssm_elem_bytes() const { return gdn_fp16_on ? sizeof(sycl::half) : sizeof(float); }
     std::array<int32_t, PLE_NGRAM - 1> first_ple_tokens{};
     std::array<float *, N_QSA_LAYERS> d_qsa_tail_k_raw{};
     std::array<uint16_t *, N_QSA_LAYERS> d_qsa_pooled_k{};
@@ -4414,10 +4446,11 @@ struct Qwen4GpuEngine::Impl {
         };
 
         const size_t off_ple_hist = alloc2(static_cast<size_t>(PLE_CONV_HIST) * HC_DIM * sizeof(float));
+        gdn_fp16_on = (std::getenv("QWEN4_NO_GDN_FP16") == nullptr);
         std::array<size_t, N_RECR_LAYERS> off_recr_conv{}, off_recr_ssm{};
         for (int i = 0; i < N_RECR_LAYERS; ++i) {
             off_recr_conv[i] = alloc2(static_cast<size_t>(gpu::SSM_CONV_RING) * SSM_CONV_DIM * sizeof(float));
-            off_recr_ssm[i]  = alloc2(static_cast<size_t>(SSM_DT_RANK) * SSM_D_STATE * SSM_D_STATE * sizeof(float));
+            off_recr_ssm[i]  = alloc2(static_cast<size_t>(SSM_DT_RANK) * SSM_D_STATE * SSM_D_STATE * ssm_elem_bytes());
         }
         std::array<size_t, N_QSA_LAYERS> off_qsa_tail{}, off_qsa_pk{};
         for (int i = 0; i < N_QSA_LAYERS; ++i) {
@@ -4620,7 +4653,7 @@ struct Qwen4GpuEngine::Impl {
         if (w.mtp) {
             off_first_ple = alloc2(static_cast<size_t>(PLE_CONV_HIST) * HC_DIM * sizeof(float));
             for (auto & off : off_first_ssm) {
-                off = alloc2(static_cast<size_t>(SSM_DT_RANK) * SSM_D_STATE * SSM_D_STATE * sizeof(float));
+                off = alloc2(static_cast<size_t>(SSM_DT_RANK) * SSM_D_STATE * SSM_D_STATE * ssm_elem_bytes());
             }
         }
         state_scratch_bytes = align_up(off2, 64);
@@ -4639,13 +4672,13 @@ struct Qwen4GpuEngine::Impl {
         d_ple_conv_hist = p2f(off_ple_hist);
         for (int i = 0; i < N_RECR_LAYERS; ++i) {
             d_recr_conv_hist[i] = p2f(off_recr_conv[i]);
-            d_recr_ssm_state[i] = p2f(off_recr_ssm[i]);
+            d_recr_ssm_state[i] = d_state_scratch + off_recr_ssm[i];
         }
         recr_conv_ring_pos.fill(3);
         if (w.mtp) {
             d_first_ple_hist = p2f(off_first_ple);
             for (int i = 0; i < N_RECR_LAYERS; ++i) {
-                d_first_ssm[i] = p2f(off_first_ssm[i]);
+                d_first_ssm[i] = d_state_scratch + off_first_ssm[i];
             }
         }
         for (int i = 0; i < N_QSA_LAYERS; ++i) {
@@ -4872,7 +4905,7 @@ struct Qwen4GpuEngine::Impl {
         q_compute.memset(d_ple_conv_hist, 0, static_cast<size_t>(PLE_CONV_HIST) * HC_DIM * sizeof(float));
         for (int i = 0; i < N_RECR_LAYERS; ++i) {
             q_compute.memset(d_recr_conv_hist[i], 0, static_cast<size_t>(gpu::SSM_CONV_RING) * SSM_CONV_DIM * sizeof(float));
-            q_compute.memset(d_recr_ssm_state[i], 0, static_cast<size_t>(SSM_DT_RANK) * SSM_D_STATE * SSM_D_STATE * sizeof(float));
+            q_compute.memset(d_recr_ssm_state[i], 0, static_cast<size_t>(SSM_DT_RANK) * SSM_D_STATE * SSM_D_STATE * ssm_elem_bytes());
         }
         recr_conv_ring_pos.fill(3);
         for (int i = 0; i < N_QSA_LAYERS; ++i) {
@@ -4892,7 +4925,7 @@ struct Qwen4GpuEngine::Impl {
         for (int32_t ri = 0; ri < N_RECR_LAYERS; ++ri) {
             copy(prefix.recurrent.recr[ri].conv_hist, d_recr_conv_hist[ri],
                  static_cast<size_t>(gpu::SSM_CONV_RING) * SSM_CONV_DIM);
-            copy(prefix.recurrent.recr[ri].ssm_state, d_recr_ssm_state[ri],
+            copy(prefix.recurrent.recr[ri].ssm_state, reinterpret_cast<const float *>(d_recr_ssm_state[ri]),
                  static_cast<size_t>(SSM_DT_RANK) * SSM_D_STATE * SSM_D_STATE);
         }
     }
@@ -4902,18 +4935,39 @@ struct Qwen4GpuEngine::Impl {
         prefix.n_pos = host_state.n_pos;
         prefix.recurrent.ple.prev_tokens = host_state.ple.prev_tokens;
         prefix.gpu_ring_pos = recr_conv_ring_pos;
-        visit_prefix_buffers(prefix, [](std::vector<float> & host, const float *, size_t count) {
-            host.resize(count);
-        });
+        const size_t ple_cnt = static_cast<size_t>(PLE_CONV_HIST) * HC_DIM;
+        const size_t conv_cnt = static_cast<size_t>(gpu::SSM_CONV_RING) * SSM_CONV_DIM;
+        const size_t ssm_cnt = static_cast<size_t>(SSM_DT_RANK) * SSM_D_STATE * SSM_D_STATE;
+        prefix.recurrent.ple.conv_hist.resize(ple_cnt);
+        std::array<std::vector<sycl::half>, N_RECR_LAYERS> tmp_half;
+        for (int32_t ri = 0; ri < N_RECR_LAYERS; ++ri) {
+            prefix.recurrent.recr[ri].conv_hist.resize(conv_cnt);
+            prefix.recurrent.recr[ri].ssm_state.resize(ssm_cnt);
+            if (gdn_fp16_on) tmp_half[ri].resize(ssm_cnt);
+        }
         try {
-            visit_prefix_buffers(prefix, [&](std::vector<float> & host, const float * device, size_t count) {
-                q_compute.memcpy(host.data(), device, count * sizeof(float));
-            });
+            q_compute.memcpy(prefix.recurrent.ple.conv_hist.data(), d_ple_conv_hist, ple_cnt * sizeof(float));
+            for (int32_t ri = 0; ri < N_RECR_LAYERS; ++ri) {
+                q_compute.memcpy(prefix.recurrent.recr[ri].conv_hist.data(), d_recr_conv_hist[ri], conv_cnt * sizeof(float));
+                if (gdn_fp16_on) {
+                    q_compute.memcpy(tmp_half[ri].data(), d_recr_ssm_state[ri], ssm_cnt * sizeof(sycl::half));
+                } else {
+                    q_compute.memcpy(prefix.recurrent.recr[ri].ssm_state.data(), d_recr_ssm_state[ri], ssm_cnt * sizeof(float));
+                }
+            }
             for (int32_t qi = 0; qi < N_QSA_LAYERS; ++qi) {
                 q_compute.memcpy(prefix.qsa_tail[qi].data(), d_qsa_tail_k_raw[qi],
                                  prefix.qsa_tail[qi].size() * sizeof(float));
             }
             q_compute.wait_and_throw();
+            if (gdn_fp16_on) {
+                #pragma omp parallel for schedule(static)
+                for (int32_t ri = 0; ri < N_RECR_LAYERS; ++ri) {
+                    float * dst = prefix.recurrent.recr[ri].ssm_state.data();
+                    const sycl::half * src = tmp_half[ri].data();
+                    for (size_t i = 0; i < ssm_cnt; ++i) dst[i] = static_cast<float>(src[i]);
+                }
+            }
         } catch (...) {
             q_compute.wait();
             throw;
@@ -4925,10 +4979,29 @@ struct Qwen4GpuEngine::Impl {
         if (prefix.n_pos < 0 || prefix.n_pos > host_state.n_pos) {
             throw std::out_of_range("the retained KV does not cover the prefix checkpoint");
         }
+        const size_t ple_cnt = static_cast<size_t>(PLE_CONV_HIST) * HC_DIM;
+        const size_t conv_cnt = static_cast<size_t>(gpu::SSM_CONV_RING) * SSM_CONV_DIM;
+        const size_t ssm_cnt = static_cast<size_t>(SSM_DT_RANK) * SSM_D_STATE * SSM_D_STATE;
+        std::array<std::vector<sycl::half>, N_RECR_LAYERS> tmp_half;
+        if (gdn_fp16_on) {
+            for (int32_t ri = 0; ri < N_RECR_LAYERS; ++ri) tmp_half[ri].resize(ssm_cnt);
+            #pragma omp parallel for schedule(static)
+            for (int32_t ri = 0; ri < N_RECR_LAYERS; ++ri) {
+                const float * src = prefix.recurrent.recr[ri].ssm_state.data();
+                sycl::half * dst = tmp_half[ri].data();
+                for (size_t i = 0; i < ssm_cnt; ++i) dst[i] = static_cast<sycl::half>(src[i]);
+            }
+        }
         try {
-            visit_prefix_buffers(prefix, [&](const std::vector<float> & host, float * device, size_t count) {
-                q_compute.memcpy(device, host.data(), count * sizeof(float));
-            });
+            q_compute.memcpy(d_ple_conv_hist, prefix.recurrent.ple.conv_hist.data(), ple_cnt * sizeof(float));
+            for (int32_t ri = 0; ri < N_RECR_LAYERS; ++ri) {
+                q_compute.memcpy(d_recr_conv_hist[ri], prefix.recurrent.recr[ri].conv_hist.data(), conv_cnt * sizeof(float));
+                if (gdn_fp16_on) {
+                    q_compute.memcpy(d_recr_ssm_state[ri], tmp_half[ri].data(), ssm_cnt * sizeof(sycl::half));
+                } else {
+                    q_compute.memcpy(d_recr_ssm_state[ri], prefix.recurrent.recr[ri].ssm_state.data(), ssm_cnt * sizeof(float));
+                }
+            }
             for (int32_t qi = 0; qi < N_QSA_LAYERS; ++qi) {
                 q_compute.memcpy(d_qsa_tail_k_raw[qi], prefix.qsa_tail[qi].data(),
                                  prefix.qsa_tail[qi].size() * sizeof(float));
@@ -7649,10 +7722,17 @@ struct Qwen4GpuEngine::Impl {
                                 chunk, recr_conv_ring_pos[ri], false);
                             recr_conv_ring_pos[ri] = 3;
                             gpu::launch_deltanet_l2_norm_qk(q_compute, d_gdn_conv_out, chunk);
-                            gpu::launch_deltanet_recurrent_fused(
-                                q_compute, d_gdn_conv_out, qkvz_c, ba_c,
-                                dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
-                                d_recr_ssm_state[ri], d_gdn_attn_out, chunk, attn_q8_c, nullptr);
+                            if (gdn_fp16_on) {
+                                gpu::launch_deltanet_recurrent_fused<sycl::half>(
+                                    q_compute, d_gdn_conv_out, qkvz_c, ba_c,
+                                    dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
+                                    reinterpret_cast<sycl::half *>(d_recr_ssm_state[ri]), d_gdn_attn_out, chunk, attn_q8_c, nullptr);
+                            } else {
+                                gpu::launch_deltanet_recurrent_fused<float>(
+                                    q_compute, d_gdn_conv_out, qkvz_c, ba_c,
+                                    dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
+                                    reinterpret_cast<float *>(d_recr_ssm_state[ri]), d_gdn_attn_out, chunk, attn_q8_c, nullptr);
+                            }
                         }
                     });
                     prof_sync(st.prof_pf_gdn_proj_ms, [&]() {
@@ -8256,10 +8336,17 @@ struct Qwen4GpuEngine::Impl {
                         gdn_qkvz_ba(dl.attn_qkv_gate, dl.ssm_beta_alpha, d_hc_mixed_q8, d_gdn_qkvz, d_gdn_ba);
                     });
                     prof_sync(st.prof_deltanet_core_ms, [&]() {
-                        gpu::launch_deltanet_conv_recurrent_t1(
-                            q_compute, d_gdn_qkvz, d_gdn_ba, dl.ssm_conv1d, dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
-                            d_recr_conv_hist[ri], recr_conv_ring_pos[ri], d_recr_ssm_state[ri],
-                            d_gdn_attn_out, d_gdn_attn_q8);
+                        if (gdn_fp16_on) {
+                            gpu::launch_deltanet_conv_recurrent_t1<sycl::half>(
+                                q_compute, d_gdn_qkvz, d_gdn_ba, dl.ssm_conv1d, dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
+                                d_recr_conv_hist[ri], recr_conv_ring_pos[ri], reinterpret_cast<sycl::half *>(d_recr_ssm_state[ri]),
+                                d_gdn_attn_out, d_gdn_attn_q8);
+                        } else {
+                            gpu::launch_deltanet_conv_recurrent_t1<float>(
+                                q_compute, d_gdn_qkvz, d_gdn_ba, dl.ssm_conv1d, dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
+                                d_recr_conv_hist[ri], recr_conv_ring_pos[ri], reinterpret_cast<float *>(d_recr_ssm_state[ri]),
+                                d_gdn_attn_out, d_gdn_attn_q8);
+                        }
                         recr_conv_ring_pos[ri] = (recr_conv_ring_pos[ri] + 1) & gpu::SSM_CONV_RING_MASK;
                     });
                     prof_sync(st.prof_deltanet_proj_ms, [&]() {
@@ -8283,11 +8370,19 @@ struct Qwen4GpuEngine::Impl {
                                 chunk, recr_conv_ring_pos[ri], verify_pair);
                             recr_conv_ring_pos[ri] = verify_pair ? (recr_conv_ring_pos[ri] + 2) & gpu::SSM_CONV_RING_MASK : 3;
                             gpu::launch_deltanet_l2_norm_qk(q_compute, d_gdn_conv_out, chunk);
-                            gpu::launch_deltanet_recurrent_fused(
-                                q_compute, d_gdn_conv_out, qkvz_c, ba_c,
-                                dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
-                                d_recr_ssm_state[ri], d_gdn_attn_out, chunk, attn_q8_c,
-                                verify_pair ? d_first_ssm[ri] : nullptr);
+                            if (gdn_fp16_on) {
+                                gpu::launch_deltanet_recurrent_fused<sycl::half>(
+                                    q_compute, d_gdn_conv_out, qkvz_c, ba_c,
+                                    dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
+                                    reinterpret_cast<sycl::half *>(d_recr_ssm_state[ri]), d_gdn_attn_out, chunk, attn_q8_c,
+                                    verify_pair ? reinterpret_cast<sycl::half *>(d_first_ssm[ri]) : nullptr);
+                            } else {
+                                gpu::launch_deltanet_recurrent_fused<float>(
+                                    q_compute, d_gdn_conv_out, qkvz_c, ba_c,
+                                    dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
+                                    reinterpret_cast<float *>(d_recr_ssm_state[ri]), d_gdn_attn_out, chunk, attn_q8_c,
+                                    verify_pair ? reinterpret_cast<float *>(d_first_ssm[ri]) : nullptr);
+                            }
                         }
                     });
                     prof_sync(st.prof_pf_gdn_proj_ms, [&]() {
