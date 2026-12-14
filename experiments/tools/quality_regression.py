@@ -19,7 +19,7 @@ def run_case(env, name, prompt, n_predict, checker, n_batch=2048):
         "--n-predict", str(n_predict),
     ]
     t0 = time.time()
-    p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    p = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     dt = round(time.time() - t0, 2)
     if tmp.exists():
         tmp.unlink()

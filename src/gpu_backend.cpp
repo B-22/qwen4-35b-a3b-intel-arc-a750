@@ -5,6 +5,7 @@
 #include "gpu_kernels.hpp"
 #include "qsa_sparse_gpu.hpp"
 #include "qsa_esimd_xmx.hpp"
+#include "gdn_wy_esimd.hpp"
 #include "moe_prefill_gpu.hpp"
 #include "mkl_prefill.hpp"
 #include "moe_esimd_bf16.hpp"
@@ -2784,7 +2785,7 @@ struct Qwen4GpuEngine::Impl {
         std::array<size_t, PF_DEV_STAGES> u_stage_exp{};
         size_t u_pf_hc_xn = 0, u_pf_hc_xn_q8 = 0, u_pf_hc_lo_inj = 0, u_pf_hc_lo_silu = 0, u_pf_hc_lo_silu_q8 = 0, u_pf_hc_gate = 0;
         size_t u_ple_key = 0, u_ple_val = 0, u_ple_gated = 0, u_ple_normed = 0, u_ple_conv_out = 0, u_pf_ple_emb = 0, u_pf_ple_query = 0;
-        size_t u_gdn_qkvz = 0, u_gdn_ba = 0, u_gdn_attn_q8 = 0, u_gdn_attn_out = 0, u_gdn_conv_out = 0;
+        size_t u_gdn_qkvz = 0, u_gdn_ba = 0, u_gdn_attn_q8 = 0, u_gdn_attn_out = 0, u_gdn_conv_out = 0, u_gdn_wy_recs = 0, u_gdn_wy_qk = 0;
         size_t u_qsa_q = 0, u_qsa_gate = 0, u_idx_q = 0, u_idx_k_raw = 0, u_idx_qk_raw = 0, u_qsa_d2h_pkg = 0;
         size_t u_qsa_k_scratch = 0, u_qsa_v_scratch = 0, u_qsa_qkv_raw = 0, u_idx_scores = 0, u_qsa_kqv_out = 0, u_qsa_kqv_q8 = 0;
         size_t u_pf_sel_pos = 0, u_pf_sel_blk = 0, u_pf_sel_n = 0, u_pf_part_o = 0, u_pf_part_ml = 0;
@@ -2833,6 +2834,9 @@ struct Qwen4GpuEngine::Impl {
         o.u_gdn_attn_q8  = push_u(u_gdn, static_cast<size_t>(UB) * (SSM_VAL_DIM / 32) * sizeof(gpu::BlockQ8_1));
         o.u_gdn_attn_out = push_u(u_gdn, gdn_rows * SSM_VAL_DIM * sizeof(float));
         o.u_gdn_conv_out = push_u(u_gdn, gdn_rows * SSM_CONV_DIM * sizeof(float));
+        const size_t gdn_wy_chunks = for_decode ? 0 : ((gdn_rows + 31) / 32);
+        o.u_gdn_wy_recs  = push_u(u_gdn, static_cast<size_t>(SSM_DT_RANK) * gdn_wy_chunks * sizeof(gpu::GdnWyChunkRec));
+        o.u_gdn_wy_qk    = push_u(u_gdn, static_cast<size_t>(SSM_N_GROUP) * gdn_wy_chunks * sizeof(gpu::GdnWyQKChunk));
 
         size_t u_qsa = 0;
         constexpr int32_t QSA_QKV_TOTAL = N_Q_HEADS * HEAD_DIM * 2 + 2 * N_KV_HEADS * HEAD_DIM;
@@ -2921,6 +2925,8 @@ struct Qwen4GpuEngine::Impl {
         d_gdn_conv_out     = uf(u.u_gdn_conv_out);
         d_gdn_attn_out     = uf(u.u_gdn_attn_out);
         d_gdn_attn_q8      = reinterpret_cast<gpu::BlockQ8_1 *>(base + u.u_gdn_attn_q8);
+        d_gdn_wy_recs      = reinterpret_cast<gpu::GdnWyChunkRec *>(base + u.u_gdn_wy_recs);
+        d_gdn_wy_qk        = reinterpret_cast<gpu::GdnWyQKChunk *>(base + u.u_gdn_wy_qk);
         d_qsa_q            = uf(u.u_qsa_q);
         d_qsa_gate         = uf(u.u_qsa_gate);
         d_qsa_qkv_raw      = uf(u.u_qsa_qkv_raw);
@@ -3092,6 +3098,8 @@ struct Qwen4GpuEngine::Impl {
     float * d_gdn_conv_out = nullptr;
     float * d_gdn_attn_out = nullptr;
     gpu::BlockQ8_1 * d_gdn_attn_q8 = nullptr;
+    gpu::GdnWyChunkRec * d_gdn_wy_recs = nullptr;
+    gpu::GdnWyQKChunk  * d_gdn_wy_qk   = nullptr;
 
     // QSA view
     float *    d_qsa_q        = nullptr;
@@ -7722,7 +7730,22 @@ struct Qwen4GpuEngine::Impl {
                                 chunk, recr_conv_ring_pos[ri], false);
                             recr_conv_ring_pos[ri] = 3;
                             gpu::launch_deltanet_l2_norm_qk(q_compute, d_gdn_conv_out, chunk);
-                            if (gdn_fp16_on) {
+                            static const bool gdn_wy_on = (std::getenv("QWEN4_NO_GDN_WY") == nullptr);
+                            if (gdn_wy_on && chunk >= 64) {
+                                gpu::launch_gdn_wy_prep_v3_esimd(
+                                    q_compute, d_gdn_conv_out, ba_c, dl.ssm_dt_bias, dl.ssm_a,
+                                    d_gdn_wy_recs, d_gdn_wy_qk, chunk);
+                                if (gdn_fp16_on) {
+                                    gpu::launch_gdn_wy_scan_v3_esimd<sycl::half>(
+                                        q_compute, d_gdn_conv_out, d_gdn_wy_recs, d_gdn_wy_qk,
+                                        reinterpret_cast<sycl::half *>(d_recr_ssm_state[ri]), d_gdn_attn_out, chunk);
+                                } else {
+                                    gpu::launch_gdn_wy_scan_v3_esimd<float>(
+                                        q_compute, d_gdn_conv_out, d_gdn_wy_recs, d_gdn_wy_qk,
+                                        reinterpret_cast<float *>(d_recr_ssm_state[ri]), d_gdn_attn_out, chunk);
+                                }
+                                gpu::launch_deltanet_rmsnorm_gate_batch(q_compute, qkvz_c, dl.ssm_norm, d_gdn_attn_out, chunk, attn_q8_c);
+                            } else if (gdn_fp16_on) {
                                 gpu::launch_deltanet_recurrent_fused<sycl::half>(
                                     q_compute, d_gdn_conv_out, qkvz_c, ba_c,
                                     dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
@@ -8370,7 +8393,22 @@ struct Qwen4GpuEngine::Impl {
                                 chunk, recr_conv_ring_pos[ri], verify_pair);
                             recr_conv_ring_pos[ri] = verify_pair ? (recr_conv_ring_pos[ri] + 2) & gpu::SSM_CONV_RING_MASK : 3;
                             gpu::launch_deltanet_l2_norm_qk(q_compute, d_gdn_conv_out, chunk);
-                            if (gdn_fp16_on) {
+                            static const bool gdn_wy_on = (std::getenv("QWEN4_NO_GDN_WY") == nullptr);
+                            if (gdn_wy_on && !verify_pair && chunk >= 64) {
+                                gpu::launch_gdn_wy_prep_v3_esimd(
+                                    q_compute, d_gdn_conv_out, ba_c, dl.ssm_dt_bias, dl.ssm_a,
+                                    d_gdn_wy_recs, d_gdn_wy_qk, chunk);
+                                if (gdn_fp16_on) {
+                                    gpu::launch_gdn_wy_scan_v3_esimd<sycl::half>(
+                                        q_compute, d_gdn_conv_out, d_gdn_wy_recs, d_gdn_wy_qk,
+                                        reinterpret_cast<sycl::half *>(d_recr_ssm_state[ri]), d_gdn_attn_out, chunk);
+                                } else {
+                                    gpu::launch_gdn_wy_scan_v3_esimd<float>(
+                                        q_compute, d_gdn_conv_out, d_gdn_wy_recs, d_gdn_wy_qk,
+                                        reinterpret_cast<float *>(d_recr_ssm_state[ri]), d_gdn_attn_out, chunk);
+                                }
+                                gpu::launch_deltanet_rmsnorm_gate_batch(q_compute, qkvz_c, dl.ssm_norm, d_gdn_attn_out, chunk, attn_q8_c);
+                            } else if (gdn_fp16_on) {
                                 gpu::launch_deltanet_recurrent_fused<sycl::half>(
                                     q_compute, d_gdn_conv_out, qkvz_c, ba_c,
                                     dl.ssm_dt_bias, dl.ssm_a, dl.ssm_norm,
