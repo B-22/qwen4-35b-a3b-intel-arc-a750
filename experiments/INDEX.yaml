@@ -590,3 +590,53 @@ experiments:
       prefill_decode_16k: "1778.02/72.65, 1785.48/72.94"
       prefill_decode_32k: "1811.1/71.53"
     doc: experiments/results/runs/20261212-a750-exact-ab.json
+
+  - id: PROD-019
+    date: "2026-12-14"
+    category: runtime
+    title: "修复弹性 KV 借页 Pool 3 归还顺序（LIFO）+ 预借 + 借用失败 fail-fast，恢复线上 4 页 VRAM KV"
+    status: verified_prod
+    evidence_level: end_to_end
+    commit_or_branch: perf/strata-sycl-opt
+    root_cause: "reset_device_state 按 FIFO 归还 qsa_borrowed_slot_ptrs 破坏 Pool 3 尾部连续性，导致后续短问 using_pf_borrow 失败并静默越界写入 2-row Pool 2 解码缓冲，触发 no finite token scores。"
+    fallback_env: "QWEN4_KV_GROW_MAX_PAGES=0"
+    retest_condition: "修改 Pool 3 借槽或 reset_device_state 后重跑长短交替+流式回归"
+    metrics:
+      alternating_28k_short_stream: "6/6 PASS (0 errors)"
+      quality_5domain: "5/5 ALL PASS"
+    doc: src/gpu_backend.cpp
+
+  - id: PROD-020
+    date: "2026-12-14"
+    category: kernels
+    title: "GDN 递归状态 FP16 存储（FP32 累加）+ 2-Pass Chunk-32 ESIMD FP16 XMX WY V3 预填"
+    status: verified_prod
+    evidence_level: kernel_ab
+    commit_or_branch: perf/strata-sycl-opt
+    root_cause: "FP32 递归状态占 120 MiB 且双倍带宽；原逐 token SIMT GDN 预填耗时 1,202 ms。改 FP16 省 60 MiB (+36 MoE 槽位至 2,975)，2-Pass Chunk-32 ESIMD WY 0 溢出且 L2 驻留 Q/K。"
+    fallback_env: "QWEN4_NO_GDN_FP16=1, QWEN4_NO_GDN_WY=1"
+    retest_condition: "变更 GDN 核或预填 chunk 大小后复跑 5 域质量回归与 16K/32K A/B"
+    metrics:
+      vram_slots: "2939 -> 2975 (+36 slots, state_mb 862 -> 802 MiB)"
+      gdn_core_16k_ms: "1201.9 -> 1086.1 (-115.8 ms)"
+      prefill_16k_tok_s: "1886.76 -> 1909.18"
+      prefill_32k_tok_s: "1853.25 -> 1876.21"
+      quality_5domain: "5/5 ALL PASS"
+    doc: src/gdn_wy_esimd.hpp
+
+  - id: PROD-021
+    date: "2026-12-14"
+    category: kernels
+    title: "CPU MoE Bridge (stage1/stage3) 接入 AVX-512 VNNI 多 token 权重复用微核"
+    status: verified_prod
+    evidence_level: end_to_end
+    commit_or_branch: perf/strata-sycl-opt
+    root_cause: "stage1_task 与 stage3_task 原按 row 串行调用单 token vec_dot，共享冷专家重复读取 DDR5 权重。改用 quant.cpp 现成的 vec_dot_{iq4_xs,q4_K}_q8_K_multi 单次读权服务多 token，同时为 DFlash2 B=8 铺路。"
+    fallback_env: "none"
+    retest_condition: "修改 moe_bridge.cpp 或扩展 BRIDGE_MAX_ROWS=8 后重跑 5 域回归与 4K-32K 梯度"
+    metrics:
+      ctx_4k: "1413.36 / 72.64 tok/s"
+      ctx_16k: "1911.32 / 71.56 tok/s (decode +3.67 vs 67.89)"
+      ctx_32k: "1875.87 / 69.91 tok/s (decode +3.33 vs 66.58)"
+      quality_5domain: "5/5 ALL PASS"
+    doc: src/moe_bridge.cpp
