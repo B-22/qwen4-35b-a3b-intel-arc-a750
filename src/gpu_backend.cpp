@@ -3113,7 +3113,7 @@ struct Qwen4GpuEngine::Impl {
     bool kv_grow_on = false;
     int32_t kv_grow_max_pages = 10;
     int32_t qsa_vram_slabs_used = 0;
-    std::vector<uint8_t *> qsa_borrowed_slot_ptrs;
+    std::vector<std::vector<uint8_t *>> qsa_borrowed_slot_groups;
     int32_t qsa_vram_rows = 0;
     int32_t * d_qsa_vram_rows = nullptr;
     std::vector<uint8_t> h_kv_i8_stage;
@@ -4832,12 +4832,16 @@ struct Qwen4GpuEngine::Impl {
                     }
                 }
             }
-            for (uint8_t * ptr : qsa_borrowed_slot_ptrs) {
-                SlotMeta sm;
-                sm.ptr = ptr;
-                slots.push_back(sm);
+            // Restore borrowed Pool 3 KV slabs in LIFO-by-group order (ascending within each group)
+            // so the contiguous Pool 3 tail stays strictly ascending for subsequent borrows.
+            for (auto it = qsa_borrowed_slot_groups.rbegin(); it != qsa_borrowed_slot_groups.rend(); ++it) {
+                for (uint8_t * ptr : *it) {
+                    SlotMeta sm;
+                    sm.ptr = ptr;
+                    slots.push_back(sm);
+                }
             }
-            qsa_borrowed_slot_ptrs.clear();
+            qsa_borrowed_slot_groups.clear();
             qsa_vram_slabs_used = 0;
             if (qsa_vram_rows != qsa_stage_rows) {
                 qsa_vram_rows = qsa_stage_rows;
@@ -5380,9 +5384,12 @@ struct Qwen4GpuEngine::Impl {
                 if (n_free_slots > 0) --n_free_slots;
             }
         }
+        std::vector<uint8_t *> slab_group;
+        slab_group.reserve(need_slots);
         for (size_t s_i = new_n; s_i < slots.size(); ++s_i) {
-            qsa_borrowed_slot_ptrs.push_back(slots[s_i].ptr);
+            slab_group.push_back(slots[s_i].ptr);
         }
+        qsa_borrowed_slot_groups.push_back(std::move(slab_group));
         slots.resize(new_n);
         if (clock_hand >= static_cast<int32_t>(new_n)) clock_hand = 0;
 
@@ -7931,6 +7938,21 @@ struct Qwen4GpuEngine::Impl {
         if (n_tokens > 1 && !verify_pair) {
             st.last_ubatch = std::max(st.last_ubatch, n_tokens);
         }
+        // Pre-borrow any needed elastic VRAM KV pages BEFORE temporary pf_borrow slices Pool 3 tail,
+        // preventing nested P-before-K borrows from scrambling Pool 3 tail order when UnionGuard returns P.
+        if (kv_grow_on && !verify_pair && n_tokens > decode_scratch_rows) {
+            const int32_t end_pos = host_state.n_pos + n_tokens;
+            const int32_t end_pg  = (end_pos - 1) / KV_PAGE_TOKENS;
+            for (int32_t pg = 1; pg <= end_pg && pg < qsa_max_pages && qsa_vram_slabs_used < kv_grow_max_pages; ++pg) {
+                if (!qsa_page_in_vram[pg]) {
+                    bool any_host_page = false;
+                    for (int32_t qi = 0; qi < N_QSA_LAYERS; ++qi) {
+                        if (h_qsa_k_pages[qi][pg]) { any_host_page = true; break; }
+                    }
+                    if (!any_host_page) qsa_borrow_vram_page(pg);
+                }
+            }
+        }
         std::vector<uint8_t *> pf_borrowed_ptrs;
         bool using_pf_borrow = false;
         if (pf_borrow_on && (n_tokens > decode_scratch_rows) && !verify_pair) {
@@ -7988,6 +8010,9 @@ struct Qwen4GpuEngine::Impl {
                     using_pf_borrow = true;
                 }
             }
+        }
+        if (pf_borrow_on && !verify_pair && n_tokens > decode_scratch_rows && !using_pf_borrow) {
+            throw std::runtime_error("prefill scratch unavailable: Pool 3 tail too small or non-contiguous");
         }
         const bool using_head_alias = !using_pf_borrow && head_alias_on && (n_tokens > decode_scratch_rows) && !verify_pair;
         if (using_head_alias) {
