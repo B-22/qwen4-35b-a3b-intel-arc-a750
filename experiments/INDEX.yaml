@@ -671,3 +671,20 @@ experiments:
       dsh_real_20807_cold_replay: "15/15 PASS (15.5-16.1s, 0 NaN-GUARD)"
       dsh_real_20807_warm_hit: "PASS (0.9s, cached=20807)"
     doc: src/gpu_backend.cpp
+
+  - id: PROD-024
+    date: "2026-12-16"
+    category: stability
+    title: "server.cpp 透传 OpenAI 采样参数 + serve_session 零开销 [LOOP-GUARD] 退化循环熔断"
+    status: verified_prod
+    evidence_level: end_to_end
+    commit_or_branch: main
+    root_cause: "1) src/server.cpp:612 硬编码 req.generate.temperature = 0.0 且未解析客户端传入的 temperature/top_p/presence_penalty/frequency_penalty/seed，导致所有请求（即使客户端配置了采样/惩罚）均强制走纯贪婪解码；Heretic-v2 等去审查量化模型在纯贪婪长思考下偶发陷入单 token（如 Ada）死循环且无法跳出。2) src/serve_session.cpp 缺少运行时退化重复循环熔断器，一旦进入死循环会持续吐满 65536 tokens。修复：透传校验 OpenAI 采样参数（未传仍默认 0.0 保持纯贪婪 MTP 满速），并在 publish() 增加零开销 [LOOP-GUARD]（单 token 连续 >=24 非分隔符 / >=64 任意，或周期 2..16 连续 >=max(48,p*6) 时干净 stop 并记日志，可用 QWEN4_NO_LOOP_GUARD=1 关闭）。"
+    fallback_env: "QWEN4_NO_LOOP_GUARD=1"
+    retest_condition: "修改 server.cpp 请求解析或 serve_session.cpp 采样/MTP 路径后重跑 5 域质量回归、非贪婪 MTP、强制 Ada 熔断与 63-tool 长上下文回归"
+    metrics:
+      quality_5domain: "5/5 ALL PASS"
+      sampling_nongreedy_mtp: "PASS (temp=0.8/0.6, top_p=0.95, presence_penalty=0.3-0.5, seed=42 vs 999)"
+      loop_guard_forced_ada: "PASS (intercepted cleanly at ct=25 in 1.5s, finish=stop)"
+      long_context_stress: "31/31 PASS (36 to 84,055 tokens, 63 tools, slot swap, cancel+retry, 84K needle exact)"
+    doc: src/server.cpp

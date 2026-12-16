@@ -873,6 +873,63 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
         }
 
         Clock::time_point decode_started;
+        static const bool loop_guard_on = (std::getenv("QWEN4_NO_LOOP_GUARD") == nullptr);
+        std::vector<int32_t> recent_ids;
+        recent_ids.reserve(128);
+        auto is_sep_token = [&](int32_t tid) {
+            const std::string piece = tokenizer_.decode_token(tid);
+            if (piece.empty()) return true;
+            for (unsigned char ch : piece) {
+                if (!(ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' ||
+                      ch == '-' || ch == '=' || ch == '*' || ch == '_' ||
+                      ch == '#' || ch == '.' || ch == '|' || ch == '`')) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto detect_loop = [&](int32_t & out_period) -> bool {
+            const size_t n = recent_ids.size();
+            if (n < 24) return false;
+            // Period 1: single-token repetition (>=24 non-separator, >=64 any)
+            {
+                const int32_t last = recent_ids[n - 1];
+                size_t run = 1;
+                while (run < n && recent_ids[n - 1 - run] == last) ++run;
+                if (run >= 64 || (run >= 24 && !is_sep_token(last))) {
+                    out_period = 1;
+                    return true;
+                }
+            }
+            // Period 2..16: exact periodic short n-gram loop (>= max(48, period*6) consecutive tokens)
+            if (n >= 48) {
+                for (int32_t p = 2; p <= 16; ++p) {
+                    const size_t need = std::max<size_t>(48, static_cast<size_t>(p) * 6);
+                    if (n < need) continue;
+                    if (recent_ids[n - 1] != recent_ids[n - 1 - p]) continue;
+                    bool match = true;
+                    for (size_t k = 0; k < need - static_cast<size_t>(p); ++k) {
+                        if (recent_ids[n - 1 - k] != recent_ids[n - 1 - k - static_cast<size_t>(p)]) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (!match) continue;
+                    bool all_sep = true;
+                    for (int32_t j = 0; j < p; ++j) {
+                        if (!is_sep_token(recent_ids[n - 1 - static_cast<size_t>(j)])) {
+                            all_sep = false;
+                            break;
+                        }
+                    }
+                    if (!all_sep) {
+                        out_period = p;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
         auto publish = [&](int32_t id) {
             if (id < 0 || id >= VOCAB_SIZE) throw std::runtime_error("the model returned an invalid token");
             if (!alive()) {
@@ -895,6 +952,19 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
             if (result.completion_tokens >= options.max_tokens) {
                 result.finish = FinishReason::length;
                 return false;
+            }
+            if (loop_guard_on) {
+                if (recent_ids.size() >= 128) recent_ids.erase(recent_ids.begin());
+                recent_ids.push_back(id);
+                int32_t period = 0;
+                if (detect_loop(period)) {
+                    const std::string piece = tokenizer_.decode_token(id);
+                    std::fprintf(stderr,
+                        "[LOOP-GUARD] degenerate repetition loop detected (period=%d token=%d piece=%s ct=%d pt=%zu); stopping cleanly\n",
+                        period, id, piece.c_str(), result.completion_tokens, prompt.tokens.size());
+                    result.finish = FinishReason::stop;
+                    return false;
+                }
             }
             return true;
         };

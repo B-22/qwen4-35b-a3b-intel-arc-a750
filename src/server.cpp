@@ -610,6 +610,34 @@ ChatRequest parse_request(const std::string & body, const std::string & model_id
         req.include_usage = bool_field(*options, "include_usage", false);
     }
     req.generate.temperature = 0.0;
+    if (const auto * v = field(data, "temperature")) {
+        if (!v->is_number()) invalid("temperature must be a number", "temperature");
+        const double t = v->get<double>();
+        if (!std::isfinite(t) || t < 0.0 || t > 2.0) invalid("temperature must be between 0 and 2", "temperature");
+        req.generate.temperature = t;
+    }
+    if (const auto * v = field(data, "top_p")) {
+        if (!v->is_number()) invalid("top_p must be a number", "top_p");
+        const double p = v->get<double>();
+        if (!std::isfinite(p) || p <= 0.0 || p > 1.0) invalid("top_p must be in (0, 1]", "top_p");
+        req.generate.top_p = p;
+    }
+    if (const auto * v = field(data, "presence_penalty")) {
+        if (!v->is_number()) invalid("presence_penalty must be a number", "presence_penalty");
+        const double pp = v->get<double>();
+        if (!std::isfinite(pp) || pp < -2.0 || pp > 2.0) invalid("presence_penalty must be between -2 and 2", "presence_penalty");
+        req.generate.presence_penalty = pp;
+    }
+    if (const auto * v = field(data, "frequency_penalty")) {
+        if (!v->is_number()) invalid("frequency_penalty must be a number", "frequency_penalty");
+        const double fp = v->get<double>();
+        if (!std::isfinite(fp) || fp < -2.0 || fp > 2.0) invalid("frequency_penalty must be between -2 and 2", "frequency_penalty");
+        req.generate.frequency_penalty = fp;
+    }
+    if (const auto * v = field(data, "seed")) {
+        if (!v->is_number_integer()) invalid("seed must be an integer", "seed");
+        req.generate.seed = static_cast<uint64_t>(v->get<int64_t>());
+    }
     req.generate.cache_prompt = bool_field(data, "cache_prompt", true);
 
     if (const auto * stop = field(data, "stop")) {
