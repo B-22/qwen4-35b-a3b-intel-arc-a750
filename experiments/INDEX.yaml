@@ -656,3 +656,18 @@ experiments:
       dsh_22k_63tools_high_stream: "5/5 PASS (12.8-15.3s, MTP accept 0.70-1.00)"
       hist_failed_replay_11k_15k_18k_40k: "4/4 PASS"
     doc: src/gpu_backend.cpp
+
+  - id: PROD-023
+    date: "2026-12-16"
+    category: stability
+    title: "默认关闭 ESIMD BF16 Grouped MoE 与 GDN FP16 递归状态，根除长文本进程级 NaN 中毒"
+    status: verified_prod
+    evidence_level: end_to_end
+    commit_or_branch: main
+    root_cause: "真实 DSH 长请求(chatcmpl-1797426278-31, pt=20807, 63 tools)在 run_layer_major_prefill 启用 ESIMD BF16 Grouped MoE 时会触发进程级持久 NaN 中毒（后续请求即使用 safe_prefill 仍在 il=1/14 报 no finite token scores，需重启才恢复）。默认关闭 esimd_moe_on()（保留 QWEN4_ESIMD_MOE=1 开关）并默认使用 FP32 GDN 递归状态（保留 QWEN4_GDN_FP16=1 开关），同时完整保留 Layer-Major、oneMKL、GDN WY V3、QSA ESIMD XMX 与 MTP 加速。"
+    fallback_env: "QWEN4_ESIMD_MOE=1, QWEN4_GDN_FP16=1"
+    retest_condition: "重新启用 ESIMD BF16 Grouped MoE 或 GDN FP16 前须通过 >=10 次连续 20K+ 63-tool 多段冷回放"
+    metrics:
+      dsh_real_20807_cold_replay: "15/15 PASS (15.5-16.1s, 0 NaN-GUARD)"
+      dsh_real_20807_warm_hit: "PASS (0.9s, cached=20807)"
+    doc: src/gpu_backend.cpp

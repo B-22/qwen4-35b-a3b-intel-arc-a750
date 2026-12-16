@@ -2775,7 +2775,9 @@ struct Qwen4GpuEngine::Impl {
         return on;
     }
     static bool esimd_moe_on() {
-        static const bool on = (std::getenv("QWEN4_NO_ESIMD_MOE") == nullptr);
+        // Default OFF: ESIMD BF16 grouped MoE in run_layer_major_prefill can trigger
+        // persistent NaN corruption on long multi-chunk prompts (opt-in via QWEN4_ESIMD_MOE=1).
+        static const bool on = (env_int("QWEN4_ESIMD_MOE", 0) != 0) && (std::getenv("QWEN4_NO_ESIMD_MOE") == nullptr);
         return on;
     }
 
@@ -4455,7 +4457,8 @@ struct Qwen4GpuEngine::Impl {
         };
 
         const size_t off_ple_hist = alloc2(static_cast<size_t>(PLE_CONV_HIST) * HC_DIM * sizeof(float));
-        gdn_fp16_on = (std::getenv("QWEN4_NO_GDN_FP16") == nullptr);
+        // Default FP32 GDN recurrent state: FP16 state overflows/diverges at il=14 on long Heretic-v2 prompts (opt-in via QWEN4_GDN_FP16=1).
+        gdn_fp16_on = (env_int("QWEN4_GDN_FP16", 0) != 0) && (std::getenv("QWEN4_NO_GDN_FP16") == nullptr);
         std::array<size_t, N_RECR_LAYERS> off_recr_conv{}, off_recr_ssm{};
         for (int i = 0; i < N_RECR_LAYERS; ++i) {
             off_recr_conv[i] = alloc2(static_cast<size_t>(gpu::SSM_CONV_RING) * SSM_CONV_DIM * sizeof(float));
