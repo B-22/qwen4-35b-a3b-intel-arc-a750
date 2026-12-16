@@ -6390,7 +6390,7 @@ struct Qwen4GpuEngine::Impl {
             kv.v4_pages = kv_v4_on;
             kv.vram_rows_dev = d_qsa_vram_rows;
             static const bool pf_hcache_on = std::getenv("QWEN4_NO_PF_HCACHE") == nullptr;
-            if (pf_hcache_on && qsa_hc_blocks > 0 && !hcache_off()) {
+            if (!safe_prefill_once && pf_hcache_on && qsa_hc_blocks > 0 && !hcache_off()) {
                 kv = with_hcache(kv, qi);
             }
             constexpr size_t QROW = static_cast<size_t>(N_Q_HEADS) * HEAD_DIM;
@@ -6410,7 +6410,7 @@ struct Qwen4GpuEngine::Impl {
                 if (max_nv > IDX_TOP_BLOCKS) {
                     static const bool no_idx_xmx = std::getenv("QWEN4_NO_IDX_XMX") != nullptr;
                     qp_step(0, [&]{
-                        if (!no_idx_xmx && cnt >= 16 && max_nv >= 2048 && !gpu::xmx_disabled()) {
+                        if (!safe_prefill_once && !no_idx_xmx && cnt >= 16 && max_nv >= 2048 && !gpu::xmx_disabled()) {
                             gpu::launch_qsa_indexer_score_xmx(
                                 q_compute, d_idx_q + static_cast<size_t>(c0) * IDX_HEADS * IDX_DIM,
                                 d_qsa_pooled_k[qi], d_idx_scores, cnt, max_nv);
@@ -6435,7 +6435,7 @@ struct Qwen4GpuEngine::Impl {
                 }
                 qp_step(3, [&]{
                     static const bool no_qsa_xmx = (std::getenv("QWEN4_NO_QSA_XMX") != nullptr);
-                    if (!no_qsa_xmx) {
+                    if (!safe_prefill_once && !no_qsa_xmx) {
                         gpu::launch_qsa_attn_sel_esimd_xmx<0, PF_ATTN_SPLITS, 16>(
                             q_compute, d_qsa_q + static_cast<size_t>(c0) * QROW, nullptr, kv,
                             d_pf_sel_pos, d_pf_sel_n, d_pf_part_o, d_pf_part_ml, cnt);
@@ -8441,6 +8441,21 @@ struct Qwen4GpuEngine::Impl {
                 qsa_layer_gpu(il, host_state, host_state.n_pos, n_tokens, verify_pair, dbg);
                 if (has_dbg && il == 3) {
                     dump_gpu_f32_tensor(q_compute, h_io_stage, h_io_bytes, dbg, "attn_output-3", d_block_out, D_MODEL, n_tokens, 1);
+                }
+            }
+            if (safe_prefill_once && n_tokens > 1) {
+                static thread_local int32_t nan_logged_fwd = -1;
+                if (nan_logged_fwd != static_cast<int32_t>(current_fwd_id)) {
+                    float chk[D_MODEL];
+                    q_compute.memcpy(chk, d_block_out + static_cast<size_t>(n_tokens - 1) * D_MODEL, sizeof(chk)).wait_and_throw();
+                    for (int32_t k = 0; k < D_MODEL; ++k) {
+                        if (!std::isfinite(chk[k])) {
+                            std::fprintf(stderr, "[NaN-PINPOINT] first non-finite at il=%d (%s) stage=ATTN k=%d n_tokens=%d base_pos=%d qsa_vram_rows=%d kv_grow=%d\n",
+                                         il, is_recr_layer(il) ? "GDN" : "QSA", k, n_tokens, host_state.n_pos, qsa_vram_rows, qsa_vram_slabs_used);
+                            nan_logged_fwd = static_cast<int32_t>(current_fwd_id);
+                            break;
+                        }
+                    }
                 }
             }
             if (dbg_t && current_fwd_id == 2 && n_tokens == 1) {
