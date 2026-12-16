@@ -159,6 +159,7 @@ public:
     static ForwardCapture no_capture;
 
     bool init(const Qwen4Weights & weights, const GpuOptions & opts, std::string & err);
+    void set_safe_prefill(bool enabled);
     void reset_state(Qwen4State & host_state);
     Qwen4PrefixState save_prefix(const Qwen4State & host_state);
     void restore_prefix(Qwen4State & host_state, const Qwen4PrefixState & prefix);

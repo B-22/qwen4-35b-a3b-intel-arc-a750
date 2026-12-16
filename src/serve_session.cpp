@@ -899,6 +899,41 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
             return true;
         };
 
+        auto has_finite_logits = [](const std::vector<float> & v) {
+            for (float x : v) if (std::isfinite(x)) return true;
+            return false;
+        };
+        if (!has_finite_logits(logits_)) {
+            std::fprintf(stderr,
+                "[NaN-GUARD] non-finite logits after prefill (pt=%zu reused=%d slot=%zu n_pos=%d); resetting and retrying with safe prefill\n",
+                prompt.tokens.size(), result.cached_tokens, active_slot_, s.state.n_pos);
+            forget_cache();
+#ifdef QWEN4_ENABLE_SYCL
+            if (use_gpu_) gpu_.set_safe_prefill(true);
+#endif
+            struct SafePrefillReset {
+                ServeSession & self;
+                ~SafePrefillReset() {
+#ifdef QWEN4_ENABLE_SYCL
+                    if (self.use_gpu_) self.gpu_.set_safe_prefill(false);
+#endif
+                }
+            } safe_guard{*this};
+            result.cached_tokens = prefill(prompt, false, alive, &result.telemetry);
+            if (result.cached_tokens < 0) {
+                result.finish = FinishReason::cancelled;
+                return result;
+            }
+            if (speculating) {
+                draft_prompt = s.draft->checkpoint();
+#ifdef QWEN4_ENABLE_SYCL
+                if (use_gpu_ && !std::getenv("QWEN4_NO_MTP_GPU")) {
+                    gpu_draft = gpu_.mtp_draft_sync(s.draft->qsa_state(), s.draft->position(), 0);
+                    gpu_draft_prefix_ = gpu_draft ? s.draft->position() : 0;
+                }
+#endif
+            }
+        }
         int32_t next = sampler.sample(logits_);
         int32_t pending = -1;
         // Adaptive MTP: empirical breakeven on A750 is a > T_MTP/T_normal - 1 (~36%).

@@ -640,3 +640,19 @@ experiments:
       ctx_32k: "1875.87 / 69.91 tok/s (decode +3.33 vs 66.58)"
       quality_5domain: "5/5 ALL PASS"
     doc: src/moe_bridge.cpp
+
+  - id: PROD-022
+    date: "2026-12-16"
+    category: stability
+    title: "GDN FP16 溢出防护 + Layer-Major MTP d_emb 越界读修复 + 非有限 logits 自愈"
+    status: verified_prod
+    evidence_level: end_to_end
+    commit_or_branch: perf/strata-sycl-opt
+    root_cause: "1) GDN FP16 递归状态写回与 WY V3 中间量(T/P/RHS/U/U_scaled)未 clamp 到 [-65504,65504] 且 pow2_scale_for_fp16 shift 下限仅 -14，长文本/高激活模型(Heretic-v2)下易溢出成 Inf 再传播为 NaN；2) run_layer_major_prefill 仅分配 4096 行 d_emb，但 mtp_prefill_qsa_gpu/eh 在 n_tokens>4096 时越界读取 d_emb 之后缓冲区；3) kv_grow 预借缺少 any_host_page 检查。同时在 serve_session 增加非有限 logits 诊断日志与安全 prefill 自动重试。"
+    fallback_env: "QWEN4_NO_GDN_FP16=1, QWEN4_NO_GDN_WY=1"
+    retest_condition: "修改 GDN FP16/WY、Layer-Major MTP prefill 或 kv_grow 后重跑 5 域质量回归与 22K 63-tool DSH 回归"
+    metrics:
+      quality_5domain: "5/5 ALL PASS"
+      dsh_22k_63tools_high_stream: "5/5 PASS (12.8-15.3s, MTP accept 0.70-1.00)"
+      hist_failed_replay_11k_15k_18k_40k: "4/4 PASS"
+    doc: src/gpu_backend.cpp

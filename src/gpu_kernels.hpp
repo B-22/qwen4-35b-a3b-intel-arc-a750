@@ -2663,7 +2663,7 @@ inline sycl::float4 load_ssm4(const StateT * row, int idx) {
 template <typename StateT>
 inline void store_ssm4(StateT * row, int idx, sycl::float4 v) {
     if constexpr (std::is_same_v<StateT, sycl::half>) {
-        reinterpret_cast<sycl::half4 *>(row)[idx] = v.template convert<sycl::half>();
+        reinterpret_cast<sycl::half4 *>(row)[idx] = sycl::clamp(v, -65504.0f, 65504.0f).template convert<sycl::half>();
     } else {
         reinterpret_cast<sycl::float4 *>(row)[idx] = v;
     }

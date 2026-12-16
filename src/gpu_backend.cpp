@@ -3151,6 +3151,7 @@ struct Qwen4GpuEngine::Impl {
     bool kv_i8_on = false;
     bool kv_v4_on = false;
     bool kv_grow_on = false;
+    bool safe_prefill_once = false;
     int32_t kv_grow_max_pages = 10;
     int32_t qsa_vram_slabs_used = 0;
     std::vector<std::vector<uint8_t *>> qsa_borrowed_slot_groups;
@@ -4997,7 +4998,7 @@ struct Qwen4GpuEngine::Impl {
             for (int32_t ri = 0; ri < N_RECR_LAYERS; ++ri) {
                 const float * src = prefix.recurrent.recr[ri].ssm_state.data();
                 sycl::half * dst = tmp_half[ri].data();
-                for (size_t i = 0; i < ssm_cnt; ++i) dst[i] = static_cast<sycl::half>(src[i]);
+                for (size_t i = 0; i < ssm_cnt; ++i) dst[i] = static_cast<sycl::half>(std::clamp(src[i], -65504.0f, 65504.0f));
             }
         }
         try {
@@ -7370,7 +7371,7 @@ struct Qwen4GpuEngine::Impl {
             ForwardCapture & capture) {
         static const bool lm_disabled = (std::getenv("QWEN4_NO_LAYER_MAJOR") != nullptr);
         constexpr int32_t SUB_CHUNK = LM_CHUNK;
-        if (lm_disabled || !pf_borrow_on || !layer_major_size(n_tokens)) return false;
+        if (lm_disabled || safe_prefill_once || !pf_borrow_on || !layer_major_size(n_tokens)) return false;
 
         const UnionOffsets uoff_sub = compute_union_for(SUB_CHUNK, false);
         size_t poff = 0;
@@ -7435,7 +7436,11 @@ struct Qwen4GpuEngine::Impl {
             const int32_t end_pg  = (end_pos - 1) / KV_PAGE_TOKENS;
             for (int32_t pg = 1; pg <= end_pg && pg < qsa_max_pages && qsa_vram_slabs_used < kv_grow_max_pages; ++pg) {
                 if (!qsa_page_in_vram[pg]) {
-                    qsa_borrow_vram_page(pg);
+                    bool any_host_page = false;
+                    for (int32_t qi = 0; qi < N_QSA_LAYERS; ++qi) {
+                        if (h_qsa_k_pages[qi][pg]) { any_host_page = true; break; }
+                    }
+                    if (!any_host_page) qsa_borrow_vram_page(pg);
                 }
             }
         }
@@ -7967,10 +7972,10 @@ struct Qwen4GpuEngine::Impl {
                 }
                 if (d_mtp.eh_proj) {
                     if (capture.mtp_qsa && !std::getenv("QWEN4_NO_MTP_QSA_GPU_PREFILL")) {
-                        mtp_prefill_qsa_gpu(n_tokens, capture.mtp_prev, *capture.mtp_qsa, capture.mtp_pos);
+                        mtp_prefill_qsa_gpu(n_tokens, capture.mtp_prev, *capture.mtp_qsa, capture.mtp_pos, tokens, capture.emb_overrides);
                         capture.mtp_qsa_filled = true;
                     } else if (capture.mtp_res) {
-                        mtp_prefill_eh(n_tokens, capture.mtp_prev, capture.mtp_res);
+                        mtp_prefill_eh(n_tokens, capture.mtp_prev, capture.mtp_res, tokens, capture.emb_overrides);
                         capture.mtp_res_filled = true;
                     }
                 }
@@ -7992,10 +7997,10 @@ struct Qwen4GpuEngine::Impl {
                 }
                 if (d_mtp.eh_proj) {
                     if (capture.mtp_qsa && !std::getenv("QWEN4_NO_MTP_QSA_GPU_PREFILL")) {
-                        mtp_prefill_qsa_gpu(n_tokens, capture.mtp_prev, *capture.mtp_qsa, capture.mtp_pos);
+                        mtp_prefill_qsa_gpu(n_tokens, capture.mtp_prev, *capture.mtp_qsa, capture.mtp_pos, tokens, capture.emb_overrides);
                         capture.mtp_qsa_filled = true;
                     } else if (capture.mtp_res) {
-                        mtp_prefill_eh(n_tokens, capture.mtp_prev, capture.mtp_res);
+                        mtp_prefill_eh(n_tokens, capture.mtp_prev, capture.mtp_res, tokens, capture.emb_overrides);
                         capture.mtp_res_filled = true;
                     }
                 }
@@ -8394,7 +8399,7 @@ struct Qwen4GpuEngine::Impl {
                             recr_conv_ring_pos[ri] = verify_pair ? (recr_conv_ring_pos[ri] + 2) & gpu::SSM_CONV_RING_MASK : 3;
                             gpu::launch_deltanet_l2_norm_qk(q_compute, d_gdn_conv_out, chunk);
                             static const bool gdn_wy_on = (std::getenv("QWEN4_NO_GDN_WY") == nullptr);
-                            if (gdn_wy_on && !verify_pair && chunk >= 64) {
+                            if (gdn_wy_on && !safe_prefill_once && !verify_pair && chunk >= 64) {
                                 gpu::launch_gdn_wy_prep_v3_esimd(
                                     q_compute, d_gdn_conv_out, ba_c, dl.ssm_dt_bias, dl.ssm_a,
                                     d_gdn_wy_recs, d_gdn_wy_qk, chunk);
@@ -8708,13 +8713,16 @@ struct Qwen4GpuEngine::Impl {
     // result (Qwen4MtpDraft::forward_prefill) instead of the eh_proj matmul on the CPU. Runs
     // after the forward, in the union scratch, in pieces that fit it. QWEN4_NO_MTP_GPU_PREFILL=1
     // leaves the whole draft prefill on the host.
-    void mtp_prefill_eh(int32_t n_tokens, const float * h_prev0, float * h_out) {
+    void mtp_prefill_eh(int32_t n_tokens, const float * h_prev0, float * h_out,
+                        const int32_t * lm_tokens = nullptr, const float * const * lm_emb_overrides = nullptr) {
         constexpr size_t EH = 2 * D_MODEL;
         constexpr size_t per_tok = D_MODEL * sizeof(float)                               // emb
                                  + HC_MULT * EH * sizeof(float)                          // eh rows
                                  + static_cast<size_t>(HC_DIM) * sizeof(float) + 3 * 64; // res + align
         const size_t head = align_up(static_cast<size_t>(HC_DIM) * sizeof(float), 64);
-        const int32_t piece = static_cast<int32_t>(std::clamp<size_t>((d_union_bytes - head) / per_tok, 1, n_tokens));
+        const size_t max_u_piece = (d_union_bytes > head) ? ((d_union_bytes - head) / per_tok) : 1;
+        const size_t max_io_piece = (h_io_bytes > 4096) ? ((h_io_bytes - 4096) / (static_cast<size_t>(HC_DIM) * sizeof(float))) : 1;
+        const int32_t piece = static_cast<int32_t>(std::clamp<size_t>(std::min(max_u_piece, max_io_piece), 1, n_tokens));
         float * d_prev0 = reinterpret_cast<float *>(d_union_base);
         uint8_t * base = d_union_base + head;
         float * d_e  = reinterpret_cast<float *>(base);
@@ -8723,9 +8731,24 @@ struct Qwen4GpuEngine::Impl {
             reinterpret_cast<uint8_t *>(d_eh) + align_up(static_cast<size_t>(piece) * HC_MULT * EH * sizeof(float), 64));
         std::memcpy(h_io_stage, h_prev0, static_cast<size_t>(HC_DIM) * sizeof(float));
         q_compute.memcpy(d_prev0, h_io_stage, static_cast<size_t>(HC_DIM) * sizeof(float)).wait_and_throw();
+        const size_t emb_row_bytes = (static_cast<size_t>(D_MODEL) / 256) * sizeof(BlockQ5_K);
         for (int32_t c0 = 0; c0 < n_tokens; c0 += piece) {
             const int32_t cnt = std::min(piece, n_tokens - c0);
-            q_compute.memcpy(d_e, d_emb + static_cast<size_t>(c0) * D_MODEL, static_cast<size_t>(cnt) * D_MODEL * sizeof(float));
+            if (lm_tokens) {
+                float * h_emb = reinterpret_cast<float *>(h_io_stage);
+                for (int32_t t = 0; t < cnt; ++t) {
+                    const int32_t gt = c0 + t;
+                    if (lm_emb_overrides && lm_emb_overrides[gt]) {
+                        std::memcpy(h_emb + static_cast<size_t>(t) * D_MODEL, lm_emb_overrides[gt], D_MODEL * sizeof(float));
+                    } else {
+                        dequantize_row(GGMLType::Q5_K, weights->token_embd.data + static_cast<size_t>(lm_tokens[gt]) * emb_row_bytes,
+                                       h_emb + static_cast<size_t>(t) * D_MODEL, D_MODEL);
+                    }
+                }
+                q_compute.memcpy(d_e, h_emb, static_cast<size_t>(cnt) * D_MODEL * sizeof(float)).wait_and_throw();
+            } else {
+                q_compute.memcpy(d_e, d_emb + static_cast<size_t>(c0) * D_MODEL, static_cast<size_t>(cnt) * D_MODEL * sizeof(float));
+            }
             gpu::mtp::launch_mtp_rmsnorm_row(q_compute, d_e, d_mtp.enorm, cnt);
             if (c0 == 0) {
                 gpu::mtp::launch_mtp_eh_input(q_compute, d_e, d_prev0, d_mtp.hnorm, d_eh, 1);
@@ -8748,7 +8771,8 @@ struct Qwen4GpuEngine::Impl {
     // Full GPU prefill of the MTP draft layer's QSA KV & indexer_k history.
     // Runs eh_proj -> hc_mix -> attn_k/attn_v/indexer_k -> k_norm+RoPE+FP16 on GPU,
     // downloading only the compact FP16 K/V (2 KB/tok) and idx_k (512 B/tok) to host mtp_qsa.
-    void mtp_prefill_qsa_gpu(int32_t n_tokens, const float * h_prev0, QsaLayerState & mtp_qsa, int32_t mtp_start_pos) {
+    void mtp_prefill_qsa_gpu(int32_t n_tokens, const float * h_prev0, QsaLayerState & mtp_qsa, int32_t mtp_start_pos,
+                             const int32_t * lm_tokens = nullptr, const float * const * lm_emb_overrides = nullptr) {
         constexpr size_t EH = 2 * D_MODEL;
         constexpr int32_t KV_ROWS = N_KV_HEADS * HEAD_DIM;
         constexpr size_t stage1_per_tok = D_MODEL * sizeof(float) + HC_MULT * EH * sizeof(float) + 256;
@@ -8768,8 +8792,11 @@ struct Qwen4GpuEngine::Impl {
         constexpr size_t per_tok = static_cast<size_t>(HC_DIM) * sizeof(float)                     // d_r
                                  + (stage1_per_tok > stage2_per_tok ? stage1_per_tok : stage2_per_tok) + 1024;
         const size_t head = align_up(static_cast<size_t>(HC_DIM) * sizeof(float), 64);
-        const size_t io_per_tok = static_cast<size_t>(KV_ROWS) * 2 * sizeof(uint16_t)
-                                + static_cast<size_t>(IDX_DIM) * sizeof(float) + 256;
+        const size_t dl_io_per_tok = static_cast<size_t>(KV_ROWS) * 2 * sizeof(uint16_t)
+                                   + static_cast<size_t>(IDX_DIM) * sizeof(float) + 256;
+        const size_t io_per_tok = lm_tokens
+            ? std::max(dl_io_per_tok, static_cast<size_t>(D_MODEL) * sizeof(float) + 256)
+            : dl_io_per_tok;
         const size_t max_u_piece  = (d_union_bytes > head + 4096) ? ((d_union_bytes - head - 4096) / per_tok) : 1;
         const size_t max_io_piece = (h_io_bytes > 4096) ? ((h_io_bytes - 4096) / io_per_tok) : 1;
         const int32_t piece = static_cast<int32_t>(std::clamp<size_t>(std::min(max_u_piece, max_io_piece), 1, n_tokens));
@@ -8811,10 +8838,25 @@ struct Qwen4GpuEngine::Impl {
         q_compute.memcpy(d_prev0, h_io_stage, static_cast<size_t>(HC_DIM) * sizeof(float)).wait_and_throw();
 
         const float * idx_k_norm_w = weights->mtp->layer.indexer_k_norm.as<float>();
+        const size_t emb_row_bytes = (static_cast<size_t>(D_MODEL) / 256) * sizeof(BlockQ5_K);
 
         for (int32_t c0 = 0; c0 < n_tokens; c0 += piece) {
             const int32_t cnt = std::min(piece, n_tokens - c0);
-            q_compute.memcpy(d_e, d_emb + static_cast<size_t>(c0) * D_MODEL, static_cast<size_t>(cnt) * D_MODEL * sizeof(float));
+            if (lm_tokens) {
+                float * h_emb = reinterpret_cast<float *>(h_io_stage);
+                for (int32_t t = 0; t < cnt; ++t) {
+                    const int32_t gt = c0 + t;
+                    if (lm_emb_overrides && lm_emb_overrides[gt]) {
+                        std::memcpy(h_emb + static_cast<size_t>(t) * D_MODEL, lm_emb_overrides[gt], D_MODEL * sizeof(float));
+                    } else {
+                        dequantize_row(GGMLType::Q5_K, weights->token_embd.data + static_cast<size_t>(lm_tokens[gt]) * emb_row_bytes,
+                                       h_emb + static_cast<size_t>(t) * D_MODEL, D_MODEL);
+                    }
+                }
+                q_compute.memcpy(d_e, h_emb, static_cast<size_t>(cnt) * D_MODEL * sizeof(float)).wait_and_throw();
+            } else {
+                q_compute.memcpy(d_e, d_emb + static_cast<size_t>(c0) * D_MODEL, static_cast<size_t>(cnt) * D_MODEL * sizeof(float));
+            }
             gpu::mtp::launch_mtp_rmsnorm_row(q_compute, d_e, d_mtp.enorm, cnt);
             if (c0 == 0) {
                 gpu::mtp::launch_mtp_eh_input(q_compute, d_e, d_prev0, d_mtp.hnorm, d_eh, 1);
@@ -10194,6 +10236,10 @@ bool Qwen4GpuEngine::init(const Qwen4Weights & weights, const GpuOptions & opts,
         impl_.reset();
         return false;
     }
+}
+
+void Qwen4GpuEngine::set_safe_prefill(bool enabled) {
+    if (impl_) impl_->safe_prefill_once = enabled;
 }
 
 void Qwen4GpuEngine::reset_state(Qwen4State & host_state) {

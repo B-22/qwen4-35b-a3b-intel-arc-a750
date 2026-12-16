@@ -74,9 +74,18 @@ SYCL_ESIMD_FUNCTION inline void pow2_scale_for_fp16(float max_abs, float & scale
     int32_t exp_val = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127;
     int32_t shift = 2 - exp_val;
     if (shift > 14) shift = 14;
-    if (shift < -14) shift = -14;
+    if (shift < -120) shift = -120;
     scale     = sycl::bit_cast<float>(static_cast<uint32_t>(shift + 127) << 23);
     inv_scale = sycl::bit_cast<float>(static_cast<uint32_t>(-shift + 127) << 23);
+}
+
+template <int N>
+SYCL_ESIMD_FUNCTION inline sycl::ext::intel::esimd::simd<sycl::half, N>
+to_fp16_clamped(sycl::ext::intel::esimd::simd<float, N> v) {
+    namespace esimd = sycl::ext::intel::esimd;
+    v = esimd::max(esimd::min(v, esimd::simd<float, N>(65504.0f)), esimd::simd<float, N>(-65504.0f));
+    esimd::simd<sycl::half, N> h = v;
+    return h;
 }
 
 template <typename StateT>
@@ -95,7 +104,7 @@ SYCL_ESIMD_FUNCTION inline void
 store_state16(StateT * ptr, sycl::ext::intel::esimd::simd<float, 16> v) {
     namespace esimd = sycl::ext::intel::esimd;
     if constexpr (std::is_same_v<StateT, sycl::half>) {
-        esimd::simd<sycl::half, 16> h = v;
+        esimd::simd<sycl::half, 16> h = to_fp16_clamped<16>(v);
         esimd::block_store<sycl::half, 16>(ptr, h);
     } else {
         esimd::block_store<float, 16>(ptr, v);
@@ -369,8 +378,8 @@ inline void launch_gdn_wy_prep_v3_esimd(
                     #pragma unroll
                     for (int r = 0; r < 2; ++r) {
                         const int32_t t = lid + r * 16;
-                        esimd::simd<sycl::half, 32> th = esimd::slm_block_load<float, 32>(SLM_T + static_cast<uint32_t>(t * 128)) * t_scale;
-                        esimd::simd<sycl::half, 32> ph = esimd::slm_block_load<float, 32>(SLM_P + static_cast<uint32_t>(t * 128)) * p_scale;
+                        esimd::simd<sycl::half, 32> th = gdn_wy_detail::to_fp16_clamped<32>(esimd::slm_block_load<float, 32>(SLM_T + static_cast<uint32_t>(t * 128)) * t_scale);
+                        esimd::simd<sycl::half, 32> ph = gdn_wy_detail::to_fp16_clamped<32>(esimd::slm_block_load<float, 32>(SLM_P + static_cast<uint32_t>(t * 128)) * p_scale);
                         esimd::block_store<sycl::half, 32>(&rec.t_f16[t][0], th);
                         esimd::block_store<sycl::half, 32>(&rec.p_f16[t][0], ph);
                     }
@@ -537,7 +546,7 @@ inline void launch_gdn_wy_scan_v3_esimd(
                         }
                         const float bi  = static_cast<float>(beta_r[i]);
                         const float egi = static_cast<float>(expg_r[i]);
-                        esimd::simd<sycl::half, 8> rhs_h = bi * (v_val - egi * ks0_acc.template select<8, 1>(i * 8));
+                        esimd::simd<sycl::half, 8> rhs_h = gdn_wy_detail::to_fp16_clamped<8>(bi * (v_val - egi * ks0_acc.template select<8, 1>(i * 8)));
                         esimd::slm_block_store<sycl::half, 8>(SLM_RHS + static_cast<uint32_t>((t * 32 + c_tile * 8) * 2), rhs_h);
                     }
                     esimd::barrier();
@@ -567,10 +576,10 @@ inline void launch_gdn_wy_scan_v3_esimd(
                         for (int i = 0; i < 8; ++i) {
                             const int32_t t = r_tile * 8 + i;
                             esimd::simd<float, 8> u_row = u_acc.template select<8, 1>(i * 8);
-                            esimd::simd<sycl::half, 8> u_h = u_row;
+                            esimd::simd<sycl::half, 8> u_h = gdn_wy_detail::to_fp16_clamped<8>(u_row);
                             esimd::slm_block_store<sycl::half, 8>(SLM_U + static_cast<uint32_t>((t * 32 + c_tile * 8) * 2), u_h);
                             const float egmi = static_cast<float>(expgm_r[i]);
-                            us_blk.template select<8, 1>(i * 8) = u_row * egmi;
+                            us_blk.template select<8, 1>(i * 8) = gdn_wy_detail::to_fp16_clamped<8>(u_row * egmi);
                         }
                         // Transpose 8x8 half in registers -> 8 vector stores of 8 halves to SLM_US_T[c_tile*8+j, r_tile*8..+7]
                         #pragma unroll
