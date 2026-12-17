@@ -5445,6 +5445,9 @@ struct Qwen4GpuEngine::Impl {
 
     bool qsa_borrow_vram_page(int32_t pg) {
         if (!kv_grow_on || pg < 1 || qsa_vram_slabs_used >= kv_grow_max_pages) return false;
+        // Pending expert promotions may still be writing into Pool 3 tail slots; land
+        // them before converting those slots into elastic VRAM KV pages.
+        flush_promotions();
         const size_t k_page_bytes = static_cast<size_t>(KV_PAGE_TOKENS) * qsa_page_row_bytes();
         const size_t v_page_bytes = static_cast<size_t>(KV_PAGE_TOKENS) * qsa_page_v_row_bytes();
         const size_t slab_bytes = static_cast<size_t>(N_QSA_LAYERS) * (k_page_bytes + v_page_bytes);
@@ -8087,10 +8090,7 @@ struct Qwen4GpuEngine::Impl {
                 const size_t new_n = slots.size() - need_slots;
                 uint8_t * base = slots[new_n].ptr;
                 if (slots.back().ptr == base + (need_slots - 1) * EXP_TOTAL_BYTES) {
-                    if (g_exec) {
-                        promo_drain();
-                        promo_apply_upto(UINT64_MAX);
-                    }
+                    flush_promotions();
                     q_compute.wait_and_throw();
                     q_dma.wait_and_throw();
                     pf_borrowed_ptrs.reserve(need_slots);

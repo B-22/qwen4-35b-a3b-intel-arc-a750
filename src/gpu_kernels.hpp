@@ -1920,7 +1920,7 @@ inline void launch_hc_combine_rmsnorm_f16(
                 const float v0 = (xv.x() * inv) * wv.x();
                 const float v1 = (xv.y() * inv) * wv.y();
                 *reinterpret_cast<sycl::half2 *>(df + i0) = sycl::half2(static_cast<sycl::half>(v0), static_cast<sycl::half>(v1));
-                quantize_block_q8_1_sg16(sg, lid, v0, v1, dst_q8 + static_cast<size_t>(g) * nb32 + blk);
+                if (dst_q8) quantize_block_q8_1_sg16(sg, lid, v0, v1, dst_q8 + static_cast<size_t>(g) * nb32 + blk);
             }
         });
 }
