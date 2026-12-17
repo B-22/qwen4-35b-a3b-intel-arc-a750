@@ -757,79 +757,134 @@ struct VisionEncoder::Impl {
                            d_x_bf16, D,
                            0.0f, d_qkv, 3 * D);
 
-                // 2c. Add QKV bias + apply 2D axial Vision RoPE on Q and K (in-place)
-                // Layout of d_qkv row p: [Q(16x72), K(16x72), V(16x72)]
+                // 2c. Add QKV bias + 2D axial Vision RoPE + transpose-pack into BF16 head-major [n_pairs, H, S_frame, HD].
+                // Packed Q/K/V needs 3*S*D*2 bytes (S*6912 B), fitting cleanly inside idle d_mlp_bf16 (max_S*8608 B),
+                // which frees the entire d_work_head (max_S*17216 B) for tiled XMX attention scores/probs.
+                bf16 * d_q_pack = d_mlp_bf16;
+                bf16 * d_k_pack = d_q_pack + static_cast<size_t>(S) * D;
+                bf16 * d_v_pack = d_k_pack + static_cast<size_t>(S) * D;
                 q.parallel_for(sycl::range<2>(static_cast<size_t>(S), static_cast<size_t>(H)),
                                [=](sycl::id<2> idx) {
                     const int32_t p = static_cast<int32_t>(idx[0]);
                     const int32_t h = static_cast<int32_t>(idx[1]);
+                    const int32_t pair = p / S_frame;
                     const int32_t fp = p % S_frame;
                     const float * cp = d_rope_cos + static_cast<size_t>(fp) * SP;
                     const float * sp = d_rope_sin + static_cast<size_t>(fp) * SP;
-                    float * row = d_qkv + static_cast<size_t>(p) * 3 * D;
-                    float * qh = row + h * HD;
-                    float * kh = row + D + h * HD;
-                    float * vh = row + 2 * D + h * HD;
+                    const float * row = d_qkv + static_cast<size_t>(p) * 3 * D;
+                    const float * qh = row + h * HD;
+                    const float * kh = row + D + h * HD;
+                    const float * vh = row + 2 * D + h * HD;
                     const float * qb = qkv_b + h * HD;
                     const float * kb = qkv_b + D + h * HD;
                     const float * vb = qkv_b + 2 * D + h * HD;
+                    const size_t dst_off = (static_cast<size_t>(pair * H + h) * S_frame + fp) * HD;
+                    bf16 * qd = d_q_pack + dst_off;
+                    bf16 * kd = d_k_pack + dst_off;
+                    bf16 * vd = d_v_pack + dst_off;
                     for (int32_t j = 0; j < SP; ++j) {
                         const float c = cp[j], s = sp[j];
                         const float q0 = qh[j] + qb[j];
                         const float q1 = qh[j + SP] + qb[j + SP];
-                        qh[j]      = q0 * c - q1 * s;
-                        qh[j + SP] = q1 * c + q0 * s;
+                        qd[j]      = bf16(q0 * c - q1 * s);
+                        qd[j + SP] = bf16(q1 * c + q0 * s);
 
                         const float k0 = kh[j] + kb[j];
                         const float k1 = kh[j + SP] + kb[j + SP];
-                        kh[j]      = k0 * c - k1 * s;
-                        kh[j + SP] = k1 * c + k0 * s;
+                        kd[j]      = bf16(k0 * c - k1 * s);
+                        kd[j + SP] = bf16(k1 * c + k0 * s);
 
-                        vh[j]      += vb[j];
-                        vh[j + SP] += vb[j + SP];
+                        vd[j]      = bf16(vh[j] + vb[j]);
+                        vd[j + SP] = bf16(vh[j + SP] + vb[j + SP]);
                     }
                 });
 
-                // 2d. Bidirectional Multi-Head Attention per temporal segment (online softmax, 0 O(S^2) VRAM)
-                // One work-item per (token p, head h) -> parallel across S * H (e.g. 4096 * 16 = 65536 work-items!)
-                q.parallel_for(sycl::range<2>(static_cast<size_t>(S), static_cast<size_t>(H)),
-                               [=](sycl::id<2> idx) {
-                    const int32_t p = static_cast<int32_t>(idx[0]);
-                    const int32_t h = static_cast<int32_t>(idx[1]);
-                    const int32_t seg_start = (p / S_frame) * S_frame;
-                    const int32_t seg_end = seg_start + S_frame;
+                // 2d. Tiled Bidirectional Multi-Head Attention via oneMKL XMX BF16 gemm_batch (FP32 accumulate + FP32 softmax).
+                // Reuses freed d_work_head for tile scores (FP32) + probs (BF16), zero extra VRAM.
+                const size_t work_head_bytes = static_cast<size_t>(max_S) * work_head_per_patch;
+                const size_t score_stride_elems = static_cast<size_t>(std::max(S_frame, HD));
+                const size_t bytes_per_qrow = static_cast<size_t>(H) * (score_stride_elems * 4 + static_cast<size_t>(S_frame) * 2);
+                int32_t bq = static_cast<int32_t>((work_head_bytes > 512 ? work_head_bytes - 512 : 0) / bytes_per_qrow);
+                bq = std::max(1, std::min(bq, S_frame));
+                if (bq >= 32 && bq < S_frame) bq = (bq / 16) * 16;
 
-                    const float * qv = d_qkv + static_cast<size_t>(p) * 3 * D + h * HD;
-                    float q_reg[72];
-                    float acc[72];
-                    for (int32_t j = 0; j < 72; ++j) {
-                        q_reg[j] = qv[j] * attn_scale;
-                        acc[j] = 0.0f;
-                    }
+                for (int32_t pair = 0; pair < n_pairs; ++pair) {
+                    const size_t frame_off = static_cast<size_t>(pair) * S_frame * D;
+                    bf16 * q_frame = d_q_pack + frame_off;
+                    bf16 * k_frame = d_k_pack + frame_off;
+                    bf16 * v_frame = d_v_pack + frame_off;
+                    const std::int64_t qkv_stride = static_cast<std::int64_t>(S_frame) * HD;
 
-                    float m_max = -1e30f;
-                    float l_sum = 0.0f;
-                    for (int32_t kp = seg_start; kp < seg_end; ++kp) {
-                        const float * kv = d_qkv + static_cast<size_t>(kp) * 3 * D + D + h * HD;
-                        float dot = 0.0f;
-                        for (int32_t j = 0; j < 72; ++j) dot += q_reg[j] * kv[j];
+                    for (int32_t q0 = 0; q0 < S_frame; q0 += bq) {
+                        const int32_t q_len = std::min(bq, S_frame - q0);
+                        const size_t scores_bytes = align_up(static_cast<size_t>(H) * q_len * score_stride_elems * 4, 256);
+                        float * d_scores = reinterpret_cast<float *>(d_work_head);
+                        bf16  * d_probs  = reinterpret_cast<bf16 *>(d_work_head + scores_bytes);
 
-                        float new_max = (dot > m_max) ? dot : m_max;
-                        float exp_old = sycl::exp(m_max - new_max);
-                        float exp_cur = sycl::exp(dot - new_max);
-                        const float * vv = d_qkv + static_cast<size_t>(kp) * 3 * D + 2 * D + h * HD;
-                        for (int32_t j = 0; j < 72; ++j) {
-                            acc[j] = acc[j] * exp_old + exp_cur * vv[j];
-                        }
-                        l_sum = l_sum * exp_old + exp_cur;
-                        m_max = new_max;
+                        // 2d-1. Scores[h, q_len, S_frame] = attn_scale * Q_tile[h, q_len, HD] @ K[h, S_frame, HD]^T
+                        blas::gemm_batch(q, transpose::T, transpose::N,
+                                         S_frame, q_len, HD,
+                                         attn_scale,
+                                         k_frame, HD, qkv_stride,
+                                         q_frame + static_cast<size_t>(q0) * HD, HD, qkv_stride,
+                                         0.0f,
+                                         d_scores, S_frame, static_cast<std::int64_t>(q_len) * S_frame,
+                                         H);
+
+                        // 2d-2. Row-wise FP32 Softmax -> BF16 probs (one work-group per row, zero register spill)
+                        const size_t n_rows = static_cast<size_t>(H) * q_len;
+                        q.submit([&](sycl::handler & cgh) {
+                            constexpr int WG = 256;
+                            cgh.parallel_for(sycl::nd_range<1>(n_rows * WG, WG),
+                                             [=](sycl::nd_item<1> it) {
+                                const size_t row = it.get_group(0);
+                                const int32_t lid = static_cast<int32_t>(it.get_local_id(0));
+                                float * sr = d_scores + row * S_frame;
+                                bf16  * pr = d_probs  + row * S_frame;
+                                float lmax = -1e30f;
+                                for (int32_t c = lid; c < S_frame; c += WG) {
+                                    float v = sr[c];
+                                    if (v > lmax) lmax = v;
+                                }
+                                const float rmax = sycl::reduce_over_group(it.get_group(), lmax, sycl::maximum<float>());
+                                float lsum = 0.0f;
+                                for (int32_t c = lid; c < S_frame; c += WG) {
+                                    float e = sycl::exp(sr[c] - rmax);
+                                    sr[c] = e;
+                                    lsum += e;
+                                }
+                                const float inv_sum = 1.0f / sycl::reduce_over_group(it.get_group(), lsum, sycl::plus<float>());
+                                for (int32_t c = lid; c < S_frame; c += WG) {
+                                    pr[c] = bf16(sr[c] * inv_sum);
+                                }
+                            });
+                        });
+
+                        // 2d-3. Out_tile[h, q_len, HD] = P_bf16[h, q_len, S_frame] @ V[h, S_frame, HD]
+                        // Reuse d_scores as FP32 output buffer (scores are no longer needed).
+                        float * d_o_tmp = d_scores;
+                        blas::gemm_batch(q, transpose::N, transpose::N,
+                                         HD, q_len, S_frame,
+                                         1.0f,
+                                         v_frame, HD, qkv_stride,
+                                         d_probs, S_frame, static_cast<std::int64_t>(q_len) * S_frame,
+                                         0.0f,
+                                         d_o_tmp, HD, static_cast<std::int64_t>(q_len) * HD,
+                                         H);
+
+                        // 2d-4. Transpose [H, q_len, HD] (FP32) -> d_x_bf16[pair*S_frame + q0 + r, h*HD + j] (BF16)
+                        const size_t total_out = static_cast<size_t>(H) * q_len * HD;
+                        const int32_t base_tok = pair * S_frame + q0;
+                        q.parallel_for(sycl::range<1>(total_out), [=](sycl::id<1> idx) {
+                            const size_t i = idx[0];
+                            const int32_t j = static_cast<int32_t>(i % HD);
+                            const size_t tmp = i / HD;
+                            const int32_t r = static_cast<int32_t>(tmp % q_len);
+                            const int32_t h = static_cast<int32_t>(tmp / q_len);
+                            d_x_bf16[static_cast<size_t>(base_tok + r) * D + h * HD + j] = bf16(d_o_tmp[i]);
+                        });
                     }
-                    const float inv_l = 1.0f / l_sum;
-                    bf16 * out_row = d_x_bf16 + static_cast<size_t>(p) * D + h * HD;
-                    for (int32_t j = 0; j < 72; ++j) {
-                        out_row[j] = bf16(acc[j] * inv_l);
-                    }
-                });
+                }
 
                 // 2e. O Proj GEMM: d_attn_out[S, D] = d_x_bf16[S, D] * w_o[D, D]^T
                 blas::gemm(q, transpose::T, transpose::N,
