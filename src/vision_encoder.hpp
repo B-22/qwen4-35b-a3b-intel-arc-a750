@@ -49,6 +49,8 @@ public:
     bool is_loaded() const;
     std::string path() const;
     const VisionConfig & config() const;
+    // Maximum single-frame patch count (grid_h * grid_w) that fits in scratch_bytes on GPU.
+    int32_t max_frame_patches(size_t scratch_bytes) const;
 
     // Encode a ProcessedMedia (image or paired video) into [vision_tokens, 2048] float32 embeddings.
     // When sycl_queue_ptr != nullptr and scratch_vram != nullptr (>= 280 MiB), runs on Arc GPU

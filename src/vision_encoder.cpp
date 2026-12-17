@@ -522,28 +522,40 @@ struct VisionEncoder::Impl {
         const size_t sz_vecs = (static_cast<size_t>(D) * 6 + static_cast<size_t>(3 * D) + F) * 4;
         const size_t layer_slot_bytes = align_up(sz_qkv + sz_o + sz_up + sz_dn + sz_vecs, 4096); // ~31.0 MB
 
-        // Determine max frame pairs per batch to stay comfortably inside scratch_bytes
-        // Reserve 2 layer slots (62 MB) + 12 MB static (patch_w, pos, rope, biases)
-        const size_t static_reserve = 2 * layer_slot_bytes + 16ull * 1024 * 1024;
-        if (scratch_bytes < static_reserve + 64ull * 1024 * 1024) {
-            err = "insufficient scratch VRAM for GPU vision encoder";
+        // Exact scratch budget accounting with non-overlapping activation buffer aliasing:
+        //   Persistent across layers: d_x (D*4) + d_x_bf16 (D*2)
+        //   Shared work head: d_patch_in (PVALS*2) / d_qkv (3D*4) / d_attn_out (D*4) / d_mlp (F*4)
+        //   Shared work tail: d_mlp_bf16 (F*2) — disjoint from d_mlp (2f) and d_attn_out (2g)
+        const size_t sz_merger_biases = static_cast<size_t>(2 * D + MD + OD) * 4;
+        const size_t fixed_reserve = 2 * layer_slot_bytes +
+                                     align_up(static_cast<size_t>(D) * PVALS * 2, 256) +
+                                     align_up(static_cast<size_t>(D) * 4, 256) +
+                                     align_up(sz_merger_biases, 256) +
+                                     65536; // alignment slack
+        const size_t frame_static_bytes = align_up(static_cast<size_t>(S_frame) * D * 4, 256) +
+                                          2 * align_up(static_cast<size_t>(S_frame) * SP * 4, 256);
+        if (scratch_bytes < fixed_reserve + frame_static_bytes + 4096) {
+            err = "single vision frame exceeds scratch VRAM budget";
             return false;
         }
-        const size_t act_budget = scratch_bytes - static_reserve;
-        // Activation per patch:
-        // x(D*4) + x_bf16(D*2) + qkv(3D*4) + attn_out(D*4) + mlp(F*4) + mlp_bf16(F*2) + patch_in_bf16(PVALS*2)
-        const size_t bytes_per_patch = static_cast<size_t>(D) * (4 + 2 + 12 + 4) +
-                                       static_cast<size_t>(F) * (4 + 2) +
-                                       static_cast<size_t>(PVALS) * 2 + 256;
-        int32_t max_patches_batch = static_cast<int32_t>(act_budget / bytes_per_patch);
-        int32_t max_pairs_batch = std::max(1, max_patches_batch / S_frame);
-        max_pairs_batch = std::min(max_pairs_batch, T_pairs);
+        const size_t act_budget = scratch_bytes - fixed_reserve - frame_static_bytes - 4096;
+        const size_t work_head_per_patch = std::max<size_t>({
+            static_cast<size_t>(F) * 4,
+            static_cast<size_t>(3 * D) * 4,
+            static_cast<size_t>(PVALS) * 2
+        });
+        const size_t bytes_per_patch = static_cast<size_t>(D) * (4 + 2) +
+                                       work_head_per_patch +
+                                       static_cast<size_t>(F) * 2;
+        const int32_t max_patches_batch = static_cast<int32_t>(act_budget / bytes_per_patch);
         if (max_patches_batch < S_frame) {
             err = "single vision frame exceeds scratch VRAM budget";
             return false;
         }
+        int32_t max_pairs_batch = std::max(1, max_patches_batch / S_frame);
+        max_pairs_batch = std::min(max_pairs_batch, T_pairs);
 
-        // Partition scratch_vram cleanly
+        // Partition scratch_vram cleanly with bounds check
         size_t off = 0;
         auto alloc = [&](size_t bytes) -> uint8_t * {
             off = align_up(off, 256);
@@ -557,16 +569,24 @@ struct VisionEncoder::Impl {
 
         float * d_x         = reinterpret_cast<float *>(alloc(static_cast<size_t>(max_S) * D * 4));
         bf16  * d_x_bf16    = reinterpret_cast<bf16  *>(alloc(static_cast<size_t>(max_S) * D * 2));
-        float * d_qkv       = reinterpret_cast<float *>(alloc(static_cast<size_t>(max_S) * 3 * D * 4));
-        float * d_attn_out  = reinterpret_cast<float *>(alloc(static_cast<size_t>(max_S) * D * 4));
-        float * d_mlp       = reinterpret_cast<float *>(alloc(static_cast<size_t>(max_S) * F * 4));
+        // Non-overlapping work region: d_patch_in / d_qkv / d_attn_out / d_mlp share d_work_head;
+        // d_mlp_bf16 follows immediately after so 2f (d_mlp -> d_mlp_bf16) and 2g (d_mlp_bf16 -> d_attn_out) never overlap.
+        uint8_t * d_work_head = alloc(static_cast<size_t>(max_S) * work_head_per_patch);
+        float * d_qkv       = reinterpret_cast<float *>(d_work_head);
+        float * d_attn_out  = reinterpret_cast<float *>(d_work_head);
+        float * d_mlp       = reinterpret_cast<float *>(d_work_head);
+        bf16  * d_patch_in  = reinterpret_cast<bf16  *>(d_work_head);
         bf16  * d_mlp_bf16  = reinterpret_cast<bf16  *>(alloc(static_cast<size_t>(max_S) * F * 2));
-        bf16  * d_patch_in  = reinterpret_cast<bf16  *>(alloc(static_cast<size_t>(max_S) * PVALS * 2));
         bf16  * d_patch_w   = reinterpret_cast<bf16  *>(alloc(static_cast<size_t>(D) * PVALS * 2));
         float * d_patch_b   = reinterpret_cast<float *>(alloc(static_cast<size_t>(D) * 4));
+        float * d_merger_biases = reinterpret_cast<float *>(alloc(sz_merger_biases));
         float * d_frame_pos = reinterpret_cast<float *>(alloc(static_cast<size_t>(S_frame) * D * 4));
         float * d_rope_cos  = reinterpret_cast<float *>(alloc(static_cast<size_t>(S_frame) * SP * 4));
         float * d_rope_sin  = reinterpret_cast<float *>(alloc(static_cast<size_t>(S_frame) * SP * 4));
+        if (off > scratch_bytes) {
+            err = "single vision frame exceeds scratch VRAM budget";
+            return false;
+        }
 
         // Secondary queue on same device for H2D layer weight prefetch overlapping with compute!
         sycl::queue q_copy(q.get_context(), q.get_device(), sycl::property::queue::in_order{});
@@ -890,13 +910,11 @@ struct VisionEncoder::Impl {
             uint8_t * m_base = d_layer_slot[0];
             bf16  * d_mm0_w = reinterpret_cast<bf16 *>(m_base);
             bf16  * d_mm2_w = reinterpret_cast<bf16 *>(m_base + mm0_w_bf16.size() * 2);
-            float * d_pl_w  = d_patch_b; // reuse 1152-float buffer? Need 2*D + MD + OD floats; put in d_qkv!
-            // Put small merger biases in d_qkv (no longer needed!)
-            float * d_m_plw = d_qkv;
+            // Dedicated static merger bias buffer (never aliases d_mlp / d_work_head)
+            float * d_m_plw = d_merger_biases;
             float * d_m_plb = d_m_plw + D;
             float * d_m_b0  = d_m_plb + D;
             float * d_m_b2  = d_m_b0 + MD;
-            (void)d_pl_w;
             {
                 const auto th0 = Clock::now();
                 q.memcpy(d_mm0_w, mm0_w_bf16.data(), mm0_w_bf16.size() * 2);
@@ -1008,6 +1026,43 @@ std::string VisionEncoder::path() const {
 
 const VisionConfig & VisionEncoder::config() const {
     return impl_->cfg;
+}
+
+int32_t VisionEncoder::max_frame_patches(size_t scratch_bytes) const {
+    const auto & cfg = impl_->cfg;
+    const int32_t D = cfg.embed_dim;
+    const int32_t F = cfg.ffn_dim;
+    const int32_t H = cfg.num_heads;
+    const int32_t HD = D / H;
+    const int32_t SP = HD / 2;
+    const int32_t M = cfg.spatial_merge_size;
+    const int32_t MD = D * M * M;
+    const int32_t OD = cfg.out_dim;
+    const int32_t PVALS = 2 * 3 * cfg.patch_size * cfg.patch_size;
+
+    const size_t sz_qkv = static_cast<size_t>(3 * D) * D * 2;
+    const size_t sz_o   = static_cast<size_t>(D) * D * 2;
+    const size_t sz_up  = static_cast<size_t>(F) * D * 2;
+    const size_t sz_dn  = static_cast<size_t>(D) * F * 2;
+    const size_t sz_vecs = (static_cast<size_t>(D) * 6 + static_cast<size_t>(3 * D) + F) * 4;
+    const size_t layer_slot_bytes = align_up(sz_qkv + sz_o + sz_up + sz_dn + sz_vecs, 4096);
+    const size_t sz_merger_biases = static_cast<size_t>(2 * D + MD + OD) * 4;
+    const size_t fixed_reserve = 2 * layer_slot_bytes +
+                                 align_up(static_cast<size_t>(D) * PVALS * 2, 256) +
+                                 align_up(static_cast<size_t>(D) * 4, 256) +
+                                 align_up(sz_merger_biases, 256) +
+                                 65536 + 4096 + 1024;
+    if (scratch_bytes <= fixed_reserve) return 0;
+    const size_t work_head_per_patch = std::max<size_t>({
+        static_cast<size_t>(F) * 4,
+        static_cast<size_t>(3 * D) * 4,
+        static_cast<size_t>(PVALS) * 2
+    });
+    const size_t per_patch_total = static_cast<size_t>(D) * (4 + 2) +
+                                   work_head_per_patch +
+                                   static_cast<size_t>(F) * 2 +
+                                   static_cast<size_t>(D + 2 * SP) * 4;
+    return static_cast<int32_t>((scratch_bytes - fixed_reserve) / per_patch_total);
 }
 
 bool VisionEncoder::encode(const ProcessedMedia & media,

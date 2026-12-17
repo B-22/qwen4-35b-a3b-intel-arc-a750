@@ -10421,6 +10421,14 @@ void Qwen4GpuEngine::clear_mrope() {
     }
 }
 
+size_t Qwen4GpuEngine::vision_scratch_bytes() const {
+    if (!impl_) return 0;
+    if (impl_->head_alias_on && impl_->d_output && impl_->d_output_alloc_bytes >= 256ull * 1024 * 1024) {
+        return impl_->d_output_alloc_bytes;
+    }
+    return 280ull * 1024 * 1024;
+}
+
 bool Qwen4GpuEngine::encode_vision(const VisionEncoder & enc,
                                    const ProcessedMedia & media,
                                    std::vector<float> & out_embeds,
@@ -10431,11 +10439,11 @@ bool Qwen4GpuEngine::encode_vision(const VisionEncoder & enc,
         return false;
     }
     impl_->q_compute.wait_and_throw();
-    if (impl_->head_alias_on && impl_->d_output && impl_->d_output_bytes >= 256ull * 1024 * 1024) {
+    if (impl_->head_alias_on && impl_->d_output && impl_->d_output_alloc_bytes >= 256ull * 1024 * 1024) {
         impl_->output_dirty = true;
         impl_->output_dirty_bytes = impl_->d_output_bytes;
         bool ok = enc.encode(media, &impl_->q_compute,
-                             const_cast<uint8_t *>(impl_->d_output), impl_->d_output_bytes,
+                             const_cast<uint8_t *>(impl_->d_output), impl_->d_output_alloc_bytes,
                              out_embeds, vstats, err);
         impl_->st.h2d_bytes += vstats.h2d_bytes;
         impl_->st.h2d_ms += vstats.h2d_ms;

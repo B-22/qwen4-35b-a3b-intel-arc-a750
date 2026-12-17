@@ -149,6 +149,9 @@ public:
     InferenceSpeed inference_speed() const;
     SessionMetrics session_metrics() const;
 
+    // Available scratch VRAM bytes for GPU vision encoding (0 if CPU-only).
+    size_t vision_scratch_bytes() const;
+
     // Encode preprocessed media on the session's GPU (serialized with inference, 0 persistent VRAM).
     bool encode_vision(const VisionEncoder & enc,
                        const ProcessedMedia & media,

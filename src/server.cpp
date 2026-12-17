@@ -401,6 +401,15 @@ ChatPrompt make_prompt(const json & messages, const std::string & effort, const 
             add_text(role + "\n");
             if (has_media && content && content->is_array()) {
                 MediaConfig base_cfg = base_media_cfg ? *base_media_cfg : MediaConfig{};
+                int64_t vram_max_frame_pixels = 0;
+                if (session && g_vision_encoder.is_loaded()) {
+                    const size_t scratch_b = session->vision_scratch_bytes();
+                    const int32_t max_p = g_vision_encoder.max_frame_patches(scratch_b);
+                    if (max_p > 0) {
+                        const int64_t ps = g_vision_encoder.config().patch_size;
+                        vram_max_frame_pixels = static_cast<int64_t>(max_p) * ps * ps;
+                    }
+                }
                 for (const auto & part : *content) {
                     if (!part.is_object()) invalid("each content part must be an object", "content");
                     const auto ptype = string_field(part, "type");
@@ -423,6 +432,9 @@ ChatPrompt make_prompt(const json & messages, const std::string & effort, const 
                         if (uri.empty()) invalid("image part missing url/path", "content");
                         if (const auto * mp = field(part, "max_pixels"); mp && mp->is_number())
                             mcfg.image_max_pixels = mp->get<int64_t>();
+                        if (vram_max_frame_pixels > 0 && mcfg.image_max_pixels > vram_max_frame_pixels) {
+                            mcfg.image_max_pixels = vram_max_frame_pixels;
+                        }
                         ProcessedMedia pm;
                         std::string merr;
                         if (!process_image_input(uri, mcfg, pm, merr)) {
@@ -465,6 +477,9 @@ ChatPrompt make_prompt(const json & messages, const std::string & effort, const 
                             if (const auto * mp = field(*vu, "max_pixels"); mp && mp->is_number()) mcfg.video_max_pixels = mp->get<int64_t>();
                             if (const auto * tp = field(*vu, "total_pixels"); tp && tp->is_number()) mcfg.video_total_pixels = tp->get<int64_t>();
                             if (const auto * fa = field(*vu, "frames"); fa && fa->is_array()) frames_arr = fa;
+                        }
+                        if (vram_max_frame_pixels > 0 && mcfg.video_max_pixels > vram_max_frame_pixels) {
+                            mcfg.video_max_pixels = vram_max_frame_pixels;
                         }
                         if (frames_arr) {
                             std::vector<std::string> uris;

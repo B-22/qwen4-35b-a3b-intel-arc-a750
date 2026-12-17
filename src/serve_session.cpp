@@ -574,6 +574,15 @@ void ServeSession::select_slot(const ChatPrompt & prompt, bool cache) {
     }
 }
 
+size_t ServeSession::vision_scratch_bytes() const {
+#ifdef QWEN4_ENABLE_SYCL
+    if (use_gpu_) {
+        return gpu_.vision_scratch_bytes();
+    }
+#endif
+    return 0;
+}
+
 bool ServeSession::encode_vision(const VisionEncoder & enc,
                                  const ProcessedMedia & media,
                                  std::vector<float> & out_embeds,

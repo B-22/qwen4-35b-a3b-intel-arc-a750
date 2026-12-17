@@ -205,6 +205,9 @@ public:
     void set_mrope(const int32_t * host_pos_thw, int32_t n_cells, int32_t delta);
     void clear_mrope();
 
+    // Available scratch VRAM bytes for GPU vision encoding.
+    size_t vision_scratch_bytes() const;
+
     // Run VisionEncoder on GPU borrowing d_output alias VRAM (0 persistent VRAM, 0 MoE cache eviction).
     bool encode_vision(const VisionEncoder & enc,
                        const ProcessedMedia & media,
