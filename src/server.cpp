@@ -22,6 +22,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -255,6 +256,131 @@ struct MultimodalStats {
 
 VisionEncoder g_vision_encoder;
 
+// Thread-safe LRU cache for encoded image embeddings so multi-turn chats with image history
+// skip repeated decode + resize + 27-layer ViT encoding (~70s -> <1ms).
+class VisionEmbedCache {
+public:
+    struct CachedEntry {
+        ProcessedMedia meta;       // lightweight metadata only (patches cleared)
+        std::vector<float> emb;    // [vision_tokens * D_MODEL]
+        size_t bytes = 0;
+    };
+
+    VisionEmbedCache() {
+        size_t mb = 128;
+        if (const char * env = std::getenv("QWEN4_VISION_CACHE_MB")) {
+            char * endp = nullptr;
+            long v = std::strtol(env, &endp, 10);
+            if (endp != env && v >= 0) mb = static_cast<size_t>(v);
+        }
+        max_bytes_ = mb * 1024ull * 1024ull;
+    }
+
+    static std::string make_image_key(const std::string & uri,
+                                      const MediaConfig & mcfg,
+                                      const std::string & mmproj_path) {
+        // Skip remote HTTP(S) URLs whose content could change externally.
+        if (uri.rfind("http://", 0) == 0 || uri.rfind("https://", 0) == 0) {
+            return {};
+        }
+        // Dual 64-bit independent hashes (FNV-1a + Murmur-style mix) -> 128-bit digest
+        uint64_t h1 = 14695981039346656037ull;
+        uint64_t h2 = 0x9e3779b97f4a7c15ull;
+        auto feed = [&](const void * data, size_t len) {
+            const auto * b = static_cast<const uint8_t *>(data);
+            for (size_t i = 0; i < len; ++i) {
+                h1 ^= b[i];
+                h1 *= 1099511628211ull;
+                h2 ^= static_cast<uint64_t>(b[i]) + 0x9e3779b97f4a7c15ull + (h2 << 6) + (h2 >> 2);
+                h2 *= 0xbf58476d1ce4e5b9ull;
+            }
+        };
+        auto feed_i64 = [&](int64_t v) { feed(&v, sizeof(v)); };
+
+        feed(uri.data(), uri.size());
+        feed_i64(static_cast<int64_t>(uri.size()));
+        feed_i64(mcfg.image_max_pixels);
+        feed_i64(mcfg.image_min_pixels);
+        feed_i64(mcfg.patch_size);
+        feed_i64(mcfg.spatial_merge_size);
+        feed(mmproj_path.data(), mmproj_path.size());
+
+        // For local file paths, mix file size & mtime so on-disk edits invalidate cache.
+        if (uri.rfind("data:", 0) != 0) {
+            std::string fpath = uri;
+            if (fpath.rfind("file://", 0) == 0) fpath = fpath.substr(7);
+            std::error_code ec;
+            auto sz = std::filesystem::file_size(fpath, ec);
+            if (ec) return {};
+            auto mt = std::filesystem::last_write_time(fpath, ec);
+            if (ec) return {};
+            feed_i64(static_cast<int64_t>(sz));
+            feed_i64(static_cast<int64_t>(mt.time_since_epoch().count()));
+        }
+
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%016llx%016llx:%zu",
+                      static_cast<unsigned long long>(h1),
+                      static_cast<unsigned long long>(h2),
+                      uri.size());
+        return std::string(buf);
+    }
+
+    bool get(const std::string & key, ProcessedMedia & out_meta, std::vector<float> & out_emb) {
+        if (key.empty() || max_bytes_ == 0) return false;
+        std::lock_guard lock(mu_);
+        auto it = index_.find(key);
+        if (it == index_.end()) return false;
+        lru_.splice(lru_.begin(), lru_, it->second);
+        out_meta = it->second->second.meta;
+        out_emb = it->second->second.emb;
+        std::fprintf(stderr, "[vision-cache] hit tokens=%d (entries=%zu/%zu, %.1f/%.0f MiB)\n",
+                     out_meta.total_vision_tokens(), lru_.size(), max_entries_,
+                     static_cast<double>(cur_bytes_) / (1024.0 * 1024.0),
+                     static_cast<double>(max_bytes_) / (1024.0 * 1024.0));
+        return true;
+    }
+
+    void put(const std::string & key, const ProcessedMedia & pm, const std::vector<float> & emb) {
+        if (key.empty() || max_bytes_ == 0) return;
+        const size_t emb_bytes = emb.size() * sizeof(float);
+        if (emb_bytes == 0 || emb_bytes > max_bytes_) return;
+
+        CachedEntry entry;
+        entry.meta = pm;
+        entry.meta.patches.clear();
+        entry.meta.patches.shrink_to_fit();
+        entry.emb = emb;
+        entry.bytes = emb_bytes;
+
+        std::lock_guard lock(mu_);
+        auto it = index_.find(key);
+        if (it != index_.end()) {
+            cur_bytes_ -= it->second->second.bytes;
+            lru_.erase(it->second);
+            index_.erase(it);
+        }
+        while (!lru_.empty() && (lru_.size() >= max_entries_ || cur_bytes_ + emb_bytes > max_bytes_)) {
+            cur_bytes_ -= lru_.back().second.bytes;
+            index_.erase(lru_.back().first);
+            lru_.pop_back();
+        }
+        lru_.emplace_front(key, std::move(entry));
+        index_[key] = lru_.begin();
+        cur_bytes_ += emb_bytes;
+    }
+
+private:
+    std::mutex mu_;
+    std::list<std::pair<std::string, CachedEntry>> lru_;
+    std::unordered_map<std::string, std::list<std::pair<std::string, CachedEntry>>::iterator> index_;
+    size_t cur_bytes_ = 0;
+    size_t max_bytes_ = 128ull * 1024 * 1024;
+    size_t max_entries_ = 64;
+};
+
+VisionEmbedCache g_vision_embed_cache;
+
 bool message_has_media(const json & messages) {
     if (!messages.is_array()) return false;
     for (const auto & msg : messages) {
@@ -436,14 +562,19 @@ ChatPrompt make_prompt(const json & messages, const std::string & effort, const 
                             mcfg.image_max_pixels = vram_max_frame_pixels;
                         }
                         ProcessedMedia pm;
-                        std::string merr;
-                        if (!process_image_input(uri, mcfg, pm, merr)) {
-                            throw HttpError(400, "image preprocessing failed: " + merr, "invalid_media", "content");
-                        }
                         std::vector<float> emb;
                         VisionEncodeStats vstats;
-                        if (!session->encode_vision(g_vision_encoder, pm, emb, vstats, merr)) {
-                            throw HttpError(500, "vision encoding failed: " + merr, "vision_encode_error");
+                        const std::string cache_key = VisionEmbedCache::make_image_key(
+                            uri, mcfg, g_vision_encoder.path());
+                        if (!g_vision_embed_cache.get(cache_key, pm, emb)) {
+                            std::string merr;
+                            if (!process_image_input(uri, mcfg, pm, merr)) {
+                                throw HttpError(400, "image preprocessing failed: " + merr, "invalid_media", "content");
+                            }
+                            if (!session->encode_vision(g_vision_encoder, pm, emb, vstats, merr)) {
+                                throw HttpError(500, "vision encoding failed: " + merr, "vision_encode_error");
+                            }
+                            g_vision_embed_cache.put(cache_key, pm, emb);
                         }
                         mm_embeds->push_back(std::move(emb));
                         append_visual_media(pm, mm_embeds->back());
