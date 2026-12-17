@@ -698,9 +698,10 @@ experiments:
     commit_or_branch: main
     root_cause: "layer-major prefill 默认走 direct_f16 (MKL dense + n_tokens>=256) 时向 launch_hc_combine_rmsnorm_f16 传 dst_q8=nullptr 以跳过量化为 Q8_1，但内核仍无条件执行 quantize_block_q8_1_sg16(..., dst_q8 + offset)。空指针偏移写落到洞池借出的 QSA VRAM KV page slab（实测 page2 h_qsa_k_pages[0][2]），每层/每子块覆盖 K/V 页；长文本(13084/26834 token)在 QSA layer 3 尾部小批读取坏页产生非有限注意力输出，logits 非有限触发 NaN-GUARD，且污染持续导致 safe_prefill 重试仍失败。修复：仅在 dst_q8 非空时执行量化写；另在借出 KV 页/临时槽前调用 flush_promotions()，避免未落盘的专家晋升 DMA 写入新借出的 KV 页。完整保留 direct_f16、oneMKL、layer-major 与 QSA 加速路径。"
     fallback_env: "QWEN4_NO_HC_DIRECT_F16=1（绕过 direct_f16 路径；另可用 QWEN4_KV_GROW_MAX_PAGES=0 禁用 KV 借页）"
-    retest_condition: "修改 hc_combine_rmsnorm/hc_mix_gpu/union 布局或 QSA KV 借页后，重跑 1080p 视觉 + 连续 3 次 27K 冷回放 + 5 域质量回归"
+    retest_condition: "修改 hc_combine_rmsnorm/hc_mix_gpu/union 布局或 QSA KV 借页后，重跑 1080p 视觉 + 连续 3 次 27K 冷回放 + quality_regression.py（含 cross_request_prefill_13k 跨请求用例）"
     metrics:
       vision_1080p: "HTTP 200, 11.4s"
       cold_replay_26834_x3: "3/3 PASS (17.1-18.3s, cached=0, 0 NaN-GUARD)"
       quality_5domain: "5/5 ALL PASS"
+      cross_request_prefill_13k: "short 385 tok -> cold 13088 tok HTTP 200, 0 NaN-GUARD"
     doc: src/gpu_kernels.hpp
