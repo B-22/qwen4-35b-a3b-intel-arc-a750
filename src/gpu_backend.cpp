@@ -2774,11 +2774,14 @@ struct Qwen4GpuEngine::Impl {
         static const bool on = (std::getenv("QWEN4_NO_MKL_DENSE") == nullptr);
         return on;
     }
-    static bool esimd_moe_on() {
-        // Default OFF: ESIMD BF16 grouped MoE in run_layer_major_prefill can trigger
-        // persistent NaN corruption on long multi-chunk prompts (opt-in via QWEN4_ESIMD_MOE=1).
-        static const bool on = (env_int("QWEN4_ESIMD_MOE", 0) != 0) && (std::getenv("QWEN4_NO_ESIMD_MOE") == nullptr);
-        return on;
+    static bool esimd_moe_on(int32_t n_tokens = 8192) {
+        // Re-enabled by default for n_tokens > 4096 after PROD-028 fixed the true NaN root cause
+        // (null dst_q8 write in launch_hc_combine_rmsnorm_f16) and 10/10 34.9K cold replays passed.
+        // Single-chunk <= 4096 stays on non-ESIMD MoE (~100 tok/s faster); override via QWEN4_ESIMD_MOE / QWEN4_NO_ESIMD_MOE.
+        if (std::getenv("QWEN4_NO_ESIMD_MOE") != nullptr) return false;
+        static const int force = env_int("QWEN4_ESIMD_MOE", -1);
+        if (force >= 0) return force != 0;
+        return n_tokens > 4096;
     }
 
 
@@ -7418,7 +7421,7 @@ struct Qwen4GpuEngine::Impl {
         const size_t eb_slot = push_eb(esimd_tok_bytes);
         const size_t eb_til  = push_eb(esimd_til_bytes);
         const size_t eb_ptr  = push_eb(esimd_ptr_bytes);
-        bool use_esimd_moe = esimd_moe_on();
+        bool use_esimd_moe = esimd_moe_on(n_tokens);
         const size_t poff_no_esimd = poff;
         size_t p_hc_bf16_super = 0, p_hc_inj_super = 0, p_top_idx_super = 0, p_top_w_super = 0, p_tokexp_super = 0;
         size_t p_union = 0;
