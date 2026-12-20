@@ -9528,15 +9528,18 @@ struct Qwen4GpuEngine::Impl {
         constexpr int32_t TOTAL_IDX_ROW = (IDX_HEADS + 1) * IDX_DIM;
 
         // ---- embedding rows (uploaded by the step) + enorm -> eh rows -> eh_proj -> res_hc ----
-        gpu::mtp::launch_mtp_rmsnorm_row(q_compute, d_mtp_emb, md.enorm, n_tokens);
-        gpu::mtp::launch_mtp_eh_input(
-            q_compute, d_mtp_emb, d_res_hc, md.hnorm, d_mtp_eh, n_tokens);
-        // eh_proj is one 4096 -> 2048 matrix applied to every stream row of every token
-        // (matmul_f32(eh_proj, eh_input, res_hc, n_tokens * HC_MULT) on the host).
         const bool mtp_q8 = !fast_disabled("mtpq8");
         if (mtp_q8 && (n_tokens == 1 || n_tokens == 2)) {
-            gpu::mtp::launch_mtp_quantize_rows_q8_1(
-                q_compute, d_mtp_eh, d_mtp_eh_q8, 2 * D_MODEL, n_tokens * HC_MULT);
+            if (!fast_disabled("mtpehq8")) {
+                gpu::mtp::launch_mtp_eh_input_q8(
+                    q_compute, d_mtp_emb, md.enorm, d_res_hc, md.hnorm, d_mtp_eh_q8, n_tokens);
+            } else {
+                gpu::mtp::launch_mtp_rmsnorm_row(q_compute, d_mtp_emb, md.enorm, n_tokens);
+                gpu::mtp::launch_mtp_eh_input(
+                    q_compute, d_mtp_emb, d_res_hc, md.hnorm, d_mtp_eh, n_tokens);
+                gpu::mtp::launch_mtp_quantize_rows_q8_1(
+                    q_compute, d_mtp_eh, d_mtp_eh_q8, 2 * D_MODEL, n_tokens * HC_MULT);
+            }
             if (n_tokens == 1) {
                 gpu::mtp::launch_mtp_eh_proj_q5_k_q8_batch<HC_MULT>(
                     q_compute, md.eh_proj, d_mtp_eh_q8, d_mtp_res);
@@ -9545,6 +9548,9 @@ struct Qwen4GpuEngine::Impl {
                     q_compute, md.eh_proj, d_mtp_eh_q8, d_mtp_res);
             }
         } else {
+            gpu::mtp::launch_mtp_rmsnorm_row(q_compute, d_mtp_emb, md.enorm, n_tokens);
+            gpu::mtp::launch_mtp_eh_input(
+                q_compute, d_mtp_emb, d_res_hc, md.hnorm, d_mtp_eh, n_tokens);
             for (int32_t t = 0; t < n_tokens; ++t) {
                 for (int32_t s = 0; s < HC_MULT; ++s) {
                     const size_t group = static_cast<size_t>(t) * HC_MULT + s;

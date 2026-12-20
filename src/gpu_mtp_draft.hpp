@@ -542,6 +542,78 @@ inline void launch_mtp_eh_input(
 }
 
 // ---------------------------------------------------------------------------
+// Fused rmsnorm(emb) + rmsnorm(prev_res) + Q8_1 quantization directly into eh_q8:
+// replaces launch_mtp_rmsnorm_row + launch_mtp_eh_input + launch_mtp_quantize_rows_q8_1
+// (3 launches -> 1 launch, eliminates 128 KB d_mtp_eh global R/W).
+// ---------------------------------------------------------------------------
+inline void launch_mtp_eh_input_q8(
+        sycl::queue & q,
+        const float * emb,        // [n_tokens][D_MODEL] (raw, un-normalized)
+        const float * enorm_w,    // [D_MODEL]
+        const float * prev_res,   // [n_tokens * HC_MULT][D_MODEL]
+        const float * hnorm_w,    // [HC_MULT][D_MODEL]
+        BlockQ8_1 * eh_q8_out,    // [n_tokens * HC_MULT][2 * D_MODEL / 32]
+        int32_t n_tokens) {
+    constexpr int WG = 256;
+    constexpr int SGS = WG / SG_SIZE;         // 16 sub-groups
+    constexpr int NBLKS = D_MODEL / 32;       // 64 blocks of 32 elements
+    const size_t n_wgs = static_cast<size_t>(n_tokens) * HC_MULT;
+    q.submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> slm_e(sycl::range<1>(SGS), h);
+        sycl::local_accessor<float, 1> slm_r(sycl::range<1>(SGS), h);
+        h.parallel_for(
+            sycl::nd_range<1>(n_wgs * WG, WG),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+                auto sg = item.get_sub_group();
+                const int32_t g = static_cast<int32_t>(item.get_group(0));
+                const int32_t t = g / HC_MULT;
+                const int32_t s = g % HC_MULT;
+                const int tid   = static_cast<int>(item.get_local_id(0));
+                const int sg_id = tid / SG_SIZE;
+                const int lid   = tid % SG_SIZE;
+                const float * em  = emb + static_cast<size_t>(t) * D_MODEL;
+                const float * src = prev_res + static_cast<size_t>(g) * D_MODEL;
+                const float * hw  = hnorm_w + static_cast<size_t>(s) * D_MODEL;
+
+                float sq_e = 0.0f, sq_r = 0.0f;
+                for (int b = sg_id; b < NBLKS; b += SGS) {
+                    const int i0 = b * 32 + lid * 2;
+                    const sycl::float2 ev = *reinterpret_cast<const sycl::float2 *>(em + i0);
+                    const sycl::float2 rv = *reinterpret_cast<const sycl::float2 *>(src + i0);
+                    sq_e = sycl::fma(ev.x(), ev.x(), sycl::fma(ev.y(), ev.y(), sq_e));
+                    sq_r = sycl::fma(rv.x(), rv.x(), sycl::fma(rv.y(), rv.y(), sq_r));
+                }
+                sq_e = sycl::reduce_over_group(sg, sq_e, sycl::plus<float>());
+                sq_r = sycl::reduce_over_group(sg, sq_r, sycl::plus<float>());
+                if (lid == 0) {
+                    slm_e[sg_id] = sq_e;
+                    slm_r[sg_id] = sq_r;
+                }
+                sycl::group_barrier(item.get_group());
+                float tot_e = 0.0f, tot_r = 0.0f;
+                static_for<SGS>([&](auto ic) {
+                    tot_e += slm_e[decltype(ic)::value];
+                    tot_r += slm_r[decltype(ic)::value];
+                });
+                const float inv_e = sycl::rsqrt(tot_e * (1.0f / static_cast<float>(D_MODEL)) + RMS_EPS);
+                const float inv_r = sycl::rsqrt(tot_r * (1.0f / static_cast<float>(D_MODEL)) + RMS_EPS);
+
+                BlockQ8_1 * dst_e = eh_q8_out + static_cast<size_t>(g) * (2 * NBLKS);
+                BlockQ8_1 * dst_r = dst_e + NBLKS;
+                for (int b = sg_id; b < NBLKS; b += SGS) {
+                    const int i0 = b * 32 + lid * 2;
+                    const sycl::float2 ev = *reinterpret_cast<const sycl::float2 *>(em + i0);
+                    const sycl::float2 ew = *reinterpret_cast<const sycl::float2 *>(enorm_w + i0);
+                    quantize_block_q8_1_sg16(sg, lid, (ev.x() * inv_e) * ew.x(), (ev.y() * inv_e) * ew.y(), dst_e + b);
+                    const sycl::float2 rv = *reinterpret_cast<const sycl::float2 *>(src + i0);
+                    const sycl::float2 rw = *reinterpret_cast<const sycl::float2 *>(hw + i0);
+                    quantize_block_q8_1_sg16(sg, lid, (rv.x() * inv_r) * rw.x(), (rv.y() * inv_r) * rw.y(), dst_r + b);
+                }
+            });
+    });
+}
+
+// ---------------------------------------------------------------------------
 // hc down projection with Q5_K weights and float activations:
 //   lo[row] = silu(W_down[row] . xn / HC_MULT) for row < HC_LOW_RANK,
 //   inject_out[row - HC_LOW_RANK] = W_down[row] . xn / HC_MULT otherwise.
