@@ -63,7 +63,7 @@ inline void resolve_qsa_kv_row(
     if (!kv.i8_pages) {
         if (kv.cache_blocks > 0) {
             const int32_t b = p / IDX_KPOOL;
-            const int32_t set = b & (kv.cache_blocks / QSA_HCACHE_WAYS - 1);
+            const int32_t set = qsa_hcache_set(b, kv.cache_blocks / QSA_HCACHE_WAYS - 1);
             const int32_t way = kv.find_cached_way(set, b);
             if (way >= 0) {
                 const int32_t slot = set * QSA_HCACHE_WAYS + way;
@@ -85,7 +85,7 @@ inline void resolve_qsa_kv_row(
     const size_t v_head_b = kv.v4_pages ? QSA_V4_HEAD_BYTES : QSA_I8_HEAD_BYTES;
     if (p >= vr && kv.cache_blocks > 0) {
         const int32_t b = p / IDX_KPOOL;
-        const int32_t set = b & (kv.cache_blocks / QSA_HCACHE_WAYS - 1);
+        const int32_t set = qsa_hcache_set(b, kv.cache_blocks / QSA_HCACHE_WAYS - 1);
         const int32_t way = kv.find_cached_way(set, b);
         if (way >= 0) {
             const int32_t slot = set * QSA_HCACHE_WAYS + way;

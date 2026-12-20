@@ -34,6 +34,9 @@ inline constexpr int QSA_SPARSE_SPLITS = QSA_SPLITS_MAX;
 inline constexpr int QSA_SEL_MAX = IDX_TOP_K + IDX_KPOOL;
 
 inline constexpr int QSA_HCACHE_WAYS = 8;
+inline constexpr int32_t qsa_hcache_set(int32_t b, int32_t set_mask) {
+    return (b ^ (b >> 8)) & set_mask;
+}
 // Per-32-element INT8 KV head format: 256 int8 values + 8 fp16 scales = 272 bytes/head (16B aligned).
 inline constexpr size_t QSA_I8_HEAD_BYTES = HEAD_DIM + (HEAD_DIM / 32) * sizeof(uint16_t); // 272
 inline constexpr size_t QSA_I8_ROW_BYTES  = N_KV_HEADS * QSA_I8_HEAD_BYTES;                // 544
@@ -119,7 +122,7 @@ struct QsaKvSource {
         const size_t v_head_b = v4_pages ? QSA_V4_HEAD_BYTES : QSA_I8_HEAD_BYTES;
         if (p >= vr && cache_blocks > 0) {
             const int32_t b = p / IDX_KPOOL;
-            const int32_t set = b & (cache_blocks / QSA_HCACHE_WAYS - 1);
+            const int32_t set = qsa_hcache_set(b, cache_blocks / QSA_HCACHE_WAYS - 1);
             const int32_t way = find_cached_way(set, b);
             if (way >= 0) {
                 const int32_t slot = set * QSA_HCACHE_WAYS + way;
@@ -152,7 +155,7 @@ struct QsaKvSource {
     inline const uint16_t * cached_row(const uint16_t * cache, int32_t p, int32_t kvh) const {
         if (cache_blocks == 0) return nullptr;
         const int32_t b = p / IDX_KPOOL;
-        const int32_t set = b & (cache_blocks / QSA_HCACHE_WAYS - 1);
+        const int32_t set = qsa_hcache_set(b, cache_blocks / QSA_HCACHE_WAYS - 1);
         const int32_t way = find_cached_way(set, b);
         if (way < 0) return nullptr;
         const int32_t slot = set * QSA_HCACHE_WAYS + way;
@@ -181,7 +184,7 @@ struct QsaKvSource {
         }
         if (cache_blocks > 0) {
             const int32_t b = p / IDX_KPOOL;
-            const int32_t set = b & (cache_blocks / QSA_HCACHE_WAYS - 1);
+            const int32_t set = qsa_hcache_set(b, cache_blocks / QSA_HCACHE_WAYS - 1);
             const int32_t way = find_cached_way(set, b);
             if (way >= 0) {
                 const int32_t slot = set * QSA_HCACHE_WAYS + way;
@@ -318,24 +321,26 @@ inline void launch_qsa_indexer_score_t2(
             float * sc0 = scores_out;
             float * sc1 = scores_out + score_stride;
 
-            float q0_0[8], q0_1[8], q0_2[8], q0_3[8];
-            float q1_0[8], q1_1[8], q1_2[8], q1_3[8];
+            sycl::half2 q0_0[4], q0_1[4], q0_2[4], q0_3[4];
+            sycl::half2 q1_0[4], q1_1[4], q1_2[4], q1_3[4];
             {
                 const int d0 = lid * 8;
-                auto load8 = [&](const float * base, float (&dst)[8]) {
+                auto load8_h2 = [&](const float * base, sycl::half2 (&dst)[4]) {
                     const sycl::float4 va = *reinterpret_cast<const sycl::float4 *>(base + d0);
                     const sycl::float4 vb = *reinterpret_cast<const sycl::float4 *>(base + d0 + 4);
-                    dst[0] = va.x(); dst[1] = va.y(); dst[2] = va.z(); dst[3] = va.w();
-                    dst[4] = vb.x(); dst[5] = vb.y(); dst[6] = vb.z(); dst[7] = vb.w();
+                    dst[0] = sycl::half2(static_cast<sycl::half>(va.x()), static_cast<sycl::half>(va.y()));
+                    dst[1] = sycl::half2(static_cast<sycl::half>(va.z()), static_cast<sycl::half>(va.w()));
+                    dst[2] = sycl::half2(static_cast<sycl::half>(vb.x()), static_cast<sycl::half>(vb.y()));
+                    dst[3] = sycl::half2(static_cast<sycl::half>(vb.z()), static_cast<sycl::half>(vb.w()));
                 };
-                load8(iq0 + 0 * IDX_DIM, q0_0);
-                load8(iq0 + 1 * IDX_DIM, q0_1);
-                load8(iq0 + 2 * IDX_DIM, q0_2);
-                load8(iq0 + 3 * IDX_DIM, q0_3);
-                load8(iq1 + 0 * IDX_DIM, q1_0);
-                load8(iq1 + 1 * IDX_DIM, q1_1);
-                load8(iq1 + 2 * IDX_DIM, q1_2);
-                load8(iq1 + 3 * IDX_DIM, q1_3);
+                load8_h2(iq0 + 0 * IDX_DIM, q0_0);
+                load8_h2(iq0 + 1 * IDX_DIM, q0_1);
+                load8_h2(iq0 + 2 * IDX_DIM, q0_2);
+                load8_h2(iq0 + 3 * IDX_DIM, q0_3);
+                load8_h2(iq1 + 0 * IDX_DIM, q1_0);
+                load8_h2(iq1 + 1 * IDX_DIM, q1_1);
+                load8_h2(iq1 + 2 * IDX_DIM, q1_2);
+                load8_h2(iq1 + 3 * IDX_DIM, q1_3);
             }
 
             for (int32_t b = sg_g; b < nv1; b += total_sgs) {
@@ -346,24 +351,25 @@ inline void launch_qsa_indexer_score_t2(
                 float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    const float kv0 = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(w4[i] & 0xFFFFu)));
-                    const float kv1 = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(w4[i] >> 16)));
-                    a0 = sycl::fma(q0_0[2 * i + 0], kv0, a0);
-                    a0 = sycl::fma(q0_0[2 * i + 1], kv1, a0);
-                    a1 = sycl::fma(q0_1[2 * i + 0], kv0, a1);
-                    a1 = sycl::fma(q0_1[2 * i + 1], kv1, a1);
-                    a2 = sycl::fma(q0_2[2 * i + 0], kv0, a2);
-                    a2 = sycl::fma(q0_2[2 * i + 1], kv1, a2);
-                    a3 = sycl::fma(q0_3[2 * i + 0], kv0, a3);
-                    a3 = sycl::fma(q0_3[2 * i + 1], kv1, a3);
-                    b0 = sycl::fma(q1_0[2 * i + 0], kv0, b0);
-                    b0 = sycl::fma(q1_0[2 * i + 1], kv1, b0);
-                    b1 = sycl::fma(q1_1[2 * i + 0], kv0, b1);
-                    b1 = sycl::fma(q1_1[2 * i + 1], kv1, b1);
-                    b2 = sycl::fma(q1_2[2 * i + 0], kv0, b2);
-                    b2 = sycl::fma(q1_2[2 * i + 1], kv1, b2);
-                    b3 = sycl::fma(q1_3[2 * i + 0], kv0, b3);
-                    b3 = sycl::fma(q1_3[2 * i + 1], kv1, b3);
+                    const sycl::half2 kv = sycl::bit_cast<sycl::half2>(w4[i]);
+                    const float kv0 = static_cast<float>(kv.x());
+                    const float kv1 = static_cast<float>(kv.y());
+                    a0 = sycl::fma(static_cast<float>(q0_0[i].x()), kv0, a0);
+                    a0 = sycl::fma(static_cast<float>(q0_0[i].y()), kv1, a0);
+                    a1 = sycl::fma(static_cast<float>(q0_1[i].x()), kv0, a1);
+                    a1 = sycl::fma(static_cast<float>(q0_1[i].y()), kv1, a1);
+                    a2 = sycl::fma(static_cast<float>(q0_2[i].x()), kv0, a2);
+                    a2 = sycl::fma(static_cast<float>(q0_2[i].y()), kv1, a2);
+                    a3 = sycl::fma(static_cast<float>(q0_3[i].x()), kv0, a3);
+                    a3 = sycl::fma(static_cast<float>(q0_3[i].y()), kv1, a3);
+                    b0 = sycl::fma(static_cast<float>(q1_0[i].x()), kv0, b0);
+                    b0 = sycl::fma(static_cast<float>(q1_0[i].y()), kv1, b0);
+                    b1 = sycl::fma(static_cast<float>(q1_1[i].x()), kv0, b1);
+                    b1 = sycl::fma(static_cast<float>(q1_1[i].y()), kv1, b1);
+                    b2 = sycl::fma(static_cast<float>(q1_2[i].x()), kv0, b2);
+                    b2 = sycl::fma(static_cast<float>(q1_2[i].y()), kv1, b2);
+                    b3 = sycl::fma(static_cast<float>(q1_3[i].x()), kv0, b3);
+                    b3 = sycl::fma(static_cast<float>(q1_3[i].y()), kv1, b3);
                 }
                 // QSAROWS 4-head scatter-reduce (SG_SIZE=16): 8 shuffles/query instead of 16
                 const bool hi8 = (lid >= 8);
@@ -1333,7 +1339,7 @@ inline void launch_qsa_host_cache_fill(
                     const int32_t first = b * IDX_KPOOL;
                     const int32_t vr = kv.vram_rows_dev ? *kv.vram_rows_dev : kv.stage_rows;
                     if (first < vr || first + IDX_KPOOL > pos0) continue;
-                    const int32_t set = b & set_mask;
+                    const int32_t set = qsa_hcache_set(b, set_mask);
                     if ((set & wg_mask) != wg) continue;
                     const int32_t ls = set / fill_wgs;
                     const int32_t k = LocalInt(cnt[ls]).fetch_add(1);
@@ -1470,7 +1476,7 @@ inline void launch_qsa_host_cache_fill_pf(
                     const int32_t b = sel_blocks[static_cast<size_t>(t) * IDX_TOP_BLOCKS + k_idx];
                     const int32_t first = b * IDX_KPOOL;
                     if (first < vrows || first + IDX_KPOOL > pos_t) continue;
-                    const int32_t set = b & set_mask;
+                    const int32_t set = qsa_hcache_set(b, set_mask);
                     if ((set & wg_mask) != wg) continue;
                     const int32_t ls = set / fill_wgs;
                     const int32_t k = LocalInt(cnt_s[ls]).fetch_add(1);

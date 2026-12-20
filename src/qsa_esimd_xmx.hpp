@@ -83,7 +83,7 @@ SYCL_ESIMD_FUNCTION inline void load_kv_row_esimd(
         } else {
             if (kv.cache_blocks > 0) {
                 const int32_t b   = p / IDX_KPOOL;
-                const int32_t set = b & (kv.cache_blocks / QSA_HCACHE_WAYS - 1);
+                const int32_t set = qsa_hcache_set(b, kv.cache_blocks / QSA_HCACHE_WAYS - 1);
                 const int32_t way = find_cached_way_esimd(kv.cache_tags, set, b);
                 if (way >= 0) {
                     const int32_t slot = set * QSA_HCACHE_WAYS + way;
@@ -128,7 +128,7 @@ SYCL_ESIMD_FUNCTION inline void load_kv_row_esimd(
 
     if (p >= vr && kv.cache_blocks > 0) {
         const int32_t b   = p / IDX_KPOOL;
-        const int32_t set = b & (kv.cache_blocks / QSA_HCACHE_WAYS - 1);
+        const int32_t set = qsa_hcache_set(b, kv.cache_blocks / QSA_HCACHE_WAYS - 1);
         const int32_t way = find_cached_way_esimd(kv.cache_tags, set, b);
         if (way >= 0) {
             const int32_t slot   = set * QSA_HCACHE_WAYS + way;
