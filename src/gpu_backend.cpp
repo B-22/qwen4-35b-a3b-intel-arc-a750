@@ -9856,16 +9856,19 @@ struct Qwen4GpuEngine::Impl {
                 gpu::launch_matmul(q_compute, GGMLType::F32, reinterpret_cast<const uint8_t *>(md.ffn_gate_inp),
                                    D_MODEL, N_EXPERTS + 1, mixed, D_MODEL, d_mtp_moe_logits, N_EXPERTS + 1, 1);
             }
+            static const bool no_direct_mtp = (std::getenv("QWEN4_NO_DIRECT_PKG") != nullptr);
+            uint8_t * mtp_pkg_dst = mtp_moe_device_only ? nullptr : (no_direct_mtp ? d_mtp_pkg : h_mtp_pkg);
+            uint32_t * mtp_rdy_dst = (mtp_moe_device_only || no_direct_mtp) ? nullptr : h_mtp_ready;
             if (mtp_q4) {
                 gpu::launch_moe_router_top8_strata_t1<1, gpu::mtp::MTP_Q4_GATE_BYTES, gpu::mtp::MTP_Q4_UP_BYTES>(
                     q_compute, d_mtp_moe_logits, mixed, d_mtp_slot_ptrs, 0, gpu::SlotPtrUpdates{},
-                    d_mtp_hit_plan, mtp_moe_device_only ? nullptr : d_mtp_pkg, nullptr);
+                    d_mtp_hit_plan, mtp_pkg_dst, nullptr, mtp_rdy_dst);
             } else {
                 gpu::launch_moe_router_top8_strata_t1<1, gpu::mtp::MTP_GATE_BYTES, gpu::mtp::MTP_UP_BYTES>(
                     q_compute, d_mtp_moe_logits, mixed, d_mtp_slot_ptrs, 0, gpu::SlotPtrUpdates{},
-                    d_mtp_hit_plan, mtp_moe_device_only ? nullptr : d_mtp_pkg, nullptr);
+                    d_mtp_hit_plan, mtp_pkg_dst, nullptr, mtp_rdy_dst);
             }
-            if (!mtp_moe_device_only) {
+            if (!mtp_moe_device_only && no_direct_mtp) {
                 q_compute.memcpy(h_mtp_pkg, d_mtp_pkg, MTP_PKG_BYTES);
                 gpu::launch_host_flag_set(q_compute, h_mtp_ready);
             }
