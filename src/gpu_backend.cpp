@@ -2778,6 +2778,7 @@ struct Qwen4GpuEngine::Impl {
     bool q8_soa_on = false;
     bool hc_soa_on = false;
     bool hc_q6k_soa_on = false;
+    bool shexp_down_soa_on = false;
     std::vector<uint8_t> h_output_packed;
     uint8_t * d_decode_union_base = nullptr;
     bool pf_borrow_on = false;
@@ -4263,6 +4264,7 @@ struct Qwen4GpuEngine::Impl {
             q8_soa_on  = !std::getenv("QWEN4_NO_Q8_SOA");
             hc_soa_on  = q8_soa_on && (std::getenv("QWEN4_NO_HC_SOA") == nullptr);
             hc_q6k_soa_on = (std::getenv("QWEN4_NO_HC_Q6K_SOA") == nullptr) && !fast_disabled("hc") && !fast_disabled("hcup") && !fast_disabled("hcup2");
+            shexp_down_soa_on = q8_soa_on && (std::getenv("QWEN4_NO_SHEXP_SOA") == nullptr);
             auto place_q6k_soa = [&](const TensorRef & t) -> const uint8_t * {
                 if (!hc_q6k_soa_on || t.type != GGMLType::Q6_K) return place(t);
                 const int32_t n_in  = static_cast<int32_t>(t.ne[0]);
@@ -4481,7 +4483,7 @@ struct Qwen4GpuEngine::Impl {
                 dl.ffn_gate_inp_shexp = place(lw.ffn_gate_inp_shexp);
                 dl.ffn_gate_shexp     = place(lw.ffn_gate_shexp);
                 dl.ffn_up_shexp       = place(lw.ffn_up_shexp);
-                dl.ffn_down_shexp     = place(lw.ffn_down_shexp);
+                dl.ffn_down_shexp     = shexp_down_soa_on ? place_q8_soa(lw.ffn_down_shexp) : place(lw.ffn_down_shexp);
             }
             if (do_upload) flush_batch();
             return align_up(off, 64);
@@ -5838,11 +5840,21 @@ struct Qwen4GpuEngine::Impl {
                       const gpu::DeviceHitPlan * plan, const gpu::BlockQ8_1 * hit_hidden_q8, float * block_out) {
         if (!gpu::moesoa::moe_hit_soa_disabled()) {
             if constexpr (NT == 2) {
-                gpu::moesoa::launch_moe_hit_down_soa_t2<256, 2>(
-                    q_compute, down_shexp, shexp_hidden_q8, shexp_scale, plan, hit_hidden_q8, block_out);
+                if (shexp_down_soa_on) {
+                    gpu::moesoa::launch_moe_hit_down_soa_t2<256, 1, true, true>(
+                        q_compute, down_shexp, shexp_hidden_q8, shexp_scale, plan, hit_hidden_q8, block_out);
+                } else {
+                    gpu::moesoa::launch_moe_hit_down_soa_t2<256, 2, false, false>(
+                        q_compute, down_shexp, shexp_hidden_q8, shexp_scale, plan, hit_hidden_q8, block_out);
+                }
             } else {
-                gpu::moesoa::launch_moe_hit_down_soa_t1<256, 2>(
-                    q_compute, down_shexp, shexp_hidden_q8, shexp_scale, plan, hit_hidden_q8, block_out);
+                if (shexp_down_soa_on) {
+                    gpu::moesoa::launch_moe_hit_down_soa_t1<256, 1, true, false>(
+                        q_compute, down_shexp, shexp_hidden_q8, shexp_scale, plan, hit_hidden_q8, block_out);
+                } else {
+                    gpu::moesoa::launch_moe_hit_down_soa_t1<256, 2, false, false>(
+                        q_compute, down_shexp, shexp_hidden_q8, shexp_scale, plan, hit_hidden_q8, block_out);
+                }
             }
             return;
         }
@@ -6965,16 +6977,26 @@ struct Qwen4GpuEngine::Impl {
             gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, false>(
                 q_compute, dl.ffn_up_shexp,   D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_up,   D_FF_SHEXP, n_tokens, d_mkl_w_bf16, d_mkl_a_bf16);
             gpu::launch_swiglu_quantize_q8_1_batch(q_compute, d_pf_shexp_gate, d_pf_shexp_up, d_pf_shexp_hidden_q8, D_FF_SHEXP, n_tokens);
-            gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, false>(
-                q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, n_tokens, d_mkl_w_bf16, d_mkl_a_bf16);
+            if (shexp_down_soa_on) {
+                gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, true>(
+                    q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, n_tokens, d_mkl_w_bf16, d_mkl_a_bf16);
+            } else {
+                gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, false>(
+                    q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, n_tokens, d_mkl_w_bf16, d_mkl_a_bf16);
+            }
         } else {
             gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
                 q_compute, dl.ffn_gate_shexp, D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_gate, D_FF_SHEXP, n_tokens);
             gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
                 q_compute, dl.ffn_up_shexp,   D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_up,   D_FF_SHEXP, n_tokens);
             gpu::launch_swiglu_quantize_q8_1_batch(q_compute, d_pf_shexp_gate, d_pf_shexp_up, d_pf_shexp_hidden_q8, D_FF_SHEXP, n_tokens);
-            gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
-                q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, n_tokens);
+            if (shexp_down_soa_on) {
+                gpu::launch_matmul_q8_soa_xmx(
+                    q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, n_tokens);
+            } else {
+                gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
+                    q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, n_tokens);
+            }
         }
         gpu::launch_shexp_gate_scale(q_compute, d_shexp_gate_logit, d_pf_shexp_out, d_block_out, n_tokens);
         sycl::event ev_shexp_flush = q_compute.ext_oneapi_submit_barrier();
@@ -7939,16 +7961,26 @@ struct Qwen4GpuEngine::Impl {
                             gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, false>(
                                 q_compute, dl.ffn_up_shexp,   D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_up,   D_FF_SHEXP, cnt, d_mkl_w_bf16, d_mkl_a_bf16);
                             gpu::launch_swiglu_quantize_q8_1_batch(q_compute, d_pf_shexp_gate, d_pf_shexp_up, d_pf_shexp_hidden_q8, D_FF_SHEXP, cnt);
-                            gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, false>(
-                                q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, cnt, d_mkl_w_bf16, d_mkl_a_bf16);
+                            if (shexp_down_soa_on) {
+                                gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, true>(
+                                    q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, cnt, d_mkl_w_bf16, d_mkl_a_bf16);
+                            } else {
+                                gpu::launch_mkl_matmul_q8_1_bf16<GGMLType::Q8_0, false>(
+                                    q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, cnt, d_mkl_w_bf16, d_mkl_a_bf16);
+                            }
                         } else {
                             gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
                                 q_compute, dl.ffn_gate_shexp, D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_gate, D_FF_SHEXP, cnt);
                             gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
                                 q_compute, dl.ffn_up_shexp,   D_MODEL, D_FF_SHEXP, d_hc_mixed_q8, d_pf_shexp_up,   D_FF_SHEXP, cnt);
                             gpu::launch_swiglu_quantize_q8_1_batch(q_compute, d_pf_shexp_gate, d_pf_shexp_up, d_pf_shexp_hidden_q8, D_FF_SHEXP, cnt);
-                            gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
-                                q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, cnt);
+                            if (shexp_down_soa_on) {
+                                gpu::launch_matmul_q8_soa_xmx(
+                                    q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, cnt);
+                            } else {
+                                gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
+                                    q_compute, dl.ffn_down_shexp, D_FF_SHEXP, D_MODEL, d_pf_shexp_hidden_q8, d_pf_shexp_out, D_MODEL, cnt);
+                            }
                         }
                         gpu::launch_shexp_gate_scale(q_compute, d_shexp_gate_logit, d_pf_shexp_out, d_block_out, cnt);
                     });

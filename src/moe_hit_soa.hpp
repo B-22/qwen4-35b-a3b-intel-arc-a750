@@ -21,6 +21,7 @@
 
 #include "gpu_kernels.hpp"
 #include "moe_hit_fast.hpp"
+#include "q8_soa.hpp"
 
 #include <sycl/sycl.hpp>
 #include <cstddef>
@@ -510,6 +511,55 @@ inline void q4k_soa_eval_two(const sycl::uint4 & q, const sycl::uint4 & hdr,
                               sycl::fma(d2 * x1hd, static_cast<float>(sh1), 0.0f)));
 }
 
+
+inline float q4k_soa_eval_one_lr(const sycl::uint4 & q, const sycl::uint4 & hdr,
+                                 const BlockQ8_1 * xk0, int c, int h) {
+    const float d    = f16u(hdr.x(), 0);
+    const float dmin = f16u(hdr.x(), 16);
+    float d1, min1, d2, min2;
+    qwen4::gpu::unpack_k4_scales(c, hdr.y(), hdr.z(), hdr.w(), d, dmin, d1, min1, d2, min2);
+    const uint32_t qw[4] = {q.x(), q.y(), q.z(), q.w()};
+    const BlockQ8_1 & xbl = xk0[c * 2 + 0];
+    const BlockQ8_1 & xbh = xk0[c * 2 + 1];
+    int32_t sl = 0, sh = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        sl = dp4a(static_cast<int32_t>(qw[i] & 0x0F0F0F0Fu), xbl.qs[h * 4 + i], sl);
+        sh = dp4a(static_cast<int32_t>((qw[i] >> 4) & 0x0F0F0F0Fu), xbh.qs[h * 4 + i], sh);
+    }
+    return sycl::fma(-0.5f, sycl::fma(min1, xbl.s, min2 * xbh.s),
+                     sycl::fma(d1 * xbl.d, static_cast<float>(sl), d2 * xbh.d * static_cast<float>(sh)));
+}
+
+inline void q4k_soa_eval_two_lr(const sycl::uint4 & q, const sycl::uint4 & hdr,
+                                const BlockQ8_1 * xk0, const BlockQ8_1 * xk1,
+                                int c, int h, float & ea0, float & ea1) {
+    const float d    = f16u(hdr.x(), 0);
+    const float dmin = f16u(hdr.x(), 16);
+    float d1, min1, d2, min2;
+    qwen4::gpu::unpack_k4_scales(c, hdr.y(), hdr.z(), hdr.w(), d, dmin, d1, min1, d2, min2);
+    const uint32_t qw[4] = {q.x(), q.y(), q.z(), q.w()};
+    const BlockQ8_1 & x0l = xk0[c * 2 + 0], & x0h = xk0[c * 2 + 1];
+    const BlockQ8_1 & x1l = xk1[c * 2 + 0], & x1h = xk1[c * 2 + 1];
+    int32_t sl0 = 0, sh0 = 0, sl1 = 0, sh1 = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int32_t wl = static_cast<int32_t>(qw[i] & 0x0F0F0F0Fu);
+        sl0 = dp4a(wl, x0l.qs[h * 4 + i], sl0);
+        sl1 = dp4a(wl, x1l.qs[h * 4 + i], sl1);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int32_t wh = static_cast<int32_t>((qw[i] >> 4) & 0x0F0F0F0Fu);
+        sh0 = dp4a(wh, x0h.qs[h * 4 + i], sh0);
+        sh1 = dp4a(wh, x1h.qs[h * 4 + i], sh1);
+    }
+    ea0 = sycl::fma(-0.5f, sycl::fma(min1, x0l.s, min2 * x0h.s),
+                    sycl::fma(d1 * x0l.d, static_cast<float>(sl0), d2 * x0h.d * static_cast<float>(sh0)));
+    ea1 = sycl::fma(-0.5f, sycl::fma(min1, x1l.s, min2 * x1h.s),
+                    sycl::fma(d1 * x1l.d, static_cast<float>(sl1), d2 * x1h.d * static_cast<float>(sh1)));
+}
+
 inline void load_q8_half(const BlockQ8_1 & xb, int h, int32_t out[4], float & d, float & s) {
     d = xb.d;
     s = xb.s;
@@ -668,7 +718,7 @@ inline void launch_moe_hit_gate_up_soa_t2(
 //    No SPLIT_K, no SLM, no group_barrier!
 //    1 SG = GS rows (each lane loads 1x uint4 -> 256 B contiguous burst/row).
 // ============================================================================
-template <int WG = 256, int GS = 1>
+template <int WG = 256, int GS = 1, bool SHEXP_SOA = false, bool LOWREG = false>
 inline void launch_moe_hit_down_soa_t2(
         sycl::queue & q,
         const uint8_t * shexp_down_w,
@@ -683,6 +733,7 @@ inline void launch_moe_hit_down_soa_t2(
     constexpr int BLKS_PER_EXP = D_FF_EXP / 32;   // 16
     constexpr int SHEXP_BLKS   = D_FF_SHEXP / 32; // 16
     constexpr size_t SHEXP_DOWN_ROW_BYTES = SHEXP_BLKS * 36u;
+    const size_t sd_off = SHEXP_SOA ? qwen4::gpu::q8soa::soa_d_offset(D_FF_SHEXP, D_MODEL) : 0;
 
     q.parallel_for(
         sycl::nd_range<1>(static_cast<size_t>(N_WG) * WG, WG),
@@ -695,9 +746,36 @@ inline void launch_moe_hit_down_soa_t2(
             const DeviceHitPlan & h0 = plan[0];
             const DeviceHitPlan & h1 = plan[1];
 
-            // 1. Shared expert (Q8_0 AoS): 16 blocks/row, 4 lanes/block
+            // 1. Shared expert (Q8_0 SoA uint4 coalesced or legacy AoS 36B/blk)
             float sa0[GS]{}, sa1[GS]{};
-            {
+            if constexpr (SHEXP_SOA) {
+                const sycl::half * d_p = reinterpret_cast<const sycl::half *>(shexp_down_w + sd_off);
+                const BlockQ8_1 * sx0 = shexp_hid_q8;
+                const BlockQ8_1 * sx1 = shexp_hid_q8 + SHEXP_BLKS;
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    const int v = s * 16 + lid, b = v >> 1, hb = v & 1;
+                    const sycl::int4 xv0 = *reinterpret_cast<const sycl::int4 *>(sx0[b].qs + hb * 4);
+                    const sycl::int4 xv1 = *reinterpret_cast<const sycl::int4 *>(sx1[b].qs + hb * 4);
+                    const float x0d = sx0[b].d, x1d = sx1[b].d;
+#pragma unroll
+                    for (int g = 0; g < GS; ++g) {
+                        const size_t r = static_cast<size_t>(r0 + g);
+                        const sycl::uint4 qv = reinterpret_cast<const sycl::uint4 *>(shexp_down_w + r * D_FF_SHEXP)[v];
+                        const float wd = static_cast<float>(d_p[r * SHEXP_BLKS + b]);
+                        int32_t d0 = dp4a(static_cast<int32_t>(qv.x()), xv0.x(), 0);
+                        d0 = dp4a(static_cast<int32_t>(qv.y()), xv0.y(), d0);
+                        d0 = dp4a(static_cast<int32_t>(qv.z()), xv0.z(), d0);
+                        d0 = dp4a(static_cast<int32_t>(qv.w()), xv0.w(), d0);
+                        int32_t d1 = dp4a(static_cast<int32_t>(qv.x()), xv1.x(), 0);
+                        d1 = dp4a(static_cast<int32_t>(qv.y()), xv1.y(), d1);
+                        d1 = dp4a(static_cast<int32_t>(qv.z()), xv1.z(), d1);
+                        d1 = dp4a(static_cast<int32_t>(qv.w()), xv1.w(), d1);
+                        sa0[g] = sycl::fma(wd * x0d, static_cast<float>(d0), sa0[g]);
+                        sa1[g] = sycl::fma(wd * x1d, static_cast<float>(d1), sa1[g]);
+                    }
+                }
+            } else {
                 const int blk_in_sg = lid >> 2;
                 const int q_pair    = lid & 3;
                 const BlockQ8_1 * sx0 = shexp_hid_q8;
@@ -746,42 +824,57 @@ inline void launch_moe_hit_down_soa_t2(
                 const sycl::uint4 * qs_p = reinterpret_cast<const sycl::uint4 *>(dp);
                 const sycl::uint4 * mt_p = reinterpret_cast<const sycl::uint4 *>(dp + EXP_DOWN_QS_BYTES);
                 const BlockQ8_1 * xk0 = hit_hid_q8 + (0 * N_EXPERTS_USED + k0) * BLKS_PER_EXP + b * 8;
-                int32_t x0l[4], x0h[4];
-                float x0ld, x0ls, x0hd, x0hs;
-                detail::load_q8_half(xk0[c * 2 + 0], h, x0l, x0ld, x0ls);
-                detail::load_q8_half(xk0[c * 2 + 1], h, x0h, x0hd, x0hs);
                 const float w0 = h0.weights[k0];
 
                 if (k1 >= 0) {
                     done1_mask |= (1u << k1);
                     const BlockQ8_1 * xk1 = hit_hid_q8 + (1 * N_EXPERTS_USED + k1) * BLKS_PER_EXP + b * 8;
-                    int32_t x1l[4], x1h[4];
-                    float x1ld, x1ls, x1hd, x1hs;
-                    detail::load_q8_half(xk1[c * 2 + 0], h, x1l, x1ld, x1ls);
-                    detail::load_q8_half(xk1[c * 2 + 1], h, x1h, x1hd, x1hs);
                     const float w1 = h1.weights[k1];
+                    if constexpr (LOWREG) {
 #pragma unroll
-                    for (int g = 0; g < GS; ++g) {
-                        const size_t r = static_cast<size_t>(r0 + g);
-                        const sycl::uint4 q   = qs_p[r * 16u + static_cast<size_t>(lid)];
-                        const sycl::uint4 hdr = mt_p[r * 2u  + static_cast<size_t>(b)];
-                        float ea0, ea1;
-                        detail::q4k_soa_eval_two(q, hdr,
-                                                 x0l, x0h, x0ld, x0ls, x0hd, x0hs,
-                                                 x1l, x1h, x1ld, x1ls, x1hd, x1hs,
-                                                 c, ea0, ea1);
-                        tot0[g] = sycl::fma(w0, ea0, tot0[g]);
-                        tot1[g] = sycl::fma(w1, ea1, tot1[g]);
+                        for (int g = 0; g < GS; ++g) {
+                            const size_t r = static_cast<size_t>(r0 + g);
+                            float ea0, ea1;
+                            detail::q4k_soa_eval_two_lr(qs_p[r * 16u + lid], mt_p[r * 2u + b], xk0, xk1, c, h, ea0, ea1);
+                            tot0[g] = sycl::fma(w0, ea0, tot0[g]);
+                            tot1[g] = sycl::fma(w1, ea1, tot1[g]);
+                        }
+                    } else {
+                        int32_t x0l[4], x0h[4], x1l[4], x1h[4];
+                        float x0ld, x0ls, x0hd, x0hs, x1ld, x1ls, x1hd, x1hs;
+                        detail::load_q8_half(xk0[c * 2 + 0], h, x0l, x0ld, x0ls);
+                        detail::load_q8_half(xk0[c * 2 + 1], h, x0h, x0hd, x0hs);
+                        detail::load_q8_half(xk1[c * 2 + 0], h, x1l, x1ld, x1ls);
+                        detail::load_q8_half(xk1[c * 2 + 1], h, x1h, x1hd, x1hs);
+#pragma unroll
+                        for (int g = 0; g < GS; ++g) {
+                            const size_t r = static_cast<size_t>(r0 + g);
+                            float ea0, ea1;
+                            detail::q4k_soa_eval_two(qs_p[r * 16u + lid], mt_p[r * 2u + b],
+                                                     x0l, x0h, x0ld, x0ls, x0hd, x0hs,
+                                                     x1l, x1h, x1ld, x1ls, x1hd, x1hs,
+                                                     c, ea0, ea1);
+                            tot0[g] = sycl::fma(w0, ea0, tot0[g]);
+                            tot1[g] = sycl::fma(w1, ea1, tot1[g]);
+                        }
                     }
                 } else {
+                    if constexpr (LOWREG) {
 #pragma unroll
-                    for (int g = 0; g < GS; ++g) {
-                        const size_t r = static_cast<size_t>(r0 + g);
-                        const sycl::uint4 q   = qs_p[r * 16u + static_cast<size_t>(lid)];
-                        const sycl::uint4 hdr = mt_p[r * 2u  + static_cast<size_t>(b)];
-                        const float ea0 = detail::q4k_soa_eval_one(
-                            q, hdr, x0l, x0h, x0ld, x0ls, x0hd, x0hs, c);
-                        tot0[g] = sycl::fma(w0, ea0, tot0[g]);
+                        for (int g = 0; g < GS; ++g) {
+                            const size_t r = static_cast<size_t>(r0 + g);
+                            tot0[g] = sycl::fma(w0, detail::q4k_soa_eval_one_lr(qs_p[r * 16u + lid], mt_p[r * 2u + b], xk0, c, h), tot0[g]);
+                        }
+                    } else {
+                        int32_t x0l[4], x0h[4];
+                        float x0ld, x0ls, x0hd, x0hs;
+                        detail::load_q8_half(xk0[c * 2 + 0], h, x0l, x0ld, x0ls);
+                        detail::load_q8_half(xk0[c * 2 + 1], h, x0h, x0hd, x0hs);
+#pragma unroll
+                        for (int g = 0; g < GS; ++g) {
+                            const size_t r = static_cast<size_t>(r0 + g);
+                            tot0[g] = sycl::fma(w0, detail::q4k_soa_eval_one(qs_p[r * 16u + lid], mt_p[r * 2u + b], x0l, x0h, x0ld, x0ls, x0hd, x0hs, c), tot0[g]);
+                        }
                     }
                 }
             }
@@ -792,19 +885,23 @@ inline void launch_moe_hit_down_soa_t2(
                 const sycl::uint4 * qs_p = reinterpret_cast<const sycl::uint4 *>(dp);
                 const sycl::uint4 * mt_p = reinterpret_cast<const sycl::uint4 *>(dp + EXP_DOWN_QS_BYTES);
                 const BlockQ8_1 * xk1 = hit_hid_q8 + (1 * N_EXPERTS_USED + k1) * BLKS_PER_EXP + b * 8;
-                int32_t x1l[4], x1h[4];
-                float x1ld, x1ls, x1hd, x1hs;
-                detail::load_q8_half(xk1[c * 2 + 0], h, x1l, x1ld, x1ls);
-                detail::load_q8_half(xk1[c * 2 + 1], h, x1h, x1hd, x1hs);
                 const float w1 = h1.weights[k1];
+                if constexpr (LOWREG) {
 #pragma unroll
-                for (int g = 0; g < GS; ++g) {
-                    const size_t r = static_cast<size_t>(r0 + g);
-                    const sycl::uint4 q   = qs_p[r * 16u + static_cast<size_t>(lid)];
-                    const sycl::uint4 hdr = mt_p[r * 2u  + static_cast<size_t>(b)];
-                    const float ea1 = detail::q4k_soa_eval_one(
-                        q, hdr, x1l, x1h, x1ld, x1ls, x1hd, x1hs, c);
-                    tot1[g] = sycl::fma(w1, ea1, tot1[g]);
+                    for (int g = 0; g < GS; ++g) {
+                        const size_t r = static_cast<size_t>(r0 + g);
+                        tot1[g] = sycl::fma(w1, detail::q4k_soa_eval_one_lr(qs_p[r * 16u + lid], mt_p[r * 2u + b], xk1, c, h), tot1[g]);
+                    }
+                } else {
+                    int32_t x1l[4], x1h[4];
+                    float x1ld, x1ls, x1hd, x1hs;
+                    detail::load_q8_half(xk1[c * 2 + 0], h, x1l, x1ld, x1ls);
+                    detail::load_q8_half(xk1[c * 2 + 1], h, x1h, x1hd, x1hs);
+#pragma unroll
+                    for (int g = 0; g < GS; ++g) {
+                        const size_t r = static_cast<size_t>(r0 + g);
+                        tot1[g] = sycl::fma(w1, detail::q4k_soa_eval_one(qs_p[r * 16u + lid], mt_p[r * 2u + b], x1l, x1h, x1ld, x1ls, x1hd, x1hs, c), tot1[g]);
+                    }
                 }
             }
 
@@ -884,7 +981,7 @@ inline void launch_moe_hit_gate_up_soa_t1(
     });
 }
 
-template <int WG = 256, int GS = 1>
+template <int WG = 256, int GS = 1, bool SHEXP_SOA = false, bool LOWREG = false>
 inline void launch_moe_hit_down_soa_t1(
         sycl::queue & q,
         const uint8_t * shexp_down_w,
@@ -910,7 +1007,27 @@ inline void launch_moe_hit_down_soa_t1(
             const DeviceHitPlan & h0 = plan[0];
 
             float sa0[GS]{};
-            {
+            if constexpr (SHEXP_SOA) {
+                const size_t sd_off = qwen4::gpu::q8soa::soa_d_offset(D_FF_SHEXP, D_MODEL);
+                const sycl::half * d_p = reinterpret_cast<const sycl::half *>(shexp_down_w + sd_off);
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    const int v = s * 16 + lid, b = v >> 1, hb = v & 1;
+                    const sycl::int4 xv0 = *reinterpret_cast<const sycl::int4 *>(shexp_hid_q8[b].qs + hb * 4);
+                    const float x0d = shexp_hid_q8[b].d;
+#pragma unroll
+                    for (int g = 0; g < GS; ++g) {
+                        const size_t r = static_cast<size_t>(r0 + g);
+                        const sycl::uint4 qv = reinterpret_cast<const sycl::uint4 *>(shexp_down_w + r * D_FF_SHEXP)[v];
+                        const float wd = static_cast<float>(d_p[r * SHEXP_BLKS + b]);
+                        int32_t d0 = dp4a(static_cast<int32_t>(qv.x()), xv0.x(), 0);
+                        d0 = dp4a(static_cast<int32_t>(qv.y()), xv0.y(), d0);
+                        d0 = dp4a(static_cast<int32_t>(qv.z()), xv0.z(), d0);
+                        d0 = dp4a(static_cast<int32_t>(qv.w()), xv0.w(), d0);
+                        sa0[g] = sycl::fma(wd * x0d, static_cast<float>(d0), sa0[g]);
+                    }
+                }
+            } else {
                 const int blk_in_sg = lid >> 2;
                 const int q_pair    = lid & 3;
                 for (int b4 = 0; b4 < (SHEXP_BLKS >> 2); ++b4) {
