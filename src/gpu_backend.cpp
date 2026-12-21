@@ -2777,6 +2777,7 @@ struct Qwen4GpuEngine::Impl {
     bool q5k_soa_on = false;
     bool q8_soa_on = false;
     bool hc_soa_on = false;
+    bool hc_q6k_soa_on = false;
     std::vector<uint8_t> h_output_packed;
     uint8_t * d_decode_union_base = nullptr;
     bool pf_borrow_on = false;
@@ -4261,6 +4262,30 @@ struct Qwen4GpuEngine::Impl {
             d_output_hc_up   = place(w.output_hc_up);
             q8_soa_on  = !std::getenv("QWEN4_NO_Q8_SOA");
             hc_soa_on  = q8_soa_on && (std::getenv("QWEN4_NO_HC_SOA") == nullptr);
+            hc_q6k_soa_on = (std::getenv("QWEN4_NO_HC_Q6K_SOA") == nullptr) && !fast_disabled("hc") && !fast_disabled("hcup") && !fast_disabled("hcup2");
+            auto place_q6k_soa = [&](const TensorRef & t) -> const uint8_t * {
+                if (!hc_q6k_soa_on || t.type != GGMLType::Q6_K) return place(t);
+                const int32_t n_in  = static_cast<int32_t>(t.ne[0]);
+                const int32_t n_out = static_cast<int32_t>(t.ne[1]);
+                const size_t total_b = gpu::q6ksoa::total_bytes(n_in, n_out);
+                off = align_up(off, 64);
+                const size_t my_off = off;
+                off += total_b;
+                if (do_upload) {
+                    flush_batch();
+                    std::vector<uint8_t> tmp(total_b, 0);
+                    gpu::q6ksoa::repack_q6k_aos_to_soa(t.data, n_in, n_out, tmp.data());
+                    size_t done = 0;
+                    while (done < total_b) {
+                        const size_t cnt = std::min(h_io_bytes, total_b - done);
+                        std::memcpy(h_io_stage, tmp.data() + done, cnt);
+                        q_compute.memcpy(d_dense + my_off + done, h_io_stage, cnt).wait_and_throw();
+                        done += cnt;
+                    }
+                    batch_d_start = my_off + total_b;
+                }
+                return do_upload ? (d_dense + my_off) : nullptr;
+            };
             q5k_soa_on = (std::getenv("QWEN4_NO_Q5K_SOA") == nullptr);
             auto place_q5k_soa = [&](const TensorRef & t) -> const uint8_t * {
                 if (!q5k_soa_on || t.type != GGMLType::Q5_K) return place(t);
@@ -4411,10 +4436,10 @@ struct Qwen4GpuEngine::Impl {
                 auto & dl = d_layers[il];
                 dl.hc_attn_norm        = place_f(lw.hc_attn_norm);
                 dl.hc_attn_down_inject = hc_soa_on ? place_q8_soa(lw.hc_attn_down_inject) : place(lw.hc_attn_down_inject);
-                dl.hc_attn_up          = place(lw.hc_attn_up);
+                dl.hc_attn_up          = hc_q6k_soa_on ? place_q6k_soa(lw.hc_attn_up) : place(lw.hc_attn_up);
                 dl.hc_ffn_norm         = place_f(lw.hc_ffn_norm);
                 dl.hc_ffn_down_inject  = hc_soa_on ? place_q8_soa(lw.hc_ffn_down_inject) : place(lw.hc_ffn_down_inject);
-                dl.hc_ffn_up           = place(lw.hc_ffn_up);
+                dl.hc_ffn_up           = hc_q6k_soa_on ? place_q6k_soa(lw.hc_ffn_up) : place(lw.hc_ffn_up);
 
                 if (is_recr_layer(il)) {
                     dl.attn_qkv_gate  = place_q5k_soa(lw.attn_qkv_gate);
@@ -5283,12 +5308,21 @@ struct Qwen4GpuEngine::Impl {
             gpu::launch_hc_scale_silu_inject(
                 q_compute, lo_inj, down_rows, true, lo_silu, d_inject_out, n_tokens, lo_silu_q8);
             if (mkl_dense_on() && d_mkl_w_bf16 && n_tokens >= 256) {
-                gpu::launch_mkl_matmul_q8_1_f16<GGMLType::Q6_K>(
-                    q_compute, w_up, HC_LOW_RANK, HC_DIM, lo_silu_q8, gate_f16, HC_DIM, n_tokens,
-                    reinterpret_cast<sycl::half *>(d_mkl_w_bf16), reinterpret_cast<sycl::half *>(d_mkl_a_bf16));
+                if (hc_q6k_soa_on) {
+                    gpu::launch_mkl_matmul_q8_1_f16<GGMLType::Q6_K, true>(
+                        q_compute, w_up, HC_LOW_RANK, HC_DIM, lo_silu_q8, gate_f16, HC_DIM, n_tokens,
+                        reinterpret_cast<sycl::half *>(d_mkl_w_bf16), reinterpret_cast<sycl::half *>(d_mkl_a_bf16));
+                } else {
+                    gpu::launch_mkl_matmul_q8_1_f16<GGMLType::Q6_K, false>(
+                        q_compute, w_up, HC_LOW_RANK, HC_DIM, lo_silu_q8, gate_f16, HC_DIM, n_tokens,
+                        reinterpret_cast<sycl::half *>(d_mkl_w_bf16), reinterpret_cast<sycl::half *>(d_mkl_a_bf16));
+                }
+            } else if (hc_q6k_soa_on) {
+                gpu::launch_matmul_q8_1_xmx_f16<GGMLType::Q6_K, true>(
+                    q_compute, w_up, 0, HC_LOW_RANK, HC_DIM, lo_silu_q8, gate_f16, HC_DIM, n_tokens);
             } else {
                 const size_t up_rb = gpu::gpu_dense_row_bytes(GGMLType::Q6_K, HC_LOW_RANK);
-                gpu::launch_matmul_q8_1_xmx_f16<GGMLType::Q6_K>(
+                gpu::launch_matmul_q8_1_xmx_f16<GGMLType::Q6_K, false>(
                     q_compute, w_up, up_rb, HC_LOW_RANK, HC_DIM, lo_silu_q8, gate_f16, HC_DIM, n_tokens);
             }
             gpu::launch_hc_stream_mix_f16(q_compute, xn_f16, gate_f16, d_mixed_out, n_tokens, d_hc_mixed_q8);
@@ -5313,7 +5347,16 @@ struct Qwen4GpuEngine::Impl {
         }
         gpu::launch_hc_scale_silu_inject(
             q_compute, lo_inj, down_rows, has_inject, lo_silu, d_inject_out, n_tokens, lo_silu_q8);
-        if (has_inject) {
+        if (has_inject && hc_q6k_soa_on) {
+            const size_t nb = static_cast<size_t>(HC_LOW_RANK) / 32;
+            int32_t t = 0;
+            for (; t + 1 < n_tokens; t += 2)
+                gpu::q6ksoa::launch_q6k_soa_gemv<HC_LOW_RANK, 2, 1, 256>(
+                    q_compute, w_up, HC_DIM, lo_silu_q8 + static_cast<size_t>(t) * nb, gate + static_cast<size_t>(t) * HC_DIM);
+            if (t < n_tokens)
+                gpu::q6ksoa::launch_q6k_soa_gemv<HC_LOW_RANK, 1, 1, 256>(
+                    q_compute, w_up, HC_DIM, lo_silu_q8 + static_cast<size_t>(t) * nb, gate + static_cast<size_t>(t) * HC_DIM);
+        } else if (has_inject) {
             gpu::launch_matmul_q8_1_batch<GGMLType::Q6_K>(
                 q_compute, w_up, HC_LOW_RANK, HC_DIM, lo_silu_q8, gate, HC_DIM, n_tokens, verify_pair);
         } else {
@@ -6063,7 +6106,10 @@ struct Qwen4GpuEngine::Impl {
                 }
             }
             if (n_tokens == 2 && !fast_disabled("hcup2")) {
-                if (has_inject && !fast_disabled("hcup")) {
+                if (has_inject && hc_q6k_soa_on) {
+                    gpu::q6ksoa::launch_hc_up_stream_mix_q6k_soa<2, 512, true>(
+                        q_compute, w_up, d_hc_lo_silu, d_hc_xn, d_mixed_out, d_mixed_q8_out);
+                } else if (has_inject && !fast_disabled("hcup")) {
                     gpu::hcnext::launch_hc_up_stream_mix_f32<GGMLType::Q6_K, 2>(
                         q_compute, w_up, d_hc_lo_silu, d_hc_xn, d_mixed_out, d_mixed_q8_out);
                 } else if (has_inject) {
@@ -6079,7 +6125,11 @@ struct Qwen4GpuEngine::Impl {
                     const size_t model_off = static_cast<size_t>(t) * D_MODEL;
                     float * mix = d_mixed_out + model_off;
                     auto * mix_q8 = d_mixed_q8_out + model_off / 32;
-                    if (has_inject && !fast_disabled("hcup")) {
+                    if (has_inject && hc_q6k_soa_on) {
+                        gpu::q6ksoa::launch_hc_up_stream_mix_q6k_soa<1, 512, true>(
+                            q_compute, w_up, d_hc_lo_silu + static_cast<size_t>(t) * HC_LOW_RANK,
+                            d_hc_xn + h_off, mix, mix_q8);
+                    } else if (has_inject && !fast_disabled("hcup")) {
                         gpu::hcnext::launch_hc_up_stream_mix_f32<GGMLType::Q6_K>(
                             q_compute, w_up, d_hc_lo_silu + static_cast<size_t>(t) * HC_LOW_RANK,
                             d_hc_xn + h_off, mix, mix_q8);

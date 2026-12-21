@@ -159,7 +159,41 @@ namespace xmx_detail {
 // accumulators). The k loop, and therefore every output's sequence of XMX mads, is the same for
 // any tiling, so all variants give bit-identical results.
 // The activations are q8_1 blocks (x_q8), or, when x_f32 is given, float rows of n_in values.
-template <GGMLType WType, int NSG_M, int NSG_N, int TM, typename OutT = float>
+
+// 4-plane Q6_K SoA layout offsets (matches q6k_soa.hpp; kept here to avoid include cycle).
+inline void decode_q6k_soa_sub32_xmx(
+        const uint8_t * w_soa, int32_t n_in, int32_t n_out, int32_t row, int32_t kb32, sycl::half (&w)[32]) {
+    auto a64 = [](size_t v) { return (v + 63u) & ~size_t(63u); };
+    const size_t nb = static_cast<size_t>(n_in / 256);
+    const size_t n_blks = static_cast<size_t>(n_out) * nb;
+    const size_t qh_off = a64(n_blks * 128u);
+    const size_t sc_off = a64(qh_off + n_blks * 64u);
+    const size_t d_off  = a64(sc_off + n_blks * 16u);
+    const int32_t sb = kb32 >> 3;
+    const int j = kb32 & 7;
+    const int nh = j >> 2;
+    const int r = j & 3;
+    const size_t bi = static_cast<size_t>(row) * nb + static_cast<size_t>(sb);
+    const uint8_t * ql = w_soa + bi * 128u + nh * 64 + (r & 1) * 32;
+    const uint8_t * qh = w_soa + qh_off + bi * 64u + nh * 32;
+    const uint8_t * sc = w_soa + sc_off + bi * 16u + nh * 8;
+    const float d = static_cast<float>(reinterpret_cast<const sycl::half *>(w_soa + d_off)[bi]);
+    const float sc0 = d * static_cast<float>(static_cast<int8_t>(sc[0 + 2 * r]));
+    const float sc1 = d * static_cast<float>(static_cast<int8_t>(sc[1 + 2 * r]));
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t lq = *reinterpret_cast<const uint32_t *>(ql + i * 4) >> (4 * (r >> 1));
+        const uint32_t hq = *reinterpret_cast<const uint32_t *>(qh + i * 4) >> (2 * r);
+        const float sv = (i < 4) ? sc0 : sc1;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int v = static_cast<int>(((lq >> (8 * b)) & 0x0Fu) | (((hq >> (8 * b)) & 3u) << 4)) - 32;
+            w[i * 4 + b] = static_cast<sycl::half>(sv * static_cast<float>(v));
+        }
+    }
+}
+
+template <GGMLType WType, int NSG_M, int NSG_N, int TM, typename OutT = float, bool IS_SOA = false>
 inline void matmul_xmx_impl(
         sycl::queue & q,
         const uint8_t * w_data,
@@ -245,9 +279,13 @@ inline void matmul_xmx_impl(
                         const int row_l = u >> 1, sub = u & 1;
                         const int32_t row = r_base + row_l;
                         const bool valid = row < n_out;
-                        const uint8_t * src = w_data + static_cast<size_t>(sycl::min(row, n_out - 1)) * row_bytes;
                         sycl::half w[32];
-                        decode_sub32<WType>(src, k0 + sub, w);
+                        if constexpr (IS_SOA && WType == GGMLType::Q6_K) {
+                            decode_q6k_soa_sub32_xmx(w_data, n_in, n_out, sycl::min(row, n_out - 1), k0 + sub, w);
+                        } else {
+                            const uint8_t * src = w_data + static_cast<size_t>(sycl::min(row, n_out - 1)) * row_bytes;
+                            decode_sub32<WType>(src, k0 + sub, w);
+                        }
                         const sycl::half zero_h = static_cast<sycl::half>(0.0f);
                         #pragma unroll
                         for (int p = 0; p < 16; ++p) {
@@ -571,7 +609,7 @@ inline void launch_matmul_q8_soa_xmx(
     xmx_detail::matmul_xmx_i8_impl<GGMLType::Q8_0, true>(q, w_soa, 0, n_in, n_out, x_q8, y, y_stride, n_tokens);
 }
 
-template <GGMLType WType>
+template <GGMLType WType, bool IS_SOA = false>
 inline void launch_matmul_q8_1_xmx_f16(
         sycl::queue & q,
         const uint8_t * w_data,
@@ -582,7 +620,7 @@ inline void launch_matmul_q8_1_xmx_f16(
         sycl::half * y,
         int32_t y_stride,
         int32_t n_tokens) {
-    xmx_detail::matmul_xmx_impl<WType, 4, 4, 4, sycl::half>(q, w_data, row_bytes, n_in, n_out, x_q8, nullptr, y, y_stride, n_tokens);
+    xmx_detail::matmul_xmx_impl<WType, 4, 4, 4, sycl::half, IS_SOA>(q, w_data, row_bytes, n_in, n_out, x_q8, nullptr, y, y_stride, n_tokens);
 }
 
 // The same product for float activations (rows of n_in values, rounded to fp16 on the way into

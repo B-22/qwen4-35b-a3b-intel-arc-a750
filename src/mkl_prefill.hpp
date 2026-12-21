@@ -144,6 +144,8 @@ inline void launch_dequant_w_to_f16(
             const float df = static_cast<float>(d_row[kb32]);
             #pragma unroll
             for (int i = 0; i < 32; ++i) w[i] = static_cast<sycl::half>(df * static_cast<float>(qs[i]));
+        } else if constexpr (IS_SOA && WType == GGMLType::Q6_K) {
+            xmx_detail::decode_q6k_soa_sub32_xmx(w_data, n_in, n_out, row, kb32, w);
         } else {
             xmx_detail::decode_sub32<WType>(w_data + static_cast<size_t>(row) * row_bytes, kb32, w);
         }
@@ -188,7 +190,7 @@ inline void launch_mkl_matmul_q8_1_bf16(
 }
 
 // oneMKL FP16 x FP16 -> FP16 GEMM (used for HC w_up -> gate_f16)
-template <GGMLType WType>
+template <GGMLType WType, bool IS_SOA = false>
 inline void launch_mkl_matmul_q8_1_f16(
         sycl::queue & q,
         const uint8_t * w_data,
@@ -200,8 +202,8 @@ inline void launch_mkl_matmul_q8_1_f16(
         int32_t n_tokens,
         sycl::half * w_f16_buf,
         sycl::half * a_f16_buf) {
-    const size_t rb = gpu_dense_row_bytes(WType, n_in);
-    launch_dequant_w_to_f16<WType>(q, w_data, rb, n_in, n_out, w_f16_buf);
+    const size_t rb = IS_SOA ? 0 : gpu_dense_row_bytes(WType, n_in);
+    launch_dequant_w_to_f16<WType, IS_SOA>(q, w_data, rb, n_in, n_out, w_f16_buf);
     launch_dequant_q8_1_to_f16(q, x_q8, a_f16_buf, n_in, n_tokens);
     const sycl::half alpha(1.0f), beta(0.0f);
     oneapi::mkl::blas::column_major::gemm(
