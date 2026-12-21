@@ -92,7 +92,7 @@ inline void launch_hc_combine_rmsnorm_f32_fast(
                         float rv = r[e][c];
                         if (block_out) {
                             float bv = b[e][c];
-                            if (extra_add) bv += extra_add[off + 4 * e + c];
+                            if (extra_add) bv += sys_load_mapped_f32(extra_add + off + 4 * e + c);
                             rv = sycl::fma(w_inj, bv, rv);
                             r[e][c] = rv;
                         }

@@ -1077,7 +1077,7 @@ void log_usage(const std::string & model, bool streamed, bool thinking,
         recent_requests.push_front(entry);
         if (recent_requests.size() > 10) recent_requests.pop_back();
         std::ofstream out(path, std::ios::app);
-        if (out) out << entry.dump() << '\n';
+        if (out) out << entry.dump(-1, ' ', false, json::error_handler_t::replace) << '\n';
     } catch (...) {
     }
 }
@@ -1674,7 +1674,7 @@ void stream_chat(std::shared_ptr<ServeSession> session, std::shared_ptr<const Ch
                 t.output_truncated = acc_content_trunc;
                 t.reasoning = acc_reasoning;
                 t.reasoning_truncated = acc_reasoning_trunc;
-                set_capped(t.response, t.response_truncated, resp_summary.dump(2));
+                set_capped(t.response, t.response_truncated, resp_summary.dump(2, ' ', false, json::error_handler_t::replace));
                 const json ts = g_resources_ptr ? g_resources_ptr->finish_request_trace() : json::array();
                 const json hw = g_resources_ptr ? g_resources_ptr->snapshot() : json::object();
                 t.telemetry = build_request_telemetry(result, req, queue_s, first_tok_s,

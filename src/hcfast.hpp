@@ -95,7 +95,7 @@ inline void launch_hc_combine_rmsnorm_f32_batch(
                     r[e] = *reinterpret_cast<const sycl::float4 *>(rs + off + 4 * e);
                     w[e] = *reinterpret_cast<const sycl::float4 *>(nw + off + 4 * e);
                     if (bo) b[e] = *reinterpret_cast<const sycl::float4 *>(bo + off + 4 * e);
-                    if (ea) eav[e] = *reinterpret_cast<const sycl::float4 *>(ea + off + 4 * e);
+                    if (ea) eav[e] = sys_load_mapped_float4(ea + off + 4 * e);
                 });
                 const float w_inj = (bo && inj) ? 2.0f * sigmoid_dev(inj[s]) : 0.0f;
                 float sq = 0.0f;

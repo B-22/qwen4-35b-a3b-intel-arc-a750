@@ -38,6 +38,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <unistd.h>
 #include <cstdlib>
 #include <cerrno>
 #include <climits>
@@ -642,7 +643,7 @@ struct Qwen4GpuEngine::Impl {
             for (const auto & c : chunks) total += c.bytes;
             return total;
         }
-        void * get(size_t bytes, size_t align, sycl::queue & q) {
+        void * get(size_t bytes, size_t align, sycl::queue & q, bool uncached) {
             for (;;) {
                 if (!chunks.empty()) {
                     uint8_t * base = chunks.back().ptr;
@@ -657,7 +658,7 @@ struct Qwen4GpuEngine::Impl {
                 const size_t need = std::max<size_t>(bytes + align, size_t(32) << 20);
                 uint8_t * b = nullptr;
                 bool ze_alloc = false;
-                {
+                if (uncached) {
                     ze_context_handle_t zctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
                     ze_host_mem_alloc_desc_t hdesc{};
                     hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
@@ -669,6 +670,8 @@ struct Qwen4GpuEngine::Impl {
                     } else {
                         b = static_cast<uint8_t *>(sycl::malloc_host(need, q));
                     }
+                } else {
+                    b = static_cast<uint8_t *>(sycl::malloc_host(need, q));
                 }
                 if (!b) return nullptr;
                 chunks.push_back({b, need, ze_alloc});
@@ -691,19 +694,43 @@ struct Qwen4GpuEngine::Impl {
             off = 0;
         }
     };
-    HostArena host_arena;
+    HostArena host_arena;        // uncached (UC): GPU->CPU control pkgs & handshake flags
+    HostArena host_arena_cached; // GPU L3-cached (sycl::malloc_host): CPU->GPU rows & bulk staging
+
+    static bool arena_split_enabled() {
+        static const bool on = []() {
+            if (const char * f = std::getenv("QWEN4_FORCE_BIAS_UNCACHED"); f && f[0] == '1') {
+                std::fprintf(stderr, "[host-arena] split=0 (all BIAS_UNCACHED forced)\n");
+                return false;
+            }
+            if (const char * s = std::getenv("QWEN4_COH_SPLIT"); s && s[0] == '0') {
+                std::fprintf(stderr, "[host-arena] split=0 (QWEN4_COH_SPLIT=0)\n");
+                return false;
+            }
+            std::fprintf(stderr, "[host-arena] split=1 (coh=BIAS_UNCACHED, bulk=L3-cached)\n");
+            return true;
+        }();
+        return on;
+    }
 
     template <class T>
     T * host_new(size_t n) {
-        // QWEN4_NO_PINNED_ARENA=1 keeps one allocation per buffer (A/B switch for validation).
         static const bool off = std::getenv("QWEN4_NO_PINNED_ARENA") != nullptr;
         if (!off) {
-            if (void * p = host_arena.get(n * sizeof(T), 64, q_compute)) return static_cast<T *>(p);
+            if (void * p = host_arena.get(n * sizeof(T), 64, q_compute, true)) return static_cast<T *>(p);
         }
-        return sycl::malloc_host<T>(n, q_compute);   // arena off or exhausted: the old path
+        return sycl::malloc_host<T>(n, q_compute);
+    }
+    template <class T>
+    T * host_new_bulk(size_t n) {
+        static const bool off = std::getenv("QWEN4_NO_PINNED_ARENA") != nullptr;
+        if (!off && arena_split_enabled()) {
+            if (void * p = host_arena_cached.get(n * sizeof(T), 64, q_compute, false)) return static_cast<T *>(p);
+        }
+        return host_new<T>(n);
     }
     void host_free(void * p) {
-        if (p && !host_arena.owns(p)) sycl::free(p, q_compute);
+        if (p && !host_arena.owns(p) && !host_arena_cached.owns(p)) sycl::free(p, q_compute);
     }
 
     // ---------------- command-graph decode step ----------------
@@ -1344,7 +1371,7 @@ struct Qwen4GpuEngine::Impl {
         h_v_rows.assign(N_LAYERS, nullptr);
         for (int32_t il = 0; il < N_LAYERS; ++il) {
             h_v_pkg[il]  = host_new<uint8_t>(2 * (gpu::CTRL_PKG_HDR_BYTES + D_MODEL * sizeof(float)));
-            h_v_rows[il] = host_new<float>(2 * D_MODEL);
+            h_v_rows[il] = host_new_bulk<float>(2 * D_MODEL);
         }
         h_v_qpkg.assign(N_QSA_LAYERS, nullptr);
         for (int32_t qi = 0; qi < N_QSA_LAYERS; ++qi) {
@@ -2008,40 +2035,48 @@ struct Qwen4GpuEngine::Impl {
                                      pending_promo_il, pending_promo_e, false);
             }
             {
-                // The CPU experts of both tokens in one parallel region; each row keeps the
-                // accumulation order of its own routing (bit-identical to two separate calls).
+                // Stage pkg reads and row accumulation in L1/L2-cached stack buffers so CPU math
+                // never stalls on BIAS_UNCACHED (UC) DRAM reads/read-modify-writes.
                 const uint8_t * pkg0 = h_v_pkg[il];
                 const uint8_t * pkg1 = pkg0 + CTRL_BYTES;
                 const int32_t n0 = reinterpret_cast<const int32_t *>(pkg0 + 68)[0];
                 const int32_t n1 = reinterpret_cast<const int32_t *>(pkg1 + 68)[0];
                 const int32_t n_tasks = n0 + n1;
-                float * rows_out[2] = {h_v_rows[il], h_v_rows[il] + D_MODEL};
-                if (n0 > 0) std::memset(rows_out[0], 0, D_MODEL * sizeof(float));
-                if (n1 > 0) std::memset(rows_out[1], 0, D_MODEL * sizeof(float));
                 if (n_tasks > 0) {
-                    const float * xs[2] = {
-                        reinterpret_cast<const float *>(pkg0 + gpu::CTRL_PKG_HDR_BYTES),
-                        reinterpret_cast<const float *>(pkg1 + gpu::CTRL_PKG_HDR_BYTES)};
+                    alignas(64) float x_local[2][D_MODEL];
+                    alignas(64) float rows_local[2][D_MODEL];
+                    const float * xs[2] = {x_local[0], x_local[1]};
+                    float * rows_ptr[2] = {rows_local[0], rows_local[1]};
                     int32_t ids[2 * N_EXPERTS_USED], tok[2 * N_EXPERTS_USED];
                     float w[2 * N_EXPERTS_USED];
-                    for (int32_t m = 0; m < n0; ++m) {
-                        ids[m] = reinterpret_cast<const int32_t *>(pkg0 + 72)[m];
-                        tok[m] = 0;
-                        w[m]   = reinterpret_cast<const float *>(pkg0 + 104)[m];
+                    if (n0 > 0) {
+                        std::memcpy(x_local[0], pkg0 + gpu::CTRL_PKG_HDR_BYTES, D_MODEL * sizeof(float));
+                        std::memset(rows_local[0], 0, D_MODEL * sizeof(float));
+                        for (int32_t m = 0; m < n0; ++m) {
+                            ids[m] = reinterpret_cast<const int32_t *>(pkg0 + 72)[m];
+                            tok[m] = 0;
+                            w[m]   = reinterpret_cast<const float *>(pkg0 + 104)[m];
+                        }
                     }
-                    for (int32_t m = 0; m < n1; ++m) {
-                        ids[n0 + m] = reinterpret_cast<const int32_t *>(pkg1 + 72)[m];
-                        tok[n0 + m] = 1;
-                        w[n0 + m]   = reinterpret_cast<const float *>(pkg1 + 104)[m];
+                    if (n1 > 0) {
+                        std::memcpy(x_local[1], pkg1 + gpu::CTRL_PKG_HDR_BYTES, D_MODEL * sizeof(float));
+                        std::memset(rows_local[1], 0, D_MODEL * sizeof(float));
+                        for (int32_t m = 0; m < n1; ++m) {
+                            ids[n0 + m] = reinterpret_cast<const int32_t *>(pkg1 + 72)[m];
+                            tok[n0 + m] = 1;
+                            w[n0 + m]   = reinterpret_cast<const float *>(pkg1 + 104)[m];
+                        }
                     }
                     const auto tc = clk::now();
-                    moe_cpu_subset_rows_f32(weights->layers[il], xs, 2, ids, tok, w, n_tasks, rows_out);
+                    moe_cpu_subset_rows_f32(weights->layers[il], xs, 2, ids, tok, w, n_tasks, rows_ptr);
+                    if (n0 > 0) std::memcpy(h_v_rows[il], rows_local[0], D_MODEL * sizeof(float));
+                    if (n1 > 0) std::memcpy(h_v_rows[il] + D_MODEL, rows_local[1], D_MODEL * sizeof(float));
                     const int32_t bin = n_tasks >= 3 ? 2 : n_tasks - 1;
                     st.moe_cpu_us[bin] += us(tc, clk::now());
                     ++st.moe_cpu_n[bin];
+                    host_publish();
                 }
                 // Rows of both tokens first, the flag last: the wait kernels read after they see it.
-                if (n_tasks > 0) host_publish();
                 host_flag_raise_val(h_v_flag[il], 0x80u | (n0 > 0 ? 2u : 0u) | (n1 > 0 ? 4u : 0u));
                 t_vmark = clk::now();
             }
@@ -3386,6 +3421,7 @@ struct Qwen4GpuEngine::Impl {
         free_mtp_buffers();
         // The arena chunks go last: every host pointer above was carved out of them.
         host_arena.clear(ctx);
+        host_arena_cached.clear(ctx);
     }
 
     void save_expert_profile() {
@@ -4124,7 +4160,7 @@ struct Qwen4GpuEngine::Impl {
             static_cast<size_t>(idx_score_chunk) * max_blocks * sizeof(float) + (1 << 20);
         const int32_t B_io = std::min<int32_t>(B, 6144);
         h_io_bytes = std::max<size_t>({size_t(32) << 20, static_cast<size_t>(B_io) * 64 * 1024 + (8 << 20), min_prefill_io});
-        h_io_stage = host_new<uint8_t>(h_io_bytes);
+        h_io_stage = host_new_bulk<uint8_t>(h_io_bytes);
         h_moe_meta_bytes = std::max<size_t>(256 << 10, static_cast<size_t>(B) * 256 + (32 << 10));
         h_moe_meta = host_new<uint8_t>(h_moe_meta_bytes);
         if (!h_io_stage || !h_moe_meta) {
@@ -4151,7 +4187,7 @@ struct Qwen4GpuEngine::Impl {
             h_g_pkg.resize(N_LAYERS, nullptr);
             for (int32_t il = 0; il < N_LAYERS; ++il) {
                 h_g_flag[il] = host_new<uint32_t>(64);
-                h_g_rows[il] = host_new<float>(D_MODEL);
+                h_g_rows[il] = host_new_bulk<float>(D_MODEL);
                 h_g_pkg[il] = host_new<uint8_t>(gpu::CTRL_PKG_HDR_BYTES + D_MODEL * sizeof(float));
                 if (!h_g_flag[il] || !h_g_rows[il] || !h_g_pkg[il]) {
                     err = "sycl::malloc_host failed for the command-graph handshake buffers";
@@ -4163,14 +4199,14 @@ struct Qwen4GpuEngine::Impl {
         }
         std::memset(h_slot_ptrs, 0, static_cast<size_t>(N_LAYERS) * N_EXPERTS * sizeof(uint8_t *));
         for (int r = 0; r < PROMO_RING_ENTRIES; ++r) {
-            h_promo_ring[r] = host_new<uint8_t>(EXP_TOTAL_BYTES);
+            h_promo_ring[r] = host_new_bulk<uint8_t>(EXP_TOTAL_BYTES);
             if (!h_promo_ring[r]) {
                 err = "sycl::malloc_host failed for h_promo_ring";
                 return false;
             }
         }
         for (size_t b = 0; b < h_prefill_exp.size(); ++b) {
-            h_prefill_exp[b] = host_new<uint8_t>(EXP_TOTAL_BYTES);
+            h_prefill_exp[b] = host_new_bulk<uint8_t>(EXP_TOTAL_BYTES);
             if (!h_prefill_exp[b]) {
                 err = "sycl::malloc_host failed for h_prefill_exp";
                 return false;
@@ -5600,8 +5636,8 @@ struct Qwen4GpuEngine::Impl {
         if (qsa_borrow_vram_page(pg)) return true;
         const size_t k_page_bytes = static_cast<size_t>(KV_PAGE_TOKENS) * qsa_page_row_bytes();
         const size_t v_page_bytes = static_cast<size_t>(KV_PAGE_TOKENS) * qsa_page_v_row_bytes();
-        uint16_t * kp = reinterpret_cast<uint16_t *>(host_new<uint8_t>(k_page_bytes));
-        uint16_t * vp = reinterpret_cast<uint16_t *>(host_new<uint8_t>(v_page_bytes));
+        uint16_t * kp = reinterpret_cast<uint16_t *>(host_new_bulk<uint8_t>(k_page_bytes));
+        uint16_t * vp = reinterpret_cast<uint16_t *>(host_new_bulk<uint8_t>(v_page_bytes));
         if (!kp || !vp) {
             host_free(kp);
             host_free(vp);
@@ -6875,13 +6911,14 @@ struct Qwen4GpuEngine::Impl {
                               int32_t & pending_promo_il, int32_t & pending_promo_e, bool compute = true) {
         const auto & lw = weights->layers[il];
         const auto tc0 = std::chrono::steady_clock::now();
-        const int32_t * h_idx    = reinterpret_cast<const int32_t *>(pkg);
-        const int32_t   n_hits   = reinterpret_cast<const int32_t *>(pkg + 64)[0];
-        const int32_t   n_misses = reinterpret_cast<const int32_t *>(pkg + 68)[0];
-        const int32_t * miss_ids = reinterpret_cast<const int32_t *>(pkg + 72);
-        const float *   miss_w   = reinterpret_cast<const float *>(pkg + 104);
-        const float *   all_w_row = reinterpret_cast<const float *>(pkg + 32);
-        const float *   h_xin    = reinterpret_cast<const float *>(pkg + gpu::CTRL_PKG_HDR_BYTES);
+        alignas(64) uint8_t hdr_local[gpu::CTRL_PKG_HDR_BYTES];
+        std::memcpy(hdr_local, pkg, gpu::CTRL_PKG_HDR_BYTES);
+        const int32_t * h_idx     = reinterpret_cast<const int32_t *>(hdr_local);
+        const int32_t   n_hits    = reinterpret_cast<const int32_t *>(hdr_local + 64)[0];
+        const int32_t   n_misses  = reinterpret_cast<const int32_t *>(hdr_local + 68)[0];
+        const int32_t * miss_ids  = reinterpret_cast<const int32_t *>(hdr_local + 72);
+        const float *   miss_w    = reinterpret_cast<const float *>(hdr_local + 104);
+        const float *   all_w_row = reinterpret_cast<const float *>(hdr_local + 32);
 
         if (routing_dump) {
             std::fprintf(routing_dump, "%llu %d %d", static_cast<unsigned long long>(current_fwd_id), il, row);
@@ -6918,10 +6955,13 @@ struct Qwen4GpuEngine::Impl {
 
         if (compute) {
             if (n_misses > 0) {
-                std::memset(rows, 0, D_MODEL * sizeof(float));
+                alignas(64) float x_local[D_MODEL];
+                alignas(64) float rows_local[D_MODEL] = {};
+                std::memcpy(x_local, pkg + gpu::CTRL_PKG_HDR_BYTES, D_MODEL * sizeof(float));
                 GpuTracer::HostTimer ht(trace, "h_cpumiss");
                 const auto tc1 = std::chrono::steady_clock::now();
-                moe_cpu_subset_f32(lw, h_xin, miss_ids, miss_w, n_misses, rows);
+                moe_cpu_subset_f32(lw, x_local, miss_ids, miss_w, n_misses, rows_local);
+                std::memcpy(rows, rows_local, D_MODEL * sizeof(float));
                 const int32_t bin = n_misses >= 3 ? 2 : n_misses - 1;
                 st.moe_cpu_us[bin] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tc1).count();
                 ++st.moe_cpu_n[bin];
@@ -9356,6 +9396,9 @@ struct Qwen4GpuEngine::Impl {
     gpu::BlockQ8_1 * d_mtp_hit_hid_q8 = nullptr;
     int32_t * d_mtp_pos      = nullptr;  // 2: position of row 0 and of row 1
     gpu::TopKEntry * d_mtp_argmax = nullptr;
+    uint32_t * d_mtp_signs = nullptr;
+    float *    d_mtp_sign_scales = nullptr;
+    int32_t *  d_mtp_candidates = nullptr;
     uint8_t * d_mtp_cache    = nullptr;  // the MTP expert slots
     uint8_t ** d_mtp_slot_ptrs = nullptr;
     // Host side
@@ -9551,6 +9594,11 @@ struct Qwen4GpuEngine::Impl {
         const size_t o_argmax    = a(gpu::mtp::ARGMAX_CHUNKS * sizeof(gpu::TopKEntry));
         const size_t o_slotp   = a(static_cast<size_t>(N_EXPERTS) * sizeof(uint8_t *));
         const size_t o_pkg     = a(2 * MTP_PKG_BYTES);
+        const int shortlist = env_int("QWEN4_MTP_SHORTLIST", 0);
+        const bool can_signs = (shortlist == 2) && (!lm_head_q4 || q4k_soa_on);
+        const size_t o_signs = can_signs ? a(static_cast<size_t>(VOCAB_SIZE) * gpu::mtp::SIGN_WORDS * sizeof(uint32_t)) : 0;
+        const size_t o_sign_scales = can_signs ? a(static_cast<size_t>(VOCAB_SIZE) * sizeof(float)) : 0;
+        const size_t o_candidates = can_signs ? a(static_cast<size_t>(gpu::mtp::SIGN_CANDIDATES) * sizeof(int32_t)) : 0;
         mtp_hc_blocks = C > mtp_stage_rows ? qsa_hc_blocks_for(C) : 0;
         const size_t mtp_hc_bytes = static_cast<size_t>(mtp_hc_blocks) * IDX_KPOOL * N_KV_HEADS * HEAD_DIM * sizeof(uint16_t);
         const size_t o_hck     = a(mtp_hc_bytes);
@@ -9592,6 +9640,23 @@ struct Qwen4GpuEngine::Impl {
         d_mtp_argmax = reinterpret_cast<gpu::TopKEntry *>(base + o_argmax);
         d_mtp_slot_ptrs = reinterpret_cast<uint8_t **>(base + o_slotp);
         d_mtp_pkg = base + o_pkg;
+        d_mtp_signs = can_signs ? reinterpret_cast<uint32_t *>(base + o_signs) : nullptr;
+        d_mtp_sign_scales = can_signs ? f(o_sign_scales) : nullptr;
+        d_mtp_candidates = can_signs ? reinterpret_cast<int32_t *>(base + o_candidates) : nullptr;
+        if (can_signs) {
+            if (lm_head_q4 && q4k_soa_on) {
+                gpu::mtp::launch_mtp_pack_signs_q4k_soa(q_compute, d_output, d_mtp_signs, d_mtp_sign_scales);
+            } else if (q6k_soa_on) {
+                gpu::mtp::launch_mtp_pack_signs_q6k_soa(q_compute, d_output, d_mtp_signs, d_mtp_sign_scales);
+            } else {
+                gpu::mtp::launch_mtp_pack_signs_q6k_aos(q_compute, d_output, d_mtp_signs, d_mtp_sign_scales);
+            }
+            q_compute.wait_and_throw();
+            std::fprintf(stderr, "MTP-SHORTLIST: enabled mode=2 (signs=1bit, cand=%d, vram=%.1f MiB, head=%s)\n",
+                         gpu::mtp::SIGN_CANDIDATES,
+                         static_cast<double>(VOCAB_SIZE * gpu::mtp::SIGN_WORDS * 4 + VOCAB_SIZE * 4) / (1024.0 * 1024.0),
+                         lm_head_q4 ? "q4k_soa" : (q6k_soa_on ? "q6k_soa" : "q6k_aos"));
+        }
         if (mtp_hc_blocks > 0) {
             d_mtp_hc_k = u(o_hck); d_mtp_hc_v = u(o_hcv);
             d_mtp_hc_tags = reinterpret_cast<int32_t *>(base + o_hctags);
@@ -9603,14 +9668,14 @@ struct Qwen4GpuEngine::Impl {
         h_mtp_emb      = host_new<float>(2 * D_MODEL);
         h_mtp_pos      = host_new<int32_t>(2);
         h_mtp_argmax     = host_new<gpu::TopKEntry>(gpu::mtp::ARGMAX_CHUNKS);
-        h_mtp_cpu_rows = host_new<float>(D_MODEL);
+        h_mtp_cpu_rows = host_new_bulk<float>(D_MODEL);
         h_mtp_ready    = host_new<uint32_t>(64);
         h_mtp_flag     = host_new<uint32_t>(64);
         h_mtp_spins    = host_new<uint32_t>(64);
         h_mtp_tmo      = host_new<uint32_t>(64);
         h_mtp_pkg      = host_new<uint8_t>(2 * MTP_PKG_BYTES);
         h_mtp_kv_step  = host_new<uint16_t>(4 * QSA_KV_ROW);
-        h_mtp_promo     = host_new<uint8_t>(MTP_PROMO_RING * mtp_expert_bytes());
+        h_mtp_promo     = host_new_bulk<uint8_t>(MTP_PROMO_RING * mtp_expert_bytes());
         h_mtp_promo_ptrs = host_new<uint8_t *>(MTP_PROMO_RING);
         if (!h_mtp_prev_res || !h_mtp_emb || !h_mtp_pos || !h_mtp_argmax || !h_mtp_cpu_rows ||
             !h_mtp_ready || !h_mtp_flag || !h_mtp_spins || !h_mtp_tmo || !h_mtp_pkg || !h_mtp_kv_step ||
@@ -9692,8 +9757,8 @@ struct Qwen4GpuEngine::Impl {
         if (pg < 0 || pg >= qsa_max_pages) return false;
         if (h_mtp_k_pages[pg] && h_mtp_v_pages[pg]) return true;
         constexpr size_t PAGE_ELEMS = static_cast<size_t>(KV_PAGE_TOKENS) * QSA_KV_ROW;
-        uint16_t * kp = host_new<uint16_t>(PAGE_ELEMS);
-        uint16_t * vp = host_new<uint16_t>(PAGE_ELEMS);
+        uint16_t * kp = host_new_bulk<uint16_t>(PAGE_ELEMS);
+        uint16_t * vp = host_new_bulk<uint16_t>(PAGE_ELEMS);
         if (!kp || !vp) {
             host_free(kp);
             host_free(vp);
@@ -10037,7 +10102,19 @@ struct Qwen4GpuEngine::Impl {
             gpu::mtp::launch_mtp_hc_down_q5_k(
                 q_compute, md.head_down, HC_LOW_RANK, d_mtp_xn, d_mtp_lo, nullptr, false);
             gpu::mtp::launch_mtp_hc_up_mix_q5_k(q_compute, md.head_up, d_mtp_lo, d_mtp_xn, mixed, mixed_q8);
-            mm_lm_head_t1(mixed_q8, d_logits);
+            if (d_mtp_signs) {
+                gpu::mtp::launch_mtp_sign_scores(q_compute, d_mtp_signs, d_mtp_sign_scales, mixed_q8, d_logits);
+                gpu::mtp::launch_mtp_select_candidates<gpu::mtp::SIGN_GROUP>(q_compute, d_logits, d_mtp_candidates);
+                if (lm_head_q4 && q4k_soa_on) {
+                    gpu::mtp::launch_mtp_rescore_q4k_soa(q_compute, d_output, mixed_q8, d_logits, d_mtp_candidates);
+                } else if (q6k_soa_on) {
+                    gpu::mtp::launch_mtp_rescore_q6k_soa(q_compute, d_output, mixed_q8, d_logits, d_mtp_candidates);
+                } else {
+                    gpu::mtp::launch_mtp_rescore_q6k_aos(q_compute, d_output, mixed_q8, d_logits, d_mtp_candidates);
+                }
+            } else {
+                mm_lm_head_t1(mixed_q8, d_logits);
+            }
             gpu::mtp::launch_mtp_argmax(q_compute, d_logits, d_mtp_argmax);
             q_compute.memcpy(h_mtp_argmax, d_mtp_argmax, gpu::mtp::ARGMAX_CHUNKS * sizeof(gpu::TopKEntry));
             if (sparse) {

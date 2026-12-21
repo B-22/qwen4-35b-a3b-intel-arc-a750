@@ -57,6 +57,67 @@ struct SlotPtrUpdates {
     uint8_t * ptrs[16]{};
 };
 
+using HostFlagRead = decltype(sycl::ext::oneapi::experimental::properties(
+    sycl::ext::intel::experimental::read_hint<sycl::ext::intel::experimental::cache_control<
+        sycl::ext::intel::experimental::cache_mode::uncached,
+        sycl::ext::oneapi::experimental::cache_level::L1,
+        sycl::ext::oneapi::experimental::cache_level::L3>>));
+
+inline uint32_t host_flag_load(const uint32_t * flag) {
+    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+    sycl::ext::oneapi::experimental::annotated_ptr<const uint32_t, HostFlagRead> u(flag);
+    return u[0];
+}
+
+using HostFlagWrite = decltype(sycl::ext::oneapi::experimental::properties(
+    sycl::ext::intel::experimental::write_hint<sycl::ext::intel::experimental::cache_control<
+        sycl::ext::intel::experimental::cache_mode::uncached,
+        sycl::ext::oneapi::experimental::cache_level::L1,
+        sycl::ext::oneapi::experimental::cache_level::L3>>));
+
+inline void host_flag_store(uint32_t * flag, uint32_t v) {
+    sycl::ext::oneapi::experimental::annotated_ptr<uint32_t, HostFlagWrite> u(flag);
+    u[0] = v;
+}
+
+inline void sys_store_mapped_u32(uint32_t * p, uint32_t v) {
+    sycl::ext::oneapi::experimental::annotated_ptr<uint32_t, HostFlagWrite> u(p);
+    u[0] = v;
+}
+
+inline void sys_store_mapped_u64(uint64_t * p, uint64_t v) {
+    sycl::ext::oneapi::experimental::annotated_ptr<uint64_t, HostFlagWrite> u(p);
+    u[0] = v;
+}
+
+inline uint64_t sys_load_mapped_u64(const uint64_t * p) {
+    sycl::ext::oneapi::experimental::annotated_ptr<const uint64_t, HostFlagRead> u(p);
+    return u[0];
+}
+
+inline sycl::float4 sys_load_mapped_float4(const float * p) {
+    const uint64_t * q = reinterpret_cast<const uint64_t *>(p);
+    const uint64_t lo = sys_load_mapped_u64(q);
+    const uint64_t hi = sys_load_mapped_u64(q + 1);
+    return sycl::float4(
+        sycl::bit_cast<float>(static_cast<uint32_t>(lo)),
+        sycl::bit_cast<float>(static_cast<uint32_t>(lo >> 32)),
+        sycl::bit_cast<float>(static_cast<uint32_t>(hi)),
+        sycl::bit_cast<float>(static_cast<uint32_t>(hi >> 32)));
+}
+
+inline sycl::float2 sys_load_mapped_float2(const float * p) {
+    const uint64_t v = sys_load_mapped_u64(reinterpret_cast<const uint64_t *>(p));
+    return sycl::float2(
+        sycl::bit_cast<float>(static_cast<uint32_t>(v)),
+        sycl::bit_cast<float>(static_cast<uint32_t>(v >> 32)));
+}
+
+inline float sys_load_mapped_f32(const float * p) {
+    sycl::ext::oneapi::experimental::annotated_ptr<const float, HostFlagRead> u(p);
+    return u[0];
+}
+
 inline constexpr size_t CTRL_PKG_HDR_BYTES = 144; // 16-byte aligned before float hc_mixed[2048]
 // Layout of d_moe_ctrl_pkg (CTRL_PKG_HDR_BYTES + D_MODEL * 4 = 8336 B):
 //   [0..31]    : int32_t all_idx[8]
@@ -1999,7 +2060,7 @@ inline void launch_hc_combine_add_t1(
     const size_t global = static_cast<size_t>(D_MODEL);
     q.parallel_for(sycl::nd_range<1>(global, WG_SIZE), [=](sycl::nd_item<1> item) {
         const int32_t d = static_cast<int32_t>(item.get_global_id(0));
-        const float b = block_out[d] + (extra_add ? extra_add[d] : 0.0f);
+        const float b = block_out[d] + (extra_add ? sys_load_mapped_f32(extra_add + d) : 0.0f);
         for (int s = 0; s < HC_MULT; ++s) {
             const float w = 2.0f * sigmoid_dev(inject[s]);
             res_hc[s * D_MODEL + d] = sycl::fma(w, b, res_hc[s * D_MODEL + d]);
@@ -2040,7 +2101,7 @@ inline void launch_hc_combine_rmsnorm_t1(
                     if (block_out) {
                         sycl::float2 bv = *reinterpret_cast<const sycl::float2 *>(block_out + d);
                         if (extra_add) {
-                            bv += *reinterpret_cast<const sycl::float2 *>(extra_add + d);
+                            bv += sys_load_mapped_float2(extra_add + d);
                         }
                         rv = sycl::fma(wv, bv, rv);
                         *reinterpret_cast<sycl::float2 *>(rs + d) = rv;
@@ -4874,28 +4935,7 @@ inline void launch_apply_slot_ptr_updates(
 // reach host memory while a command graph is still executing when both L1 and L2 carry the
 // uncached hint and the access is `u[0]` on the pointer itself; an indexed or offset access
 // through the same annotated pointer silently becomes a cached one.
-using HostFlagRead = decltype(sycl::ext::oneapi::experimental::properties(
-    sycl::ext::intel::experimental::read_hint<sycl::ext::intel::experimental::cache_control<
-        sycl::ext::intel::experimental::cache_mode::uncached,
-        sycl::ext::oneapi::experimental::cache_level::L1,
-        sycl::ext::oneapi::experimental::cache_level::L2>>));
-
-inline uint32_t host_flag_load(const uint32_t * flag) {
-    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
-    sycl::ext::oneapi::experimental::annotated_ptr<const uint32_t, HostFlagRead> u(flag);
-    return u[0];
-}
-
-using HostFlagWrite = decltype(sycl::ext::oneapi::experimental::properties(
-    sycl::ext::intel::experimental::write_hint<sycl::ext::intel::experimental::cache_control<
-        sycl::ext::intel::experimental::cache_mode::uncached,
-        sycl::ext::oneapi::experimental::cache_level::L1,
-        sycl::ext::oneapi::experimental::cache_level::L2>>));
-
-inline void host_flag_store(uint32_t * flag, uint32_t v) {
-    sycl::ext::oneapi::experimental::annotated_ptr<uint32_t, HostFlagWrite> u(flag);
-    u[0] = v;
-}
+// HostFlagRead/HostFlagWrite (L1+L3) & sys_load/store_mapped_* moved above CTRL_PKG_HDR_BYTES.
 
 template <int NT = 1, size_t GATE_BYTES = EXP_GATE_BYTES, size_t UP_BYTES = EXP_UP_BYTES>
 inline void launch_moe_router_top8_strata_t1(
@@ -4928,11 +4968,20 @@ inline void launch_moe_router_top8_strata_t1(
 
             constexpr size_t ctrl_bytes = CTRL_PKG_HDR_BYTES + D_MODEL * sizeof(float);
             if (ctrl_pkg_out) {
-                const sycl::float4 * src4 = reinterpret_cast<const sycl::float4 *>(hc_mixed);
-                for (int i = tid; i < NT * D_MODEL / 4; i += WG_SIZE) {
-                    const int row = i / (D_MODEL / 4);
-                    auto * dst4 = reinterpret_cast<sycl::float4 *>(ctrl_pkg_out + row * ctrl_bytes + CTRL_PKG_HDR_BYTES);
-                    dst4[i % (D_MODEL / 4)] = src4[i];
+                if (ready_flag_out) {
+                    const uint64_t * src8 = reinterpret_cast<const uint64_t *>(hc_mixed);
+                    for (int i = tid; i < NT * D_MODEL / 2; i += WG_SIZE) {
+                        const int row = i / (D_MODEL / 2);
+                        auto * dst8 = reinterpret_cast<uint64_t *>(ctrl_pkg_out + row * ctrl_bytes + CTRL_PKG_HDR_BYTES);
+                        sys_store_mapped_u64(dst8 + (i % (D_MODEL / 2)), src8[i]);
+                    }
+                } else {
+                    const sycl::float4 * src4 = reinterpret_cast<const sycl::float4 *>(hc_mixed);
+                    for (int i = tid; i < NT * D_MODEL / 4; i += WG_SIZE) {
+                        const int row = i / (D_MODEL / 4);
+                        auto * dst4 = reinterpret_cast<sycl::float4 *>(ctrl_pkg_out + row * ctrl_bytes + CTRL_PKG_HDR_BYTES);
+                        dst4[i % (D_MODEL / 4)] = src4[i];
+                    }
                 }
             }
 
@@ -5019,8 +5068,13 @@ inline void launch_moe_router_top8_strata_t1(
             const int32_t e = active ? sel_i[lid] : 0;
             const float wk  = active ? sel_w[lid] * inv_w : 0.0f;
             if (pkg && active) {
-                reinterpret_cast<int32_t *>(pkg)[lid]     = e;
-                reinterpret_cast<float *>(pkg + 32)[lid]  = wk;
+                if (ready_flag_out) {
+                    sys_store_mapped_u32(reinterpret_cast<uint32_t *>(pkg) + lid, static_cast<uint32_t>(e));
+                    sys_store_mapped_u32(reinterpret_cast<uint32_t *>(pkg + 32) + lid, sycl::bit_cast<uint32_t>(wk));
+                } else {
+                    reinterpret_cast<int32_t *>(pkg)[lid]     = e;
+                    reinterpret_cast<float *>(pkg + 32)[lid]  = wk;
+                }
             }
             uint8_t * base = active ? layer_slot_ptrs[e] : nullptr;
             const bool hit        = base != nullptr;
@@ -5037,8 +5091,13 @@ inline void launch_moe_router_top8_strata_t1(
                     plan->miss_ids[miss_rank]     = e;
                     plan->miss_weights[miss_rank] = wk;
                     if (pkg) {
-                        reinterpret_cast<int32_t *>(pkg + 72)[miss_rank] = e;
-                        reinterpret_cast<float *>(pkg + 104)[miss_rank]  = wk;
+                        if (ready_flag_out) {
+                            sys_store_mapped_u32(reinterpret_cast<uint32_t *>(pkg + 72) + miss_rank, static_cast<uint32_t>(e));
+                            sys_store_mapped_u32(reinterpret_cast<uint32_t *>(pkg + 104) + miss_rank, sycl::bit_cast<uint32_t>(wk));
+                        } else {
+                            reinterpret_cast<int32_t *>(pkg + 72)[miss_rank] = e;
+                            reinterpret_cast<float *>(pkg + 104)[miss_rank]  = wk;
+                        }
                     }
                 }
             }
@@ -5046,15 +5105,20 @@ inline void launch_moe_router_top8_strata_t1(
                 plan->hit_count  = hit_cnt;
                 plan->miss_count = N_EXPERTS_USED - hit_cnt;
                 if (pkg) {
-                    reinterpret_cast<int32_t *>(pkg + 64)[0] = hit_cnt;
-                    reinterpret_cast<int32_t *>(pkg + 68)[0] = N_EXPERTS_USED - hit_cnt;
+                    if (ready_flag_out) {
+                        sys_store_mapped_u32(reinterpret_cast<uint32_t *>(pkg + 64), static_cast<uint32_t>(hit_cnt));
+                        sys_store_mapped_u32(reinterpret_cast<uint32_t *>(pkg + 68), static_cast<uint32_t>(N_EXPERTS_USED - hit_cnt));
+                    } else {
+                        reinterpret_cast<int32_t *>(pkg + 64)[0] = hit_cnt;
+                        reinterpret_cast<int32_t *>(pkg + 68)[0] = N_EXPERTS_USED - hit_cnt;
+                    }
                 }
             }
             } // if (tid < NT * SG_SIZE)
             if (ready_flag_out) {
+                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
                 sycl::group_barrier(item.get_group());
                 if (tid == 0) {
-                    sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
                     host_flag_store(ready_flag_out, 1u);
                 }
             }
@@ -5603,7 +5667,7 @@ inline void launch_host_wait_add_f32(
             const uint32_t fv = slm_flag[0];
             if (fv == 1u || (fv & 2u) != 0u) {
                 for (int32_t idx = tid; idx < n; idx += WG_SIZE) {
-                    dst[idx] += host_rows[idx];
+                    dst[idx] += sys_load_mapped_f32(host_rows + idx);
                 }
             }
         });
@@ -5648,9 +5712,9 @@ inline void launch_host_wait_add2_f32(
             if (!add0 && !add1) return;
             for (int32_t idx = tid; idx < 2 * n; idx += WG_SIZE) {
                 if (idx < n) {
-                    if (add0) dst0[idx] += host_rows0[idx];
+                    if (add0) dst0[idx] += sys_load_mapped_f32(host_rows0 + idx);
                 } else {
-                    if (add1) dst1[idx - n] += host_rows1[idx - n];
+                    if (add1) dst1[idx - n] += sys_load_mapped_f32(host_rows1 + idx - n);
                 }
             }
         });
