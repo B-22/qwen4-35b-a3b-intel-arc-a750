@@ -1478,8 +1478,13 @@ struct Qwen4GpuEngine::Impl {
                         gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
                             q_compute, dl.ssm_beta_alpha, D_MODEL, 2 * SSM_DT_RANK, d_hc_mixed_q8, d_gdn_ba, 2 * SSM_DT_RANK, NT, true);
                     } else if (q5k_soa_on) {
-                        gpu::q45ksoa::launch_gdn_qkvz_ba_q5k_soa_t2<D_MODEL, 128, 1>(
-                            q_compute, dl.attn_qkv_gate, dl.ssm_beta_alpha, d_hc_mixed_q8, d_gdn_qkvz, d_gdn_ba);
+                        static const bool gdn_wg128 = (std::getenv("QWEN4_GDN_QKV_WG128") != nullptr);
+                        if (gdn_wg128)
+                            gpu::q45ksoa::launch_gdn_qkvz_ba_q5k_soa_t2<D_MODEL, 128, 1>(
+                                q_compute, dl.attn_qkv_gate, dl.ssm_beta_alpha, d_hc_mixed_q8, d_gdn_qkvz, d_gdn_ba);
+                        else
+                            gpu::q45ksoa::launch_gdn_qkvz_ba_q5k_soa_t2<D_MODEL, 256, 1>(
+                                q_compute, dl.attn_qkv_gate, dl.ssm_beta_alpha, d_hc_mixed_q8, d_gdn_qkvz, d_gdn_ba);
                     } else {
                         gpu::fast::launch_gdn_qkvz_ba_q8_t2_fast(
                             q_compute, dl.attn_qkv_gate, dl.ssm_beta_alpha, d_hc_mixed_q8, d_gdn_qkvz, d_gdn_ba);
@@ -5985,10 +5990,17 @@ struct Qwen4GpuEngine::Impl {
         if (!fast_disabled("hc")) {
             const bool use_hc_soa = hc_soa_on && has_inject;
             if (use_hc_soa && n_tokens == 2 && !fast_disabled("hccomb2")) {
-                gpu::hcdec::launch_hc_combine_rmsnorm_q8_batch<2, 256>(
-                    q_compute, d_res_in, pending_block_out, pending_extra_add,
-                    d_inject_in, w_norm, d_hc_xn, d_hc_xn_q8, wait_flag, wait_bound, spins_out, tmo_out,
-                    wait_flag ? d_hit_plan : nullptr);
+                static const bool hc_wg256 = (std::getenv("QWEN4_HC_COMB_WG256") != nullptr);
+                if (hc_wg256)
+                    gpu::hcdec::launch_hc_combine_rmsnorm_q8_batch<2, 256>(
+                        q_compute, d_res_in, pending_block_out, pending_extra_add,
+                        d_inject_in, w_norm, d_hc_xn, d_hc_xn_q8, wait_flag, wait_bound, spins_out, tmo_out,
+                        wait_flag ? d_hit_plan : nullptr);
+                else
+                    gpu::hcdec::launch_hc_combine_rmsnorm_q8_batch<2, 512>(
+                        q_compute, d_res_in, pending_block_out, pending_extra_add,
+                        d_inject_in, w_norm, d_hc_xn, d_hc_xn_q8, wait_flag, wait_bound, spins_out, tmo_out,
+                        wait_flag ? d_hit_plan : nullptr);
             } else if (use_hc_soa && n_tokens == 1) {
                 gpu::hcdec::launch_hc_combine_rmsnorm_q8_batch<1, 256>(
                     q_compute, d_res_in, pending_block_out, pending_extra_add,
