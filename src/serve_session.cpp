@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
+#include <climits>
 #include <cstring>
 #include <omp.h>
 #include <random>
@@ -748,10 +750,27 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
     for (size_t ci = 0; ci < prompt.checkpoints.size(); ++ci) {
         const int32_t end = prompt.checkpoints[ci];
         if (end <= reused) continue;
-        // Optimization: coalesce tiny intermediate checkpoints (< 512 tokens apart) so incremental
-        // prefills are not fragmented into small low-efficiency chunks + redundant 250 MB save_prefix D2H.
+        // Never split inside an image/video visual block (always allow the final end >= size boundary).
+        const bool inside_vision = end < size && prompt.has_vision && std::any_of(
+            prompt.vision_spans.begin(), prompt.vision_spans.end(),
+            [end](const VisionSpan & sp) { return sp.start < end && end < sp.end; });
+        if (inside_vision) continue;
+        // Coalesce intermediate checkpoints closer than QWEN4_CKPT_MIN_GAP (default 4096; set 512 for old behavior)
+        // so 2K-8K incremental prefills stay contiguous and hit Layer-Major (and ESIMD MoE > 4096).
+        // Keep the trailing message_end/size pair (ci + 2 >= checkpoints.size()) for multi-turn reuse, plus the
+        // cold leading system+tools boundary on long prompts.
+        static const int32_t ckpt_min_gap = []() -> int32_t {
+            const char * e = std::getenv("QWEN4_CKPT_MIN_GAP");
+            if (!e || !*e) return 4096;
+            errno = 0;
+            char * endp = nullptr;
+            const long v = std::strtol(e, &endp, 10);
+            if (errno == ERANGE || endp == e || *endp != '\0' || v < 0 || v > INT32_MAX) return 4096;
+            return static_cast<int32_t>(v);
+        }();
+        const bool is_system_ckpt = (ci == 0) && (reused == 0) && (end <= size) && (size - end >= 2048);
         const bool is_last_ckpt = (ci + 2 >= prompt.checkpoints.size()) || (end >= size);
-        if (!is_last_ckpt && (end - last_ckpt_pos) < 512) continue;
+        if (!is_last_ckpt && !is_system_ckpt && (end - last_ckpt_pos) < ckpt_min_gap) continue;
         while (s.state.n_pos < end) {
             if (!alive()) {
                 forget_cache();

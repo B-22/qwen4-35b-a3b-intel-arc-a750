@@ -38,6 +38,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
+#include <climits>
 #include <cstring>
 #include <exception>
 #include <future>
@@ -7365,10 +7367,23 @@ struct Qwen4GpuEngine::Impl {
         }
     }
 
-    // A single full sub-chunk also benefits from the layer-major kernels.
+    // Medium and large prefill chunks benefit from double-buffered layer-major kernels.
+    // Default minimum is 1536 (override with QWEN4_LM_MIN_TOKENS; QWEN4_NO_4K_LAYER_MAJOR=1 keeps >4096;
+    // QWEN4_NO_LAYER_MAJOR=1 disables layer-major entirely).
     static constexpr int32_t LM_CHUNK = 4096;
     static bool layer_major_size(int32_t count) {
-        static const int32_t first = std::getenv("QWEN4_NO_4K_LAYER_MAJOR") ? LM_CHUNK + 1 : LM_CHUNK;
+        static const int32_t first = []() -> int32_t {
+            if (std::getenv("QWEN4_NO_4K_LAYER_MAJOR")) return LM_CHUNK + 1;
+            const char * e = std::getenv("QWEN4_LM_MIN_TOKENS");
+            if (!e || !*e) return 1536;
+            errno = 0;
+            char * endp = nullptr;
+            const long v = std::strtol(e, &endp, 10);
+            if (errno == ERANGE || endp == e || *endp != '\0') return 1536;
+            if (v < 256) return 256;
+            if (v > 24576) return 24576;
+            return static_cast<int32_t>(v);
+        }();
         return count >= first && count <= 24576;
     }
 
@@ -7475,6 +7490,9 @@ struct Qwen4GpuEngine::Impl {
         q_compute.wait_and_throw();
         q_dma.wait_and_throw();
 
+        struct EvictedExpert { int32_t il; int32_t e; uint32_t freq; uint64_t last_use_fwd; };
+        std::vector<EvictedExpert> evicted_hot;
+        evicted_hot.reserve(need_contig + STAGE_SLOTS);
         std::vector<uint8_t *> borrowed_ptrs;
         borrowed_ptrs.reserve(need_contig + STAGE_SLOTS);
         auto evict_tail = [&](size_t count, uint8_t ** out_ptrs) {
@@ -7485,6 +7503,9 @@ struct Qwen4GpuEngine::Impl {
                 const int32_t s_e  = slots[s_i].exp;
                 if (slots[s_i].state != SlotState::FREE && s_il >= 0 && s_e >= 0) {
                     if (slot_of[s_il][s_e] == static_cast<int32_t>(s_i)) {
+                        if (slots[s_i].state == SlotState::READY) {
+                            evicted_hot.push_back({s_il, s_e, slots[s_i].freq, slots[s_i].last_use_fwd});
+                        }
                         slot_of[s_il][s_e] = -1;
                         if (layer_cached_cnt[s_il] > 0) --layer_cached_cnt[s_il];
                         record_slot_ptr(s_il, s_e, nullptr, false);
@@ -7533,46 +7554,49 @@ struct Qwen4GpuEngine::Impl {
         if (use_esimd_moe) h_top_idx_super.resize(static_cast<size_t>(n_tokens) * N_EXPERTS_USED);
 
         std::thread prefetcher;
-        struct LmGuard {
-            Impl & self;
-            std::thread & th;
-            std::vector<uint8_t *> & borrowed;
-            ~LmGuard() {
-                if (th.joinable()) th.join();
-                self.q_compute.wait_and_throw();
-                self.q_dma.wait_and_throw();
-                self.d_emb         = self.d_emb_dec;
-                self.d_res_hc      = self.d_res_hc_dec;
-                self.d_hc_mixed    = self.d_hc_mixed_dec;
-                self.d_hc_mixed_q8 = self.d_hc_mixed_q8_dec;
-                self.d_hc_inject   = self.d_hc_inject_dec;
-                self.d_block_out   = self.d_block_out_dec;
-                self.d_mkl_w_bf16  = nullptr;
-                self.d_mkl_a_bf16  = nullptr;
-                self.bind_union(self.d_decode_union_base, self.decode_uoff);
-                // Restore in exact LIFO-by-group order (stage1, stage0, then contig ascending)
-                // so the contiguous chunk_2 tail remains strictly ascending for subsequent super-chunks.
-                const size_t n_tot = borrowed.size();
-                const size_t n_stage = 2 * static_cast<size_t>(N_EXPERTS);
-                const size_t n_contig = (n_tot >= n_stage) ? (n_tot - n_stage) : 0;
-                auto push_range = [&](size_t b, size_t e) {
-                    for (size_t i = b; i < e; ++i) {
-                        SlotMeta sm;
-                        sm.ptr = borrowed[i];
-                        self.slots.push_back(sm);
-                        ++self.n_free_slots;
-                    }
-                };
-                if (n_tot >= n_stage) {
-                    push_range(n_contig + N_EXPERTS, n_tot);
-                    push_range(n_contig, n_contig + N_EXPERTS);
-                    push_range(0, n_contig);
-                } else {
-                    push_range(0, n_tot);
+        auto release_borrowed = [&]() -> size_t {
+            if (prefetcher.joinable()) prefetcher.join();
+            q_compute.wait_and_throw();
+            q_dma.wait_and_throw();
+            d_emb         = d_emb_dec;
+            d_res_hc      = d_res_hc_dec;
+            d_hc_mixed    = d_hc_mixed_dec;
+            d_hc_mixed_q8 = d_hc_mixed_q8_dec;
+            d_hc_inject   = d_hc_inject_dec;
+            d_block_out   = d_block_out_dec;
+            d_mkl_w_bf16  = nullptr;
+            d_mkl_a_bf16  = nullptr;
+            bind_union(d_decode_union_base, decode_uoff);
+            const size_t restore_begin = slots.size();
+            if (borrowed_ptrs.empty()) return restore_begin;
+            // Restore in exact LIFO-by-group order (stage1, stage0, then contig ascending)
+            // so the contiguous chunk_2 tail remains strictly ascending for subsequent super-chunks.
+            const size_t n_tot = borrowed_ptrs.size();
+            const size_t n_stage = 2 * static_cast<size_t>(N_EXPERTS);
+            const size_t n_contig = (n_tot >= n_stage) ? (n_tot - n_stage) : 0;
+            auto push_range = [&](size_t b, size_t e) {
+                for (size_t i = b; i < e; ++i) {
+                    SlotMeta sm;
+                    sm.ptr = borrowed_ptrs[i];
+                    slots.push_back(sm);
+                    ++n_free_slots;
                 }
-                borrowed.clear();
+            };
+            if (n_tot >= n_stage) {
+                push_range(n_contig + N_EXPERTS, n_tot);
+                push_range(n_contig, n_contig + N_EXPERTS);
+                push_range(0, n_contig);
+            } else {
+                push_range(0, n_tot);
             }
-        } lm_guard{*this, prefetcher, borrowed_ptrs};
+            borrowed_ptrs.clear();
+            return restore_begin;
+        };
+        struct LmGuard {
+            decltype(release_borrowed) & fn;
+            bool released = false;
+            ~LmGuard() { if (!released) (void)fn(); }
+        } lm_guard{release_borrowed};
 
         ++current_fwd_id;
         token_evictions = 0;
@@ -8028,6 +8052,97 @@ struct Qwen4GpuEngine::Impl {
                     std::memcpy(capture.residuals + static_cast<size_t>(c0) * HC_DIM, h_io_stage, bytes);
                 }
             }
+        }
+
+        // Restore the hottest READY experts evicted for this layer-major prefill so immediately
+        // following decode stays warm (~70-80% hit / 70+ tok/s instead of ~31% / 50-56 tok/s).
+        static const bool restore_hot_on = !std::getenv("QWEN4_NO_LM_RESTORE_HOT");
+        if (restore_hot_on && (!evicted_hot.empty() || n_free_slots > 256) && weights) {
+            const size_t restore_begin = release_borrowed();
+            lm_guard.released = true;
+            std::sort(evicted_hot.begin(), evicted_hot.end(), [](const EvictedExpert & a, const EvictedExpert & b) {
+                if (a.freq != b.freq) return a.freq > b.freq;
+                return a.last_use_fwd > b.last_use_fwd;
+            });
+            std::vector<size_t> free_idxs;
+            free_idxs.reserve(slots.size() - restore_begin);
+            for (size_t s_i = restore_begin; s_i < slots.size(); ++s_i) {
+                if (slots[s_i].state == SlotState::FREE) free_idxs.push_back(s_i);
+            }
+            // Also keep a small headroom of free slots for subsequent online promotions.
+            const size_t fill_cap = free_idxs.size() > 64 ? free_idxs.size() - 64 : free_idxs.size();
+            std::vector<EvictedExpert> todo;
+            todo.reserve(fill_cap);
+            std::vector<uint8_t> queued(static_cast<size_t>(N_LAYERS) * N_EXPERTS, 0);
+            for (const auto & ent : evicted_hot) {
+                if (todo.size() >= fill_cap) break;
+                if (ent.il >= 0 && ent.il < N_LAYERS && ent.e >= 0 && ent.e < N_EXPERTS &&
+                    slot_of[ent.il][ent.e] < 0) {
+                    const size_t flat = static_cast<size_t>(ent.il) * N_EXPERTS + ent.e;
+                    if (!queued[flat]) {
+                        queued[flat] = 1;
+                        todo.push_back(ent);
+                    }
+                }
+            }
+            // Top up remaining cold free slots from global hot-expert profile (happens once after cold boot).
+            if (todo.size() < fill_cap) {
+                struct ProfCand { uint64_t cnt; int32_t il; int32_t e; };
+                std::vector<ProfCand> ranked;
+                ranked.reserve(N_LAYERS * N_EXPERTS / 2);
+                for (int il = 0; il < N_LAYERS; ++il) {
+                    for (int e = 0; e < N_EXPERTS; ++e) {
+                        const uint64_t cnt = profile_counts[il][e];
+                        const size_t flat = static_cast<size_t>(il) * N_EXPERTS + e;
+                        if (cnt > 0 && slot_of[il][e] < 0 && !queued[flat]) {
+                            ranked.push_back({cnt, il, e});
+                        }
+                    }
+                }
+                if (!ranked.empty()) {
+                    const size_t want = std::min(ranked.size(), fill_cap - todo.size());
+                    std::partial_sort(ranked.begin(), ranked.begin() + want, ranked.end(),
+                                      [](const ProfCand & a, const ProfCand & b) { return a.cnt > b.cnt; });
+                    for (size_t k = 0; k < want; ++k) {
+                        todo.push_back({ranked[k].il, ranked[k].e, 2u, current_fwd_id});
+                    }
+                }
+            }
+            for (size_t i = 0; i < todo.size(); i += PROMO_RING_ENTRIES) {
+                const size_t batch = std::min<size_t>(PROMO_RING_ENTRIES, todo.size() - i);
+                std::array<sycl::event, PROMO_RING_ENTRIES> evs;
+                size_t submitted = 0;
+                try {
+                    for (size_t j = 0; j < batch; ++j) {
+                        const auto & ent = todo[i + j];
+                        const size_t s_i = free_idxs[i + j];
+                        pack_expert_bytes(weights->layers[ent.il], ent.e, h_promo_ring[j]);
+                        evs[j] = q_dma.memcpy(slots[s_i].ptr, h_promo_ring[j], EXP_TOTAL_BYTES);
+                        ++submitted;
+                    }
+                    for (size_t j = 0; j < submitted; ++j) evs[j].wait_and_throw();
+                } catch (...) {
+                    for (size_t j = 0; j < submitted; ++j) {
+                        try { evs[j].wait(); } catch (...) {}
+                    }
+                    slot_ptrs_full_sync_needed = true;
+                    throw;
+                }
+                for (size_t j = 0; j < batch; ++j) {
+                    const auto & ent = todo[i + j];
+                    const size_t s_i = free_idxs[i + j];
+                    slots[s_i].state = SlotState::READY;
+                    slots[s_i].layer = ent.il;
+                    slots[s_i].exp   = ent.e;
+                    slots[s_i].freq  = ent.freq;
+                    slots[s_i].last_use_fwd = ent.last_use_fwd;
+                    slot_of[ent.il][ent.e] = static_cast<int32_t>(s_i);
+                    ++layer_cached_cnt[ent.il];
+                    record_slot_ptr(ent.il, ent.e, slots[s_i].ptr, false);
+                    if (n_free_slots > 0) --n_free_slots;
+                }
+            }
+            slot_ptrs_full_sync_needed = true;
         }
 
         host_state.n_pos += n_tokens;
