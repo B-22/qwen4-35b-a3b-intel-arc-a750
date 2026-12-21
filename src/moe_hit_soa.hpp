@@ -141,7 +141,8 @@ inline void launch_repack_expert_aos_to_soa_gpu(sycl::queue & q,
 // ----------------------------------------- prefill SoA sub32 decoders -------
 // Drop-in replacements for xmx_detail::decode_sub32 when Pool 3 slots are SoA
 // (e.g. in moe_esimd_bf16.hpp launch_moe_unpack_gu_iq4xs_to_vnni2 / down).
-inline void decode_iq4xs_soa_sub32(const uint8_t * mat_soa, int32_t row, int32_t kb32, sycl::half out[32]) {
+template <typename OutT = sycl::half>
+inline void decode_iq4xs_soa_sub32(const uint8_t * mat_soa, int32_t row, int32_t kb32, OutT out[32]) {
     const int32_t b  = kb32 >> 3;
     const int32_t ib = kb32 & 7;
     const size_t  bi = static_cast<size_t>(row) * IQ4XS_NB + static_cast<size_t>(b);
@@ -158,13 +159,14 @@ inline void decode_iq4xs_soa_sub32(const uint8_t * mat_soa, int32_t row, int32_t
         const auto hi = sycl::vec<uint32_t, 1>(d.y()).as<sycl::vec<int8_t, 4>>();
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            out[i * 4 + j]      = sycl::half(dl * static_cast<float>(lo[j]));
-            out[16 + i * 4 + j] = sycl::half(dl * static_cast<float>(hi[j]));
+            out[i * 4 + j]      = static_cast<OutT>(dl * static_cast<float>(lo[j]));
+            out[16 + i * 4 + j] = static_cast<OutT>(dl * static_cast<float>(hi[j]));
         }
     }
 }
 
-inline void decode_q4k_soa_sub32(const uint8_t * down_soa, int32_t row, int32_t kb32, sycl::half out[32]) {
+template <typename OutT = sycl::half>
+inline void decode_q4k_soa_sub32(const uint8_t * down_soa, int32_t row, int32_t kb32, OutT out[32]) {
     const int32_t b  = kb32 >> 3;
     const int32_t sb = kb32 & 7;
     const int32_t c  = sb >> 1;
@@ -181,7 +183,7 @@ inline void decode_q4k_soa_sub32(const uint8_t * down_soa, int32_t row, int32_t 
 #pragma unroll
     for (int i = 0; i < 32; ++i) {
         const uint8_t qv = hi ? (qptr[i] >> 4) : (qptr[i] & 0x0Fu);
-        out[i] = sycl::half(sc * static_cast<float>(qv) - mn);
+        out[i] = static_cast<OutT>(sc * static_cast<float>(qv) - mn);
     }
 }
 

@@ -27,8 +27,8 @@ inline float f16_at(const uint8_t * p) {
 }
 
 // Decode the 32 weights of sub-block kb32 (k = kb32*32 .. +31) of one row to float.
-template <GGMLType WType>
-inline void decode_sub32(const uint8_t * row_ptr, int32_t kb32, sycl::half (&w)[32]) {
+template <GGMLType WType, typename OutT = sycl::half>
+inline void decode_sub32(const uint8_t * row_ptr, int32_t kb32, OutT (&w)[32]) {
     if constexpr (WType == GGMLType::Q8_0) {
         const uint8_t * blk = row_ptr + static_cast<size_t>(kb32) * 36;
         const float d = f16_at(blk);
@@ -36,7 +36,7 @@ inline void decode_sub32(const uint8_t * row_ptr, int32_t kb32, sycl::half (&w)[
         for (int i = 0; i < 8; ++i) {
             const uint32_t q = *reinterpret_cast<const uint32_t *>(blk + 4 + i * 4);
             #pragma unroll
-            for (int b = 0; b < 4; ++b) w[i * 4 + b] = static_cast<sycl::half>(d * static_cast<float>(static_cast<int8_t>((q >> (8 * b)) & 0xFFu)));
+            for (int b = 0; b < 4; ++b) w[i * 4 + b] = static_cast<OutT>(d * static_cast<float>(static_cast<int8_t>((q >> (8 * b)) & 0xFFu)));
         }
     } else if constexpr (WType == GGMLType::Q4_K || WType == GGMLType::Q5_K) {
         constexpr int BB = (WType == GGMLType::Q4_K) ? 144 : 176;
@@ -67,7 +67,7 @@ inline void decode_sub32(const uint8_t * row_ptr, int32_t kb32, sycl::half (&w)[
             for (int b = 0; b < 4; ++b) {
                 uint32_t v = (q >> (8 * b)) & 0x0Fu;
                 if constexpr (WType == GGMLType::Q5_K) v |= ((h >> (8 * b)) & 1u) << 4;
-                w[i * 4 + b] = static_cast<sycl::half>(sycl::fma(dl, static_cast<float>(v), -ml));
+                w[i * 4 + b] = static_cast<OutT>(sycl::fma(dl, static_cast<float>(v), -ml));
             }
         }
     } else if constexpr (WType == GGMLType::Q6_K) {
@@ -108,21 +108,21 @@ inline void decode_sub32(const uint8_t * row_ptr, int32_t kb32, sycl::half (&w)[
             const uint32_t q = *reinterpret_cast<const uint32_t *>(blk + 8 + ib * 16 + i * 4);
             #pragma unroll
             for (int b = 0; b < 4; ++b) {
-                w[i * 4 + b]      = static_cast<sycl::half>(dl * static_cast<float>(KV[(q >> (8 * b)) & 0x0Fu]));
-                w[16 + i * 4 + b] = static_cast<sycl::half>(dl * static_cast<float>(KV[(q >> (8 * b + 4)) & 0x0Fu]));
+                w[i * 4 + b]      = static_cast<OutT>(dl * static_cast<float>(KV[(q >> (8 * b)) & 0x0Fu]));
+                w[16 + i * 4 + b] = static_cast<OutT>(dl * static_cast<float>(KV[(q >> (8 * b + 4)) & 0x0Fu]));
             }
         }
     } else if constexpr (WType == GGMLType::BF16) {
         const uint16_t * bw = reinterpret_cast<const uint16_t *>(row_ptr) + static_cast<size_t>(kb32) * 32;
         #pragma unroll
         for (int i = 0; i < 32; ++i) {
-            w[i] = static_cast<sycl::half>(sycl::bit_cast<float>(static_cast<uint32_t>(bw[i]) << 16));
+            w[i] = static_cast<OutT>(sycl::bit_cast<float>(static_cast<uint32_t>(bw[i]) << 16));
         }
     } else if constexpr (WType == GGMLType::F32) {
         const float * fw = reinterpret_cast<const float *>(row_ptr) + static_cast<size_t>(kb32) * 32;
         #pragma unroll
         for (int i = 0; i < 32; ++i) {
-            w[i] = static_cast<sycl::half>(fw[i]);
+            w[i] = static_cast<OutT>(fw[i]);
         }
     }
 }

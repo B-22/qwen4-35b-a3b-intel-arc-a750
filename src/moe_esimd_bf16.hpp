@@ -58,6 +58,13 @@ inline void launch_moe_gather_bf16_esimd(
 }
 
 // Unpack nb experts' IQ4_XS gate+up [1024, 2048] directly into VNNI-2 BF16 [nb][1024/8][2048/16][8][8][2]
+inline uint16_t finite_bf16_bits(float f) {
+    // Decode directly from FP32 so finite weights > 65504 (which overflow FP16) are preserved in BF16;
+    // only genuinely non-finite values (e.g. raw NaN scale in GGUF) are zeroed.
+    const uint16_t b = sycl::bit_cast<uint16_t>(sycl_bf16(f));
+    return ((b & 0x7f80u) == 0x7f80u) ? uint16_t(0) : b;
+}
+
 inline void launch_moe_unpack_gu_iq4xs_to_vnni2(
         sycl::queue & q,
         uint8_t * const * exp_ptrs,
@@ -87,7 +94,7 @@ inline void launch_moe_unpack_gu_iq4xs_to_vnni2(
         const int32_t nblk = static_cast<int32_t>(grp / NB32);
         const int32_t row  = (nblk << 3) | nl;
         const uint8_t * base = exp_ptrs[bi];
-        sycl::half w[32];
+        float w[32];
         if (use_soa) {
             const uint8_t * mat = (row < D_FF_EXP) ? base : (base + EXP_GATE_BYTES);
             const int32_t r_loc = (row < D_FF_EXP) ? row : (row - D_FF_EXP);
@@ -105,11 +112,11 @@ inline void launch_moe_unpack_gu_iq4xs_to_vnni2(
         uint32_t * d1 = d0 + 64;
         #pragma unroll
         for (int kp = 0; kp < 8; ++kp) {
-            const uint16_t a0 = sycl::bit_cast<uint16_t>(sycl_bf16(static_cast<float>(w[kp * 2 + 0])));
-            const uint16_t a1 = sycl::bit_cast<uint16_t>(sycl_bf16(static_cast<float>(w[kp * 2 + 1])));
+            const uint16_t a0 = finite_bf16_bits(w[kp * 2 + 0]);
+            const uint16_t a1 = finite_bf16_bits(w[kp * 2 + 1]);
             d0[kp * 8] = static_cast<uint32_t>(a0) | (static_cast<uint32_t>(a1) << 16);
-            const uint16_t b0 = sycl::bit_cast<uint16_t>(sycl_bf16(static_cast<float>(w[16 + kp * 2 + 0])));
-            const uint16_t b1 = sycl::bit_cast<uint16_t>(sycl_bf16(static_cast<float>(w[16 + kp * 2 + 1])));
+            const uint16_t b0 = finite_bf16_bits(w[16 + kp * 2 + 0]);
+            const uint16_t b1 = finite_bf16_bits(w[16 + kp * 2 + 1]);
             d1[kp * 8] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
         }
     });
@@ -143,7 +150,7 @@ inline void launch_moe_unpack_down_q4k_to_vnni2(
         const int32_t kb32 = static_cast<int32_t>(grp % NB32);
         const int32_t nblk = static_cast<int32_t>(grp / NB32);
         const int32_t row  = (nblk << 3) | nl;
-        sycl::half w[32];
+        float w[32];
         if (use_soa) {
             moesoa::decode_q4k_soa_sub32(exp_ptrs[bi] + EXP_GATE_BYTES + EXP_UP_BYTES, row, kb32, w);
         } else {
@@ -157,11 +164,11 @@ inline void launch_moe_unpack_down_q4k_to_vnni2(
         uint32_t * d1 = d0 + 64;
         #pragma unroll
         for (int kp = 0; kp < 8; ++kp) {
-            const uint16_t a0 = sycl::bit_cast<uint16_t>(sycl_bf16(static_cast<float>(w[kp * 2 + 0])));
-            const uint16_t a1 = sycl::bit_cast<uint16_t>(sycl_bf16(static_cast<float>(w[kp * 2 + 1])));
+            const uint16_t a0 = finite_bf16_bits(w[kp * 2 + 0]);
+            const uint16_t a1 = finite_bf16_bits(w[kp * 2 + 1]);
             d0[kp * 8] = static_cast<uint32_t>(a0) | (static_cast<uint32_t>(a1) << 16);
-            const uint16_t b0 = sycl::bit_cast<uint16_t>(sycl_bf16(static_cast<float>(w[16 + kp * 2 + 0])));
-            const uint16_t b1 = sycl::bit_cast<uint16_t>(sycl_bf16(static_cast<float>(w[16 + kp * 2 + 1])));
+            const uint16_t b0 = finite_bf16_bits(w[16 + kp * 2 + 0]);
+            const uint16_t b1 = finite_bf16_bits(w[16 + kp * 2 + 1]);
             d1[kp * 8] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
         }
     });
