@@ -4907,7 +4907,8 @@ inline void launch_moe_router_top8_strata_t1(
         SlotPtrUpdates upd,
         DeviceHitPlan * hit_plan_out,
         uint8_t * ctrl_pkg_out,
-        const int32_t * forced_ids = nullptr) {
+        const int32_t * forced_ids = nullptr,
+        uint32_t * ready_flag_out = nullptr) {
     // forced_ids: routing replay for the numeric gate. [N_LAYERS * N_EXPERTS_USED] holds a
     // non-zero flag and [layer * N_EXPERTS_USED + k] the expert ids of a recorded run; the
     // weights are still this run's own softmax values, so only the expert choice is forced.
@@ -4935,7 +4936,7 @@ inline void launch_moe_router_top8_strata_t1(
                 }
             }
 
-            if (tid >= NT * SG_SIZE) return;
+            if (tid < NT * SG_SIZE) {
             const int row = tid / SG_SIZE;
             auto * pkg = ctrl_pkg_out ? ctrl_pkg_out + row * ctrl_bytes : nullptr;
             auto * plan = hit_plan_out + row;
@@ -5047,6 +5048,14 @@ inline void launch_moe_router_top8_strata_t1(
                 if (pkg) {
                     reinterpret_cast<int32_t *>(pkg + 64)[0] = hit_cnt;
                     reinterpret_cast<int32_t *>(pkg + 68)[0] = N_EXPERTS_USED - hit_cnt;
+                }
+            }
+            } // if (tid < NT * SG_SIZE)
+            if (ready_flag_out) {
+                sycl::group_barrier(item.get_group());
+                if (tid == 0) {
+                    sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+                    host_flag_store(ready_flag_out, 1u);
                 }
             }
         });

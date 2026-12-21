@@ -1668,13 +1668,22 @@ struct Qwen4GpuEngine::Impl {
                             d_hit_plan + t, d_moe_ctrl_pkg + static_cast<size_t>(t) * CTRL_BYTES,
                             t == 0 ? d_g_replay : d_v_replay);
                     }
+                    q_compute.memcpy(h_v_pkg[il], d_moe_ctrl_pkg, NT * CTRL_BYTES);
+                    gpu::launch_host_flag_set(q_compute, h_v_ready[il]);
                 } else {
-                    gpu::launch_moe_router_top8_strata_t1<NT>(
-                        q_compute, d_moe_logits, d_hc_mixed, d_slot_ptrs, il, gpu::SlotPtrUpdates{},
-                        d_hit_plan, d_moe_ctrl_pkg, nullptr);
+                    static const bool no_direct_pkg = (std::getenv("QWEN4_NO_DIRECT_PKG") != nullptr);
+                    if (!no_direct_pkg) {
+                        gpu::launch_moe_router_top8_strata_t1<NT>(
+                            q_compute, d_moe_logits, d_hc_mixed, d_slot_ptrs, il, gpu::SlotPtrUpdates{},
+                            d_hit_plan, h_v_pkg[il], nullptr, h_v_ready[il]);
+                    } else {
+                        gpu::launch_moe_router_top8_strata_t1<NT>(
+                            q_compute, d_moe_logits, d_hc_mixed, d_slot_ptrs, il, gpu::SlotPtrUpdates{},
+                            d_hit_plan, d_moe_ctrl_pkg, nullptr);
+                        q_compute.memcpy(h_v_pkg[il], d_moe_ctrl_pkg, NT * CTRL_BYTES);
+                        gpu::launch_host_flag_set(q_compute, h_v_ready[il]);
+                    }
                 }
-                q_compute.memcpy(h_v_pkg[il], d_moe_ctrl_pkg, NT * CTRL_BYTES);
-                gpu::launch_host_flag_set(q_compute, h_v_ready[il]);
                 if (!fast_disabled("moehit2")) {
                     // Both tokens in one launch: the same per-row arithmetic, but the work of
                     // the second token is resident while the first still runs.
