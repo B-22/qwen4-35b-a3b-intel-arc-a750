@@ -122,6 +122,75 @@ inline void launch_moe_unpack_gu_iq4xs_to_vnni2(
     });
 }
 
+// Unpack nb experts' IQ4_XS gate+up [2*D_FF_EXP, D_MODEL] into contiguous row-major BF16
+// [nb][2*D_FF_EXP][D_MODEL] for oneMKL BF16 XMX GEMM (preserves FP16-overflow finite values).
+inline void launch_moe_unpack_gu_iq4xs_to_bf16_linear(
+        sycl::queue & q,
+        uint8_t * const * exp_ptrs,
+        int32_t nb,
+        uint16_t * dst_bf16) {
+    if (nb <= 0) return;
+    constexpr int32_t NB32 = D_MODEL / 32;              // 64
+    constexpr int32_t ROWS = 2 * D_FF_EXP;              // 1024
+    constexpr size_t ROW_BYTES = (D_MODEL / 256) * 136; // 1088
+    constexpr size_t EXP_U16 = static_cast<size_t>(ROWS) * D_MODEL;
+    const size_t blks_per_exp = static_cast<size_t>(ROWS) * NB32;
+    const size_t total_blks = static_cast<size_t>(nb) * blks_per_exp;
+    constexpr size_t WG = 256;
+    const size_t global = ((total_blks + WG - 1) / WG) * WG;
+    const bool use_soa = !moesoa::moe_hit_soa_disabled();
+
+    // Order threads so consecutive lanes write consecutive uint4 (16B) chunks via SLM transpose
+    // (or direct 16B uint4 writes with sub32 decoded into 4 x uint4 = 64B per block).
+    // Even simpler: each work-group handles 4 rows x 64 kb32 (256 threads), packing into 16 KB SLM
+    // or writing 4x sycl::uint4 directly with minimal store instructions.
+    q.submit([&](sycl::handler & h) {
+        sycl::local_accessor<sycl::uint4, 1> slm(sycl::range<1>(4 * NB32 * 4), h); // 16 KB: 4 rows * 2048 bf16
+        h.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(nb) * (ROWS / 4) * WG, WG),
+            [=](sycl::nd_item<1> item) {
+                const int32_t g_all = static_cast<int32_t>(item.get_group(0));
+                const int32_t r_groups = ROWS / 4;
+                const int32_t bi = g_all / r_groups;
+                const int32_t rg = g_all % r_groups;
+                const int32_t tid = static_cast<int32_t>(item.get_local_id(0));
+                const int32_t r_loc_g = tid >> 6;     // 0..3
+                const int32_t kb32    = tid & 63;     // 0..63
+                const int32_t row     = rg * 4 + r_loc_g;
+                const uint8_t * base  = exp_ptrs[bi];
+                float w[32];
+                if (use_soa) {
+                    const uint8_t * mat = (row < D_FF_EXP) ? base : (base + EXP_GATE_BYTES);
+                    const int32_t r_m   = (row < D_FF_EXP) ? row : (row - D_FF_EXP);
+                    moesoa::decode_iq4xs_soa_sub32(mat, r_m, kb32, w);
+                } else {
+                    const uint8_t * row_ptr = (row < D_FF_EXP)
+                        ? (base + static_cast<size_t>(row) * ROW_BYTES)
+                        : (base + EXP_GATE_BYTES + static_cast<size_t>(row - D_FF_EXP) * ROW_BYTES);
+                    xmx_detail::decode_sub32<GGMLType::IQ4_XS>(row_ptr, kb32, w);
+                }
+                sycl::uint4 * sp = slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+                const int32_t s_row = r_loc_g * (NB32 * 4);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t p0 = static_cast<uint32_t>(finite_bf16_bits(w[i * 8 + 0])) | (static_cast<uint32_t>(finite_bf16_bits(w[i * 8 + 1])) << 16);
+                    uint32_t p1 = static_cast<uint32_t>(finite_bf16_bits(w[i * 8 + 2])) | (static_cast<uint32_t>(finite_bf16_bits(w[i * 8 + 3])) << 16);
+                    uint32_t p2 = static_cast<uint32_t>(finite_bf16_bits(w[i * 8 + 4])) | (static_cast<uint32_t>(finite_bf16_bits(w[i * 8 + 5])) << 16);
+                    uint32_t p3 = static_cast<uint32_t>(finite_bf16_bits(w[i * 8 + 6])) | (static_cast<uint32_t>(finite_bf16_bits(w[i * 8 + 7])) << 16);
+                    sp[s_row + kb32 * 4 + i] = sycl::uint4(p0, p1, p2, p3);
+                }
+                sycl::group_barrier(item.get_group());
+                sycl::uint4 * dst_u4 = reinterpret_cast<sycl::uint4 *>(
+                    dst_bf16 + static_cast<size_t>(bi) * EXP_U16 + static_cast<size_t>(rg * 4) * D_MODEL);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int idx = i * WG + tid;
+                    dst_u4[idx] = sp[idx];
+                }
+            });
+    });
+}
+
 // Unpack nb experts' Q4_K down [2048, 512] directly into VNNI-2 BF16 [nb][2048/8][512/16][8][8][2]
 inline void launch_moe_unpack_down_q4k_to_vnni2(
         sycl::queue & q,

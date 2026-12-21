@@ -8021,57 +8021,89 @@ struct Qwen4GpuEngine::Impl {
                     int32_t exp_off, nb;
                     int32_t pair_off, n_pairs;
                     int32_t tile_off, n_tiles;
+                    bool is_mkl;
+                    int32_t mkl_off, mkl_cnt;
                 };
+                struct MklMoeItem { int32_t bi, local_off, m; };
+                static const int32_t pf_moe_mkl_t = []() -> int32_t {
+                    if (std::getenv("QWEN4_NO_PF_MOE_MKL")) return 0x7fffffff;
+                    if (const char * v = std::getenv("QWEN4_PF_MOE_MKL_T")) {
+                        const int t = std::atoi(v);
+                        if (t > 0) return t;
+                    }
+                    return 256;
+                }();
+                const bool pf_mkl_gu = mkl_dense_on() && (pf_moe_mkl_t < 0x7fffffff);
+
                 std::vector<EsimdBatch> batches;
                 std::vector<uint8_t *> h_eptrs;
                 std::vector<int32_t> h_toks, h_slots;
                 std::vector<gpu::EsimdMoeTile> h_tiles;
-                batches.reserve(32);
+                std::vector<MklMoeItem> h_mkl_items;
+                batches.reserve(40);
                 h_eptrs.reserve(N_EXPERTS + 32);
                 h_toks.reserve(valid_pairs);
                 h_slots.reserve(valid_pairs);
                 h_tiles.reserve(valid_pairs / 64 + N_EXPERTS + 32);
+                h_mkl_items.reserve(N_EXPERTS + 32);
 
-                EsimdBatch cur{0, 0, 0, 0, 0, 0};
-                auto flush_batch = [&]() {
-                    if (cur.n_pairs > 0) {
-                        batches.push_back(cur);
-                        cur = {static_cast<int32_t>(h_eptrs.size()), 0,
-                               static_cast<int32_t>(h_toks.size()), 0,
-                               static_cast<int32_t>(h_tiles.size()), 0};
+                // Partition active experts into big (oneMKL BF16 XMX for GU) and small (ESIMD grouped)
+                // so MKL hits 47-58 TFLOPS on large M while ESIMD avoids MKL launch overhead on small M.
+                // Both reuse d_esimd_w/a/c (zero extra VRAM) and keep fused ESIMD DN+scatter!
+                for (int pass_mkl = (pf_mkl_gu ? 0 : 1); pass_mkl < 2; ++pass_mkl) {
+                    const bool want_mkl = (pass_mkl == 0);
+                    EsimdBatch cur{static_cast<int32_t>(h_eptrs.size()), 0,
+                                   static_cast<int32_t>(h_toks.size()), 0,
+                                   static_cast<int32_t>(h_tiles.size()), 0,
+                                   want_mkl,
+                                   static_cast<int32_t>(h_mkl_items.size()), 0};
+                    auto flush_batch = [&]() {
+                        if (cur.n_pairs > 0) {
+                            batches.push_back(cur);
+                            cur = {static_cast<int32_t>(h_eptrs.size()), 0,
+                                   static_cast<int32_t>(h_toks.size()), 0,
+                                   static_cast<int32_t>(h_tiles.size()), 0,
+                                   want_mkl,
+                                   static_cast<int32_t>(h_mkl_items.size()), 0};
+                        }
+                    };
+                    for (int32_t e = 0; e < N_EXPERTS; ++e) {
+                        const auto & b = ubuckets[e];
+                        if (b.empty()) continue;
+                        const int32_t m_tot = static_cast<int32_t>(b.size());
+                        const bool is_big = pf_mkl_gu && (m_tot >= pf_moe_mkl_t);
+                        if (is_big != want_mkl) continue;
+                        const int32_t slot_id = slot_of[il][e];
+                        uint8_t * eptr = (slot_id >= 0) ? slots[slot_id].ptr : layer_ptrs[cur_buf][e];
+                        if (!eptr) continue;
+                        int32_t pos = 0;
+                        while (pos < m_tot) {
+                            const int32_t take = std::min<int32_t>(ESIMD_MAX_PAIRS, m_tot - pos);
+                            if (cur.nb >= ESIMD_BEXP || cur.n_pairs + take > ESIMD_MAX_PAIRS) {
+                                flush_batch();
+                            }
+                            const int32_t bi = cur.nb++;
+                            h_eptrs.push_back(eptr);
+                            const int32_t local_off = cur.n_pairs;
+                            for (int32_t i = 0; i < take; ++i) {
+                                h_toks.push_back(b[pos + i].tok);
+                                h_slots.push_back(b[pos + i].slot);
+                            }
+                            for (int32_t to = 0; to < take; to += 64) {
+                                const int32_t tc = std::min<int32_t>(64, take - to);
+                                h_tiles.push_back({bi, local_off + to, tc});
+                                ++cur.n_tiles;
+                            }
+                            if (want_mkl) {
+                                h_mkl_items.push_back({bi, local_off, take});
+                                ++cur.mkl_cnt;
+                            }
+                            cur.n_pairs += take;
+                            pos += take;
+                        }
                     }
-                };
-
-                for (int32_t e = 0; e < N_EXPERTS; ++e) {
-                    const auto & b = ubuckets[e];
-                    if (b.empty()) continue;
-                    const int32_t slot_id = slot_of[il][e];
-                    uint8_t * eptr = (slot_id >= 0) ? slots[slot_id].ptr : layer_ptrs[cur_buf][e];
-                    if (!eptr) continue;
-                    const int32_t m_tot = static_cast<int32_t>(b.size());
-                    int32_t pos = 0;
-                    while (pos < m_tot) {
-                        const int32_t take = std::min<int32_t>(ESIMD_MAX_PAIRS, m_tot - pos);
-                        if (cur.nb >= ESIMD_BEXP || cur.n_pairs + take > ESIMD_MAX_PAIRS) {
-                            flush_batch();
-                        }
-                        const int32_t bi = cur.nb++;
-                        h_eptrs.push_back(eptr);
-                        const int32_t local_off = cur.n_pairs;
-                        for (int32_t i = 0; i < take; ++i) {
-                            h_toks.push_back(b[pos + i].tok);
-                            h_slots.push_back(b[pos + i].slot);
-                        }
-                        for (int32_t to = 0; to < take; to += 64) {
-                            const int32_t tc = std::min<int32_t>(64, take - to);
-                            h_tiles.push_back({bi, local_off + to, tc});
-                            ++cur.n_tiles;
-                        }
-                        cur.n_pairs += take;
-                        pos += take;
-                    }
+                    flush_batch();
                 }
-                flush_batch();
 
                 if (!h_toks.empty()) {
                     q_compute.memcpy(d_esimd_tok,   h_toks.data(),  h_toks.size()  * sizeof(int32_t));
@@ -8095,9 +8127,29 @@ struct Qwen4GpuEngine::Impl {
                         uint8_t * const * b_ptrs = d_esimd_ptrs + ba.exp_off;
 
                         ep_step(0, [&]{ gpu::launch_moe_gather_bf16_esimd(q_compute, d_hc_bf16_super, b_tok, d_esimd_a, ba.n_pairs); });
-                        ep_step(1, [&]{ gpu::launch_moe_unpack_gu_iq4xs_to_vnni2(q_compute, b_ptrs, ba.nb, d_esimd_w); });
-                        ep_step(2, [&]{ gpu::launch_esimd_bf16_grouped_gemm<2 * D_FF_EXP, D_MODEL>(
-                            q_compute, b_tiles, ba.n_tiles, d_esimd_a, d_esimd_w, d_esimd_c); });
+                        if (ba.is_mkl) {
+                            ep_step(1, [&]{ gpu::launch_moe_unpack_gu_iq4xs_to_bf16_linear(q_compute, b_ptrs, ba.nb, d_esimd_w); });
+                            ep_step(2, [&]{
+                                using mkl_bf16 = oneapi::mkl::bfloat16;
+                                constexpr int64_t N_GU = 2 * D_FF_EXP;
+                                constexpr int64_t K_GU = D_MODEL;
+                                for (int32_t ii = 0; ii < ba.mkl_cnt; ++ii) {
+                                    const auto & it = h_mkl_items[ba.mkl_off + ii];
+                                    oneapi::mkl::blas::column_major::gemm(
+                                        q_compute,
+                                        oneapi::mkl::transpose::trans,
+                                        oneapi::mkl::transpose::nontrans,
+                                        N_GU, static_cast<int64_t>(it.m), K_GU, 1.0f,
+                                        reinterpret_cast<const mkl_bf16 *>(d_esimd_w + static_cast<size_t>(it.bi) * N_GU * K_GU), K_GU,
+                                        reinterpret_cast<const mkl_bf16 *>(d_esimd_a + static_cast<size_t>(it.local_off) * K_GU), K_GU,
+                                        0.0f, d_esimd_c + static_cast<size_t>(it.local_off) * N_GU, N_GU);
+                                }
+                            });
+                        } else {
+                            ep_step(1, [&]{ gpu::launch_moe_unpack_gu_iq4xs_to_vnni2(q_compute, b_ptrs, ba.nb, d_esimd_w); });
+                            ep_step(2, [&]{ gpu::launch_esimd_bf16_grouped_gemm<2 * D_FF_EXP, D_MODEL>(
+                                q_compute, b_tiles, ba.n_tiles, d_esimd_a, d_esimd_w, d_esimd_c); });
+                        }
                         ep_step(3, [&]{ gpu::launch_moe_swiglu_gu_to_bf16_esimd(q_compute, d_esimd_c, d_esimd_a, ba.n_pairs); });
                         ep_step(4, [&]{ gpu::launch_moe_unpack_down_q4k_to_vnni2(q_compute, b_ptrs, ba.nb, d_esimd_w); });
                         ep_step(5, [&]{ gpu::launch_esimd_bf16_grouped_gemm<D_MODEL, D_FF_EXP, true>(
