@@ -8172,7 +8172,11 @@ struct Qwen4GpuEngine::Impl {
         }
         ++current_fwd_id;
         token_evictions = 0;
-        host_state.scratch.ensure(n_tokens, host_state.max_ctx);
+        // Qwen4State::init already sizes the two CPU index-selection arrays for max_ctx.
+        // Only the gathered PLE rows grow with a GPU batch (upstream e9aa331).
+        auto & ple_rows = host_state.scratch.ple_emb;
+        const size_t ple_elements = static_cast<size_t>(n_tokens) * PLE_EMB_DIM;
+        if (ple_rows.size() < ple_elements) ple_rows.resize(ple_elements);
         const int32_t trace_tok = n_tokens;
         trace.begin_step();
 

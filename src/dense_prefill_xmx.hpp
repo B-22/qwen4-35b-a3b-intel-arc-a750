@@ -394,8 +394,11 @@ inline void matmul_xmx_i8_impl(
                         const int32_t kb = k0 + sub;
                         if (tok < n_tokens && kb < nb32) {
                             const BlockQ8_1 * xb = x_q8 + static_cast<size_t>(tok) * nb32 + kb;
-                            const sycl::int4 v0 = *reinterpret_cast<const sycl::int4 *>(xb->qs);
-                            const sycl::int4 v1 = *reinterpret_cast<const sycl::int4 *>(xb->qs + 4);
+                            // BlockQ8_1 has a 40-byte stride. Every other qs starts
+                            // eight bytes off a 16-byte boundary, so use unaligned loads.
+                            sycl::int4 v0, v1;
+                            __builtin_memcpy(&v0, xb->qs, sizeof(v0));
+                            __builtin_memcpy(&v1, xb->qs + 4, sizeof(v1));
                             *reinterpret_cast<sycl::int4 *>(a_i32 + (sub * BM + a_t_lo) * 8)     = v0;
                             *reinterpret_cast<sycl::int4 *>(a_i32 + (sub * BM + a_t_lo) * 8 + 4) = v1;
                             xd_ptr[sub * BM + a_t_lo] = xb->d;

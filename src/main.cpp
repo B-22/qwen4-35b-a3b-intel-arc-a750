@@ -397,7 +397,7 @@ int main(int argc, char ** argv) {
                     (!dump_debug_dir.empty() && is_last_chunk) ? &dbg : nullptr,
                     mtp ? &prefill_capture : nullptr);
         if (mtp) {
-            if (prefill_capture.mtp_qsa_filled) mtp->set_position(mtp->position() + chunk);
+            if (prefill_capture.mtp_qsa_filled) mtp->set_position(prefill_capture.mtp_pos + chunk);
             else if (prefill_capture.mtp_res_filled) mtp->forward_prefill(mtp_res.data(), chunk);
             else mtp->forward(tokens.data() + off, mtp_residuals.data(), chunk);
             carry_residual(chunk);

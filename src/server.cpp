@@ -59,7 +59,8 @@ json error_body(const HttpError & error) {
     }}};
 }
 
-std::string serialize(const json & value) {
+template <typename Json>
+std::string serialize(const Json & value) {
     return value.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
@@ -171,10 +172,12 @@ ChatToolCall history_call(const json & call) {
         invalid("assistant tool_calls must contain functions", "messages");
     }
     const auto & function = call["function"];
-    ChatToolCall result{string_field(function, "name"), json::object()};
+    ChatToolCall result{string_field(function, "name"), nlohmann::ordered_json::object()};
     if (!valid_tool_name(result.name)) invalid("invalid function name in tool_calls", "messages");
     if (const auto * args = field(function, "arguments")) {
-        result.arguments = args->is_string() ? json::parse(args->get_ref<const std::string &>(), nullptr, false) : *args;
+        result.arguments = args->is_string()
+            ? nlohmann::ordered_json::parse(args->get_ref<const std::string &>(), nullptr, false)
+            : nlohmann::ordered_json(*args);
     }
     if (!result.arguments.is_object()) invalid("tool call arguments must be a JSON object", "messages");
     return result;
