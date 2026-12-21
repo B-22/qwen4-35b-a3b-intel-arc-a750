@@ -33,6 +33,19 @@ struct ServeOptions {
     bool mtp = false;
 };
 
+struct VisionSpan {
+    int32_t start = 0;
+    int32_t end = 0;       // exclusive token index
+    int32_t grid_t = 0;
+    int32_t grid_h = 0;
+    int32_t grid_w = 0;
+    bool is_video = false;
+    uint64_t hash1 = 0;    // FNV-1a 64-bit over embedding bytes + geometry
+    uint64_t hash2 = 0;    // Murmur-style 64-bit over embedding bytes + geometry
+
+    bool operator==(const VisionSpan & o) const = default;
+};
+
 struct ChatPrompt {
     std::vector<int32_t> tokens;
     // Sorted prefix lengths at which to retain a checkpoint, including the full prompt.
@@ -42,6 +55,7 @@ struct ChatPrompt {
     std::vector<const float *> emb_overrides; // size == tokens.size() when has_vision
     std::vector<int32_t> mrope_pos_thw;       // size == tokens.size() * 3 when has_vision
     int32_t mrope_delta = 0;
+    std::vector<VisionSpan> vision_spans;     // sorted, non-overlapping spans for prefix-cache validation
 };
 
 struct GenerateOptions {
@@ -175,6 +189,10 @@ private:
         Qwen4State state;
         std::optional<Qwen4MtpDraft> draft;
         std::vector<int32_t> history;
+        bool has_vision = false;
+        std::vector<VisionSpan> vision_spans;
+        std::vector<int32_t> mrope_pos_thw;
+        int32_t mrope_delta = 0;
         std::vector<Checkpoint> checkpoints;
         std::vector<float> prompt_logits;
         int32_t last_prompt_size = 0;
@@ -218,6 +236,7 @@ private:
 
     SessionSlot & slot() { return *slots_[active_slot_]; }
     const SessionSlot & slot() const { return *slots_[active_slot_]; }
+    static int32_t common_prefix_len(const SessionSlot & s, const ChatPrompt & prompt);
     void select_slot(const ChatPrompt & prompt, bool cache);
     void refresh_metrics_snapshot(const GenerateResult * finished = nullptr);
     void forward(const int32_t * tokens, int32_t count, float * logits, ForwardCapture & capture);

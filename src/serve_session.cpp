@@ -453,10 +453,72 @@ InferenceSpeed ServeSession::inference_speed() const {
     return speed;
 }
 
+int32_t ServeSession::common_prefix_len(const SessionSlot & s, const ChatPrompt & prompt) {
+    if (s.history.empty() || prompt.tokens.empty()) return 0;
+    const auto m = std::mismatch(s.history.begin(), s.history.end(),
+                                 prompt.tokens.begin(), prompt.tokens.end());
+    int32_t common = static_cast<int32_t>(m.first - s.history.begin());
+    if (!s.has_vision && !prompt.has_vision) return common;
+    if (s.has_vision && s.mrope_pos_thw.size() < s.history.size() * 3) return 0;
+    if (prompt.has_vision && prompt.mrope_pos_thw.size() < prompt.tokens.size() * 3) return 0;
+
+    // 1. Validate visual span boundaries, geometry, and 128-bit embedding hashes.
+    // Never reuse a prefix that cuts through the middle of an image/video block or
+    // disagrees on any preceding visual embedding.
+    const size_t n_s = s.vision_spans.size();
+    const size_t n_p = prompt.vision_spans.size();
+    for (size_t i = 0; i < std::max(n_s, n_p); ++i) {
+        const bool has_s = i < n_s && s.vision_spans[i].start < common;
+        const bool has_p = i < n_p && prompt.vision_spans[i].start < common;
+        if (!has_s && !has_p) break;
+        if (!has_s) { common = std::min(common, prompt.vision_spans[i].start); break; }
+        if (!has_p) { common = std::min(common, s.vision_spans[i].start); break; }
+        const auto & a = s.vision_spans[i];
+        const auto & b = prompt.vision_spans[i];
+        if (!(a == b)) {
+            common = std::min(common, std::min(a.start, b.start));
+            break;
+        }
+        if (a.end > common) {
+            common = a.start;
+            break;
+        }
+    }
+
+    // 2. Verify exact per-token 3D mRoPE (t, h, w) coordinates across [0, common).
+    // Pure-text side uses implicit 1D positions (i, i, i).
+    for (int32_t i = 0; i < common; ++i) {
+        const size_t base = static_cast<size_t>(i) * 3;
+        int32_t st = i, sh = i, sw = i;
+        if (s.has_vision) {
+            if (base + 2 >= s.mrope_pos_thw.size()) { common = i; break; }
+            st = s.mrope_pos_thw[base];
+            sh = s.mrope_pos_thw[base + 1];
+            sw = s.mrope_pos_thw[base + 2];
+        }
+        int32_t pt = i, ph = i, pw = i;
+        if (prompt.has_vision) {
+            if (base + 2 >= prompt.mrope_pos_thw.size()) { common = i; break; }
+            pt = prompt.mrope_pos_thw[base];
+            ph = prompt.mrope_pos_thw[base + 1];
+            pw = prompt.mrope_pos_thw[base + 2];
+        }
+        if (st != pt || sh != ph || sw != pw) {
+            common = i;
+            break;
+        }
+    }
+    return common;
+}
+
 void ServeSession::forget_cache() {
     auto & s = slot();
     s.checkpoints.clear();
     s.history.clear();
+    s.has_vision = false;
+    s.vision_spans.clear();
+    s.mrope_pos_thw.clear();
+    s.mrope_delta = 0;
     s.last_prompt_size = 0;
     s.swapped_prefix.reset();
     gpu_draft_prefix_ = 0;
@@ -473,9 +535,7 @@ void ServeSession::select_slot(const ChatPrompt & prompt, bool cache) {
         for (size_t i = 0; i < slots_.size(); ++i) {
             const auto & s = *slots_[i];
             if (s.history.empty()) continue;
-            const auto m = std::mismatch(s.history.begin(), s.history.end(),
-                                         prompt.tokens.begin(), prompt.tokens.end());
-            const int32_t common = static_cast<int32_t>(m.first - s.history.begin());
+            const int32_t common = common_prefix_len(s, prompt);
             // Count only tokens that can actually be reused from a checkpoint (or live state in non-MTP mode).
             int32_t reusable = (!s.draft && s.state.n_pos <= common) ? s.state.n_pos : 0;
             for (const auto & ckpt : s.checkpoints) {
@@ -565,6 +625,10 @@ void ServeSession::select_slot(const ChatPrompt & prompt, bool cache) {
             v.state.reset();
             if (v.draft) v.draft.emplace(model_.weights(), max_ctx_);
             v.history.clear();
+            v.has_vision = false;
+            v.vision_spans.clear();
+            v.mrope_pos_thw.clear();
+            v.mrope_delta = 0;
             v.checkpoints.clear();
             v.prompt_logits.clear();
             v.swapped_prefix.reset();
@@ -600,7 +664,7 @@ bool ServeSession::encode_vision(const VisionEncoder & enc,
 
 int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::function<bool()> & alive, RequestEngineTelemetry * tel) {
     const auto started = Clock::now();
-    const bool effective_cache = cache && !prompt.has_vision;
+    const bool effective_cache = cache;
     select_slot(prompt, effective_cache);
     auto & s = slot();
 #ifdef QWEN4_ENABLE_SYCL
@@ -616,8 +680,7 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
 #endif
 
     const int32_t size = static_cast<int32_t>(prompt.tokens.size());
-    const auto match = std::mismatch(s.history.begin(), s.history.end(), prompt.tokens.begin(), prompt.tokens.end());
-    const int32_t common = effective_cache ? static_cast<int32_t>(match.first - s.history.begin()) : 0;
+    const int32_t common = effective_cache ? common_prefix_len(s, prompt) : 0;
     const bool full_match = common == size && s.last_prompt_size == size;
     const Checkpoint * saved = nullptr;
     int32_t reused = 0;
@@ -758,8 +821,12 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
     if (effective_cache) {
         s.last_prompt_size = size;
         s.history = prompt.tokens;
+        s.has_vision = prompt.has_vision;
+        s.vision_spans = prompt.vision_spans;
+        s.mrope_pos_thw = prompt.mrope_pos_thw;
+        s.mrope_delta = prompt.mrope_delta;
         s.prompt_logits = logits_;
-    } else if (!prompt.has_vision) {
+    } else {
         forget_cache();
     }
     {
@@ -1027,7 +1094,16 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
             if (sampler.plain_greedy()) capture.topk = &first;
             if (!mtp_active) {
                 forward(&next, 1, logits_.data(), capture);
-                if (options.cache_prompt && !s.draft) s.history.push_back(next);
+                if (options.cache_prompt && !s.draft) {
+                    const int32_t tok_pos = static_cast<int32_t>(s.history.size());
+                    s.history.push_back(next);
+                    if (s.has_vision) {
+                        const int32_t mp = tok_pos + s.mrope_delta;
+                        s.mrope_pos_thw.push_back(mp);
+                        s.mrope_pos_thw.push_back(mp);
+                        s.mrope_pos_thw.push_back(mp);
+                    }
+                }
                 next = capture.topk_filled ? first.id[0] : sampler.sample(logits_);
                 continue;
             }

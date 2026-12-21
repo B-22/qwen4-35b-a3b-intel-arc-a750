@@ -393,7 +393,8 @@ bool message_has_media(const json & messages) {
         for (const auto & part : *c) {
             if (!part.is_object()) continue;
             const auto t = string_field(part, "type");
-            if (t == "image_url" || t == "image" || t == "video_url" || t == "video" || t == "video_frames") {
+            if (t == "image_url" || t == "image" || t == "input_image" ||
+                t == "video_url" || t == "video" || t == "input_video" || t == "video_frames") {
                 return true;
             }
         }
@@ -455,6 +456,39 @@ ChatPrompt make_prompt(const json & messages, const std::string & effort, const 
         const int32_t llm_w = pm.grid_w / 2;
         const int32_t frame_seqlen = llm_h * llm_w;
         const int32_t pad_id = pm.is_video ? VIDEO_PAD_ID : IMAGE_PAD_ID;
+        auto hash_slice = [&](const float * ptr, size_t n_floats, int32_t t_idx, uint64_t & out_h1, uint64_t & out_h2) {
+            uint64_t h1 = 14695981039346656037ull;
+            uint64_t h2 = 0x9e3779b97f4a7c15ull;
+            auto feed64 = [&](uint64_t v) {
+                h1 ^= v;
+                h1 *= 1099511628211ull;
+                h2 ^= v + 0x9e3779b97f4a7c15ull + (h2 << 6) + (h2 >> 2);
+                h2 *= 0xbf58476d1ce4e5b9ull;
+            };
+            feed64(static_cast<uint64_t>(pm.is_video ? 1 : 0));
+            feed64(static_cast<uint64_t>(pm.grid_t));
+            feed64(static_cast<uint64_t>(pm.grid_h));
+            feed64(static_cast<uint64_t>(pm.grid_w));
+            feed64(static_cast<uint64_t>(t_idx));
+            feed64(static_cast<uint64_t>(n_floats));
+            // Hash every byte of the actual float embedding vector (strict-aliasing & alignment safe).
+            const auto * raw = reinterpret_cast<const uint8_t *>(ptr);
+            const size_t n_bytes = n_floats * sizeof(float);
+            const size_t n_words = n_bytes / sizeof(uint64_t);
+            for (size_t wi = 0; wi < n_words; ++wi) {
+                uint64_t w = 0;
+                std::memcpy(&w, raw + wi * sizeof(uint64_t), sizeof(w));
+                feed64(w);
+            }
+            const size_t rem = n_bytes % sizeof(uint64_t);
+            if (rem) {
+                uint64_t tail = 0;
+                std::memcpy(&tail, raw + n_words * sizeof(uint64_t), rem);
+                feed64(tail);
+            }
+            out_h1 = h1;
+            out_h2 = h2;
+        };
         for (int32_t t = 0; t < pm.grid_t; ++t) {
             if (pm.is_video) {
                 char ts_buf[64];
@@ -463,6 +497,7 @@ ChatPrompt make_prompt(const json & messages, const std::string & effort, const 
                 add_text(ts_buf);
             }
             push_text_tok(VISION_START_ID);
+            const int32_t span_start = static_cast<int32_t>(prompt.tokens.size());
             const int32_t block_base = mrope_cur_pos;
             for (int32_t r = 0; r < llm_h; ++r) {
                 for (int32_t c = 0; c < llm_w; ++c) {
@@ -474,6 +509,21 @@ ChatPrompt make_prompt(const json & messages, const std::string & effort, const 
                     prompt.mrope_pos_thw.push_back(block_base + c);
                 }
             }
+            const int32_t span_end = static_cast<int32_t>(prompt.tokens.size());
+            VisionSpan span;
+            span.start = span_start;
+            span.end = span_end;
+            span.grid_t = pm.grid_t;
+            span.grid_h = pm.grid_h;
+            span.grid_w = pm.grid_w;
+            span.is_video = pm.is_video;
+            const size_t frame_floats = static_cast<size_t>(frame_seqlen) * D_MODEL;
+            const size_t frame_offset = static_cast<size_t>(t) * frame_floats;
+            if (frame_floats == 0 || frame_offset + frame_floats > emb_vec.size()) {
+                throw HttpError(500, "vision embedding buffer size mismatch", "vision_encode_error");
+            }
+            hash_slice(emb_vec.data() + frame_offset, frame_floats, t, span.hash1, span.hash2);
+            prompt.vision_spans.push_back(span);
             mrope_cur_pos = block_base + std::max(llm_h, llm_w);
             push_text_tok(VISION_END_ID);
         }
@@ -544,7 +594,7 @@ ChatPrompt make_prompt(const json & messages, const std::string & effort, const 
                     const auto ptype = string_field(part, "type");
                     if (ptype == "text" || ptype == "input_text") {
                         add_text(string_field(part, "text"));
-                    } else if (ptype == "image_url" || ptype == "image") {
+                    } else if (ptype == "image_url" || ptype == "image" || ptype == "input_image") {
                         std::string uri;
                         MediaConfig mcfg = base_cfg;
                         if (const auto * iu = field(part, "image_url")) {
@@ -590,7 +640,7 @@ ChatPrompt make_prompt(const json & messages, const std::string & effort, const 
                             mm_stats->vision_encode_ms += vstats.encode_ms;
                             mm_stats->embed_transfer_ms += vstats.h2d_ms + vstats.d2h_ms;
                         }
-                    } else if (ptype == "video_url" || ptype == "video" || ptype == "video_frames") {
+                    } else if (ptype == "video_url" || ptype == "video" || ptype == "input_video" || ptype == "video_frames") {
                         MediaConfig mcfg = base_cfg;
                         if (const auto * f = field(part, "fps"); f && f->is_number()) mcfg.video_fps = f->get<double>();
                         if (const auto * mf = field(part, "max_frames"); mf && mf->is_number()) mcfg.video_max_frames = mf->get<int32_t>();
@@ -716,11 +766,10 @@ struct ChatRequest {
     std::shared_ptr<std::vector<std::vector<float>>> mm_embeds;
 };
 
-ChatRequest parse_request(const std::string & body, const std::string & model_id, int32_t max_ctx,
-                          const Tokenizer & tok, const ChatMarkers & marker,
-                          ServeSession * session = nullptr) {
+ChatRequest parse_chat_data(const json & data, const std::string & model_id, int32_t max_ctx,
+                            const Tokenizer & tok, const ChatMarkers & marker,
+                            ServeSession * session = nullptr) {
     const auto t_parse0 = std::chrono::steady_clock::now();
-    const auto data = json::parse(body, nullptr, false);
     if (!data.is_object()) invalid("request body must be a JSON object");
     if (string_field(data, "model", model_id) != model_id) {
         throw HttpError(404, "requested model is unavailable", "model_not_found", "model");
@@ -853,6 +902,14 @@ ChatRequest parse_request(const std::string & body, const std::string & model_id
     req.generate.max_tokens = static_cast<int32_t>(std::min<uint64_t>(count, static_cast<uint64_t>(available)));
     req.output_budget_is_default = (limit == nullptr);
     return req;
+}
+
+ChatRequest parse_request(const std::string & body, const std::string & model_id, int32_t max_ctx,
+                          const Tokenizer & tok, const ChatMarkers & marker,
+                          ServeSession * session = nullptr) {
+    const auto data = json::parse(body, nullptr, false);
+    if (!data.is_object()) invalid("request body must be a JSON object");
+    return parse_chat_data(data, model_id, max_ctx, tok, marker, session);
 }
 
 // Keep an incomplete UTF-8 character buffered until the next token.
@@ -1652,6 +1709,700 @@ void stream_chat(std::shared_ptr<ServeSession> session, std::shared_ptr<const Ch
     });
 }
 
+
+// ============================================================================
+// OpenAI Responses API (/v1/responses, previous_response_id, and WebSocket)
+// ============================================================================
+
+struct ResponseRecord {
+    std::string id;
+    int64_t created_at = 0;
+    std::string model;
+    std::string instructions;
+    json tools = json::array();
+    json tool_choice = nullptr;
+    std::string reasoning_effort = "off";
+    bool parallel_tool_calls = true;
+    json messages = json::array();       // full Chat conversation history including this response
+    json response_json = json::object(); // canonical Response object returned by GET /v1/responses/<id>
+    size_t approx_bytes = 0;
+};
+
+class ResponseStore {
+public:
+    explicit ResponseStore(size_t max_entries = 256, size_t max_bytes = 128ull * 1024 * 1024)
+        : max_entries_(max_entries), max_bytes_(max_bytes) {
+        if (const char * env = std::getenv("QWEN4_RESPONSE_CACHE_MB")) {
+            char * endp = nullptr;
+            const long mb = std::strtol(env, &endp, 10);
+            if (endp != env && mb >= 0) max_bytes_ = static_cast<size_t>(mb) * 1024ull * 1024ull;
+        }
+    }
+
+    void put(ResponseRecord rec) {
+        if (max_entries_ == 0 || max_bytes_ == 0) return;
+        rec.approx_bytes = serialize(rec.messages).size() + serialize(rec.response_json).size() +
+                           serialize(rec.tools).size() + rec.instructions.size() + 256;
+        if (rec.approx_bytes > max_bytes_) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = index_.find(rec.id);
+        if (it != index_.end()) {
+            cur_bytes_ = cur_bytes_ > it->second->approx_bytes ? cur_bytes_ - it->second->approx_bytes : 0;
+            order_.erase(it->second);
+            index_.erase(it);
+        }
+        cur_bytes_ += rec.approx_bytes;
+        order_.push_front(std::move(rec));
+        index_[order_.front().id] = order_.begin();
+        while (order_.size() > max_entries_ || cur_bytes_ > max_bytes_) {
+            cur_bytes_ = cur_bytes_ > order_.back().approx_bytes ? cur_bytes_ - order_.back().approx_bytes : 0;
+            index_.erase(order_.back().id);
+            order_.pop_back();
+        }
+    }
+
+    std::optional<ResponseRecord> get(const std::string & id) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = index_.find(id);
+        if (it == index_.end()) return std::nullopt;
+        return *(it->second);
+    }
+
+    bool erase(const std::string & id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = index_.find(id);
+        if (it == index_.end()) return false;
+        cur_bytes_ = cur_bytes_ > it->second->approx_bytes ? cur_bytes_ - it->second->approx_bytes : 0;
+        order_.erase(it->second);
+        index_.erase(it);
+        return true;
+    }
+
+private:
+    size_t max_entries_;
+    size_t max_bytes_;
+    size_t cur_bytes_ = 0;
+    mutable std::mutex mu_;
+    std::list<ResponseRecord> order_;
+    std::unordered_map<std::string, std::list<ResponseRecord>::iterator> index_;
+};
+
+std::string map_responses_reasoning_effort(const std::string & e) {
+    if (e.empty() || e == "none" || e == "off") return "off";
+    if (e == "minimal" || e == "low") return "low";
+    if (e == "medium" || e == "high") return "high";
+    if (e == "xhigh" || e == "max") return "xhigh";
+    invalid("reasoning.effort must be none, minimal, low, medium, high or xhigh", "reasoning.effort");
+}
+
+json normalize_responses_tools(const json & tools_in) {
+    if (!tools_in.is_array()) invalid("tools must be an array", "tools");
+    json out = json::array();
+    for (const auto & tool : tools_in) {
+        if (!tool.is_object()) invalid("each tool must be an object", "tools");
+        const auto t = string_field(tool, "type");
+        if (t != "function") invalid("only function tools are supported", "tools");
+        if (tool.contains("function") && tool["function"].is_object()) {
+            out.push_back(tool);
+        } else {
+            json fn = {{"name", string_field(tool, "name")}};
+            if (const auto * d = field(tool, "description"); d && d->is_string()) fn["description"] = *d;
+            if (const auto * p = field(tool, "parameters"); p && p->is_object()) fn["parameters"] = *p;
+            else fn["parameters"] = {{"type", "object"}, {"properties", json::object()}};
+            if (const auto * st = field(tool, "strict"); st && st->is_boolean()) fn["strict"] = *st;
+            out.push_back({{"type", "function"}, {"function", std::move(fn)}});
+        }
+    }
+    return out;
+}
+
+json normalize_responses_tool_choice(const json & choice) {
+    if (choice.is_string()) return choice;
+    if (choice.is_object() && string_field(choice, "type") == "function") {
+        if (choice.contains("function") && choice["function"].is_object()) return choice;
+        const auto name = string_field(choice, "name");
+        if (!name.empty()) {
+            return {{"type", "function"}, {"function", {{"name", name}}}};
+        }
+    }
+    return choice;
+}
+
+json normalize_responses_content(const json & content, const std::string & role) {
+    if (content.is_string()) return content;
+    if (!content.is_array()) return json("");
+    json parts = json::array();
+    bool has_media = false;
+    std::string plain_text;
+    for (const auto & part : content) {
+        if (part.is_string()) {
+            const auto & t = part.get_ref<const std::string &>();
+            plain_text += t;
+            parts.push_back({{"type", "text"}, {"text", t}});
+            continue;
+        }
+        if (!part.is_object()) invalid("content parts must be objects", "input");
+        const auto pt = string_field(part, "type");
+        if (pt == "input_text" || pt == "output_text" || pt == "text") {
+            const auto t = string_field(part, "text");
+            plain_text += t;
+            parts.push_back({{"type", "text"}, {"text", t}});
+        } else if (pt == "input_image" || pt == "image_url" || pt == "image") {
+            has_media = true;
+            json img_part = {{"type", "image_url"}};
+            if (const auto * iu = field(part, "image_url")) {
+                if (iu->is_string()) img_part["image_url"] = {{"url", *iu}};
+                else if (iu->is_object()) img_part["image_url"] = *iu;
+            } else {
+                std::string u = string_field(part, "url");
+                if (u.empty()) u = string_field(part, "image");
+                if (u.empty()) u = string_field(part, "path");
+                if (u.empty()) invalid("input_image missing image_url", "input");
+                img_part["image_url"] = {{"url", u}};
+            }
+            if (const auto * mp = field(part, "max_pixels")) img_part["max_pixels"] = *mp;
+            parts.push_back(std::move(img_part));
+        } else if (pt == "input_video" || pt == "video_url" || pt == "video" || pt == "video_frames") {
+            has_media = true;
+            parts.push_back(part);
+        } else if (pt == "summary_text" || pt == "reasoning_text") {
+            const auto t = string_field(part, "text");
+            plain_text += t;
+            parts.push_back({{"type", "text"}, {"text", t}});
+        } else {
+            invalid("unsupported input content part type: " + pt, "input");
+        }
+    }
+    if (!has_media && role == "assistant") return json(plain_text);
+    return has_media ? parts : json(plain_text);
+}
+
+struct PreparedResponsesRequest {
+    json chat_json = json::object();
+    json base_messages = json::array(); // history + new input (without generated assistant turn)
+    std::string instructions;
+    json tools = json::array();
+    json tool_choice = nullptr;
+    std::string reasoning_effort = "off";
+    bool parallel_tool_calls = true;
+    std::string previous_response_id;
+    bool stream = false;
+    bool store = true;
+    json metadata = json::object();
+};
+
+PreparedResponsesRequest prepare_responses_request(const json & req_data,
+                                                   const std::string & model_id,
+                                                   const ResponseStore & store) {
+    if (!req_data.is_object()) invalid("request body must be a JSON object");
+    if (string_field(req_data, "model", model_id) != model_id) {
+        throw HttpError(404, "requested model is unavailable", "model_not_found", "model");
+    }
+
+    PreparedResponsesRequest out;
+    out.stream = bool_field(req_data, "stream", false);
+    out.store = bool_field(req_data, "store", true);
+    if (const auto * md = field(req_data, "metadata"); md && md->is_object()) out.metadata = *md;
+
+    json messages = json::array();
+    if (const auto * prev_ptr = field(req_data, "previous_response_id"); prev_ptr && !prev_ptr->is_null()) {
+        if (!prev_ptr->is_string()) invalid("previous_response_id must be a string", "previous_response_id");
+        out.previous_response_id = prev_ptr->get<std::string>();
+        if (!out.previous_response_id.empty()) {
+            const auto prev = store.get(out.previous_response_id);
+            if (!prev) {
+                throw HttpError(404, "previous_response_id not found", "response_not_found", "previous_response_id");
+            }
+            messages = prev->messages;
+            out.instructions = prev->instructions;
+            out.tools = prev->tools;
+            out.tool_choice = prev->tool_choice;
+            out.reasoning_effort = prev->reasoning_effort;
+            out.parallel_tool_calls = prev->parallel_tool_calls;
+        }
+    }
+
+    if (const auto * ins = field(req_data, "instructions")) {
+        if (ins->is_null()) {
+            // Inherit previous_response_id instructions when explicitly null.
+        } else if (ins->is_string()) {
+            out.instructions = ins->get<std::string>();
+            // Replace or prepend leading system message to keep cache prefix deterministic.
+            if (!messages.empty() && messages[0].is_object() && string_field(messages[0], "role") == "system") {
+                if (out.instructions.empty()) messages.erase(messages.begin());
+                else messages[0]["content"] = out.instructions;
+            } else if (!out.instructions.empty()) {
+                messages.insert(messages.begin(), json{{"role", "system"}, {"content", out.instructions}});
+            }
+        } else {
+            invalid("instructions must be a string", "instructions");
+        }
+    }
+
+    if (const auto * tools = field(req_data, "tools")) {
+        out.tools = normalize_responses_tools(*tools);
+    }
+    if (const auto * tc = field(req_data, "tool_choice")) {
+        out.tool_choice = tc->is_null() ? json(nullptr) : normalize_responses_tool_choice(*tc);
+    }
+    if (const auto * ptc = field(req_data, "parallel_tool_calls"); ptc && ptc->is_boolean()) {
+        out.parallel_tool_calls = ptc->get<bool>();
+    }
+    if (const auto * reas = field(req_data, "reasoning")) {
+        if (!reas->is_object()) invalid("reasoning must be an object", "reasoning");
+        if (const auto * eff = field(*reas, "effort"); eff && eff->is_string()) {
+            out.reasoning_effort = map_responses_reasoning_effort(eff->get<std::string>());
+        }
+    } else if (const auto * eff = field(req_data, "reasoning_effort"); eff && eff->is_string()) {
+        out.reasoning_effort = map_responses_reasoning_effort(eff->get<std::string>());
+    }
+
+    // Track pending assistant tool_calls so adjacent function_call items merge into one assistant message.
+    auto append_function_call = [&](const std::string & call_id, const std::string & name, const json & args_val) {
+        std::string args_str = args_val.is_string() ? args_val.get<std::string>() : serialize(args_val);
+        json tc = {
+            {"id", call_id},
+            {"type", "function"},
+            {"function", {{"name", name}, {"arguments", args_str}}}
+        };
+        if (!messages.empty() && messages.back().is_object() &&
+            string_field(messages.back(), "role") == "assistant") {
+            if (!messages.back().contains("tool_calls") || !messages.back()["tool_calls"].is_array()) {
+                messages.back()["tool_calls"] = json::array();
+            }
+            messages.back()["tool_calls"].push_back(std::move(tc));
+        } else {
+            messages.push_back({{"role", "assistant"}, {"content", nullptr}, {"tool_calls", json::array({std::move(tc)})}});
+        }
+    };
+
+    if (const auto * input = field(req_data, "input")) {
+        if (input->is_string()) {
+            messages.push_back({{"role", "user"}, {"content", *input}});
+        } else if (input->is_array()) {
+            for (const auto & item : *input) {
+                if (item.is_string()) {
+                    messages.push_back({{"role", "user"}, {"content", item}});
+                    continue;
+                }
+                if (!item.is_object()) invalid("input items must be strings or objects", "input");
+                const auto type = string_field(item, "type");
+                if (type == "function_call") {
+                    const auto cid = string_field(item, "call_id", string_field(item, "id"));
+                    const auto name = string_field(item, "name");
+                    if (cid.empty() || name.empty()) invalid("function_call requires call_id and name", "input");
+                    const auto * args = field(item, "arguments");
+                    append_function_call(cid, name, args ? *args : json("{}"));
+                } else if (type == "function_call_output") {
+                    const auto cid = string_field(item, "call_id");
+                    if (cid.empty()) invalid("function_call_output requires call_id", "input");
+                    std::string out_str;
+                    if (const auto * ov = field(item, "output")) {
+                        out_str = ov->is_string() ? ov->get<std::string>() : serialize(*ov);
+                    }
+                    messages.push_back({{"role", "tool"}, {"tool_call_id", cid}, {"content", out_str}});
+                } else if (type == "reasoning") {
+                    // Preserve reasoning text on the preceding/next assistant message if present.
+                    std::string rt;
+                    if (const auto * content = field(item, "content"); content && content->is_array()) {
+                        for (const auto & cp : *content) {
+                            if (cp.is_object()) rt += string_field(cp, "text");
+                        }
+                    } else if (const auto * sum = field(item, "summary"); sum && sum->is_array()) {
+                        for (const auto & cp : *sum) {
+                            if (cp.is_object()) rt += string_field(cp, "text");
+                        }
+                    }
+                    if (!rt.empty()) {
+                        messages.push_back({{"role", "assistant"}, {"reasoning_content", rt}, {"content", ""}});
+                    }
+                } else if (type == "message" || type.empty()) {
+                    const auto role = string_field(item, "role", "user");
+                    const auto * content = field(item, "content");
+                    if (!content) invalid("message item requires content", "input");
+                    messages.push_back({{"role", role}, {"content", normalize_responses_content(*content, role)}});
+                } else {
+                    invalid("unsupported input item type: " + type, "input");
+                }
+            }
+        } else if (!input->is_null()) {
+            invalid("input must be a string or an array", "input");
+        }
+    }
+
+    if (messages.empty()) invalid("input (or previous_response_id with history) is required", "input");
+    out.base_messages = messages;
+
+    json chat = {
+        {"model", model_id},
+        {"messages", messages},
+        {"reasoning_effort", out.reasoning_effort},
+        {"parallel_tool_calls", out.parallel_tool_calls},
+        {"stream", false}
+    };
+    if (!out.tools.empty()) chat["tools"] = out.tools;
+    if (!out.tool_choice.is_null()) chat["tool_choice"] = out.tool_choice;
+
+    if (const auto * v = field(req_data, "max_output_tokens"); v && !v->is_null()) chat["max_tokens"] = *v;
+    else if (const auto * v2 = field(req_data, "max_tokens"); v2 && !v2->is_null()) chat["max_tokens"] = *v2;
+
+    for (const char * k : {"temperature", "top_p", "frequency_penalty", "presence_penalty", "seed", "stop",
+                           "cache_prompt", "mm_fps", "video_fps", "mm_max_frames", "max_frames",
+                           "mm_max_pixels", "mm_total_pixels", "mm_max_vision_tokens"}) {
+        if (const auto * v = field(req_data, k); v && !v->is_null()) chat[k] = *v;
+    }
+    out.chat_json = std::move(chat);
+    return out;
+}
+
+json responses_usage_json(const GenerateResult & result) {
+    return {
+        {"input_tokens", result.prompt_tokens},
+        {"input_tokens_details", {{"cached_tokens", result.cached_tokens}}},
+        {"output_tokens", result.completion_tokens},
+        {"output_tokens_details", {{"reasoning_tokens", 0}}},
+        {"total_tokens", result.prompt_tokens + result.completion_tokens}
+    };
+}
+
+json build_response_object(const std::string & id,
+                           int64_t created_at,
+                           const std::string & model_id,
+                           const PreparedResponsesRequest & prep,
+                           const std::string & status,
+                           const json & output_items,
+                           const json & usage_obj,
+                           const json & incomplete_details = nullptr) {
+    json obj = {
+        {"id", id},
+        {"object", "response"},
+        {"created_at", created_at},
+        {"status", status},
+        {"model", model_id},
+        {"previous_response_id", prep.previous_response_id.empty() ? json(nullptr) : json(prep.previous_response_id)},
+        {"instructions", prep.instructions.empty() ? json(nullptr) : json(prep.instructions)},
+        {"output", output_items},
+        {"parallel_tool_calls", prep.parallel_tool_calls},
+        {"tools", prep.tools},
+        {"tool_choice", prep.tool_choice.is_null() ? json("auto") : prep.tool_choice},
+        {"reasoning", {{"effort", prep.reasoning_effort == "off" ? "none" : prep.reasoning_effort}}},
+        {"usage", usage_obj},
+        {"metadata", prep.metadata},
+        {"store", prep.store},
+        {"incomplete_details", incomplete_details},
+        {"error", nullptr}
+    };
+    return obj;
+}
+
+json append_assistant_to_messages(json base_messages,
+                                  const std::string & content,
+                                  const std::string & reasoning,
+                                  const json & tool_calls) {
+    json msg = {{"role", "assistant"}};
+    if (!reasoning.empty()) msg["reasoning_content"] = reasoning;
+    if (!tool_calls.empty()) {
+        msg["content"] = content.empty() ? json(nullptr) : json(content);
+        msg["tool_calls"] = tool_calls;
+    } else {
+        msg["content"] = content;
+    }
+    base_messages.push_back(std::move(msg));
+    return base_messages;
+}
+
+struct ResponsesRunOutcome {
+    int http_status = 200;
+    json response_obj = json::object();
+    bool cancelled = false;
+};
+
+ResponsesRunOutcome execute_responses_request(
+        std::shared_ptr<ServeSession> session,
+        std::shared_ptr<const ChatMarkers> marker,
+        std::shared_ptr<std::shared_lock<std::shared_mutex>> session_lock,
+        ResponseStore & resp_store,
+        const std::string & model_id,
+        const std::string & cur_model_name,
+        const std::string & resp_id,
+        int64_t created_at,
+        double req_start_mono,
+        int32_t max_ctx,
+        PreparedResponsesRequest prep,
+        bool emit_events,
+        const std::function<bool(const json &)> & send_event_fn,
+        const std::function<bool()> & alive_fn) {
+    using Clock = std::chrono::steady_clock;
+    ResponsesRunOutcome outcome;
+    int64_t seq = 0;
+    auto emit = [&](json ev) -> bool {
+        if (!emit_events || !send_event_fn) return true;
+        ev["sequence_number"] = seq++;
+        return send_event_fn(ev);
+    };
+
+    ChatRequest chat = parse_chat_data(prep.chat_json, model_id, max_ctx, session->tokenizer(), *marker, session.get());
+    trace_update(resp_id, [&](RequestTrace & t) {
+        t.model_name = cur_model_name;
+        t.stream = prep.stream;
+        t.thinking = chat.thinking;
+        t.prompt_tokens = static_cast<int32_t>(chat.prompt.tokens.size());
+        t.has_vision = chat.prompt.has_vision;
+        t.vision_tokens = chat.mm_stats.vision_tokens;
+    });
+
+    const json base_resp = build_response_object(
+        resp_id, created_at, model_id, prep, "in_progress", json::array(), nullptr);
+    if (!emit({{"type", "response.created"}, {"response", base_resp}})) {
+        outcome.cancelled = true;
+        outcome.http_status = 499;
+        return outcome;
+    }
+    if (!emit({{"type", "response.in_progress"}, {"response", base_resp}})) {
+        outcome.cancelled = true;
+        outcome.http_status = 499;
+        return outcome;
+    }
+
+    const std::string rs_id = "rs_" + resp_id;
+    const std::string msg_id = "msg_" + resp_id;
+    bool rs_opened = false;
+    bool msg_opened = false;
+    int32_t next_output_index = 0;
+    int32_t rs_output_index = -1;
+    int32_t msg_output_index = -1;
+    std::string acc_reasoning;
+    std::string acc_content;
+    bool acc_reasoning_trunc = false;
+    bool acc_content_trunc = false;
+    json acc_tool_calls = json::array();
+    json final_output_items = json::array();
+    bool first_tok_seen = false;
+    std::optional<double> first_tok_s;
+
+    auto close_rs = [&]() -> bool {
+        if (!rs_opened) return true;
+        rs_opened = false;
+        json item = {
+            {"id", rs_id}, {"type", "reasoning"}, {"status", "completed"},
+            {"summary", json::array()},
+            {"content", json::array({{{"type", "reasoning_text"}, {"text", acc_reasoning}}})}
+        };
+        if (!emit({{"type", "response.reasoning_text.done"}, {"item_id", rs_id},
+                   {"output_index", rs_output_index}, {"content_index", 0}, {"text", acc_reasoning}})) return false;
+        if (!emit({{"type", "response.output_item.done"}, {"output_index", rs_output_index}, {"item", item}})) return false;
+        final_output_items.push_back(std::move(item));
+        return true;
+    };
+
+    auto close_msg = [&]() -> bool {
+        if (!msg_opened) return true;
+        msg_opened = false;
+        json part = {{"type", "output_text"}, {"text", acc_content}, {"annotations", json::array()}};
+        json item = {
+            {"id", msg_id}, {"type", "message"}, {"status", "completed"},
+            {"role", "assistant"}, {"content", json::array({part})}
+        };
+        if (!emit({{"type", "response.output_text.done"}, {"item_id", msg_id},
+                   {"output_index", msg_output_index}, {"content_index", 0}, {"text", acc_content}})) return false;
+        if (!emit({{"type", "response.content_part.done"}, {"item_id", msg_id},
+                   {"output_index", msg_output_index}, {"content_index", 0}, {"part", part}})) return false;
+        if (!emit({{"type", "response.output_item.done"}, {"output_index", msg_output_index}, {"item", item}})) return false;
+        final_output_items.push_back(std::move(item));
+        return true;
+    };
+
+    ChatOutput output(
+        session->tokenizer(), *marker, chat, resp_id,
+        [&](const std::string & text, bool thinking) -> bool {
+            if (text.empty()) return true;
+            if (!first_tok_seen) {
+                first_tok_seen = true;
+                first_tok_s = std::max(0.0, mono_now_s() - req_start_mono);
+                trace_update(resp_id, [&](RequestTrace & t) { t.first_token_s = first_tok_s; });
+            }
+            if (thinking) {
+                if (!rs_opened) {
+                    rs_opened = true;
+                    rs_output_index = next_output_index++;
+                    json item = {{"id", rs_id}, {"type", "reasoning"}, {"status", "in_progress"},
+                                 {"summary", json::array()}, {"content", json::array()}};
+                    if (!emit({{"type", "response.output_item.added"},
+                               {"output_index", rs_output_index}, {"item", item}})) return false;
+                }
+                append_capped(acc_reasoning, acc_reasoning_trunc, text);
+                return emit({{"type", "response.reasoning_text.delta"}, {"item_id", rs_id},
+                             {"output_index", rs_output_index}, {"content_index", 0}, {"delta", text}});
+            } else {
+                if (!close_rs()) return false;
+                if (!msg_opened) {
+                    msg_opened = true;
+                    msg_output_index = next_output_index++;
+                    json item = {{"id", msg_id}, {"type", "message"}, {"status", "in_progress"},
+                                 {"role", "assistant"}, {"content", json::array()}};
+                    if (!emit({{"type", "response.output_item.added"},
+                               {"output_index", msg_output_index}, {"item", item}})) return false;
+                    json part = {{"type", "output_text"}, {"text", ""}, {"annotations", json::array()}};
+                    if (!emit({{"type", "response.content_part.added"}, {"item_id", msg_id},
+                               {"output_index", msg_output_index}, {"content_index", 0}, {"part", part}})) return false;
+                }
+                append_capped(acc_content, acc_content_trunc, text);
+                return emit({{"type", "response.output_text.delta"}, {"item_id", msg_id},
+                             {"output_index", msg_output_index}, {"content_index", 0}, {"delta", text}});
+            }
+        },
+        [&](json call, size_t index) -> bool {
+            if (!first_tok_seen) {
+                first_tok_seen = true;
+                first_tok_s = std::max(0.0, mono_now_s() - req_start_mono);
+                trace_update(resp_id, [&](RequestTrace & t) { t.first_token_s = first_tok_s; });
+            }
+            if (!close_rs() || !close_msg()) return false;
+            call["index"] = index;
+            if (acc_tool_calls.size() < 64) acc_tool_calls.push_back(call);
+            const std::string cid = string_field(call, "id", "call_" + resp_id + "_" + std::to_string(index));
+            const auto & fn = call["function"];
+            const std::string name = string_field(fn, "name");
+            const std::string args = string_field(fn, "arguments", "{}");
+            const int32_t out_idx = next_output_index++;
+            const std::string fc_item_id = "fc_" + cid;
+            json start_item = {
+                {"id", fc_item_id}, {"type", "function_call"}, {"status", "in_progress"},
+                {"call_id", cid}, {"name", name}, {"arguments", ""}
+            };
+            if (!emit({{"type", "response.output_item.added"}, {"output_index", out_idx}, {"item", start_item}})) return false;
+            if (!emit({{"type", "response.function_call_arguments.delta"}, {"item_id", fc_item_id},
+                       {"output_index", out_idx}, {"delta", args}})) return false;
+            if (!emit({{"type", "response.function_call_arguments.done"}, {"item_id", fc_item_id},
+                       {"output_index", out_idx}, {"arguments", args}})) return false;
+            json done_item = {
+                {"id", fc_item_id}, {"type", "function_call"}, {"status", "completed"},
+                {"call_id", cid}, {"name", name}, {"arguments", args}
+            };
+            if (!emit({{"type", "response.output_item.done"}, {"output_index", out_idx}, {"item", done_item}})) return false;
+            final_output_items.push_back(std::move(done_item));
+            return true;
+        });
+
+    const auto gen_start = Clock::now();
+    const double queue_s = std::max(0.0, mono_now_s() - req_start_mono);
+    if (g_resources_ptr) g_resources_ptr->begin_request_trace(req_start_mono);
+    trace_update(resp_id, [&](RequestTrace & t) {
+        t.state = "generating";
+        t.queue_s = queue_s;
+    });
+
+    const auto result = session->generate(
+        chat.prompt, chat.generate,
+        [&](int32_t tok_id) {
+            if (!first_tok_seen) {
+                first_tok_seen = true;
+                first_tok_s = std::max(0.0, mono_now_s() - req_start_mono);
+                trace_update(resp_id, [&](RequestTrace & t) { t.first_token_s = first_tok_s; });
+            }
+            return output.token(tok_id);
+        },
+        [&] {
+            return output.connected && (!alive_fn || alive_fn());
+        });
+
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - gen_start).count();
+    const auto speed = session->inference_speed();
+    const auto fin = result.finish == FinishReason::cancelled
+        ? std::string("cancelled")
+        : std::string(finish_reason(result, output));
+    log_usage(model_id, prep.stream, chat.thinking, result, fin, elapsed_ms, speed);
+
+    if (result.finish == FinishReason::cancelled || !output.connected) {
+        outcome.cancelled = true;
+        outcome.http_status = 499;
+        const auto & last = speed.averages.front();
+        trace_update(resp_id, [&](RequestTrace & t) {
+            t.state = "cancelled";
+            t.finish = "cancelled";
+            t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
+            t.elapsed_ms = elapsed_ms;
+            t.prefill_tps = last.prefill;
+            t.decode_tps = last.decode;
+            t.prompt_tokens = result.prompt_tokens;
+            t.cached_tokens = result.cached_tokens;
+            t.completion_tokens = result.completion_tokens;
+            const json ts = g_resources_ptr ? g_resources_ptr->finish_request_trace() : json::array();
+            const json hw = g_resources_ptr ? g_resources_ptr->snapshot() : json::object();
+            t.telemetry = build_request_telemetry(result, chat, queue_s, first_tok_s,
+                                                  t.wallclock_s.value_or(0.0), session.get(), hw, ts);
+        });
+        persist_trace_by_id(resp_id);
+        return outcome;
+    }
+
+    output.finish(result.finish);
+    close_rs();
+    close_msg();
+
+    // Also include empty message item if nothing was emitted and no tool calls were produced.
+    if (final_output_items.empty()) {
+        final_output_items.push_back({
+            {"id", msg_id}, {"type", "message"}, {"status", "completed"},
+            {"role", "assistant"},
+            {"content", json::array({{{"type", "output_text"}, {"text", ""}, {"annotations", json::array()}}})}
+        });
+    }
+
+    const bool is_incomplete = (result.finish == FinishReason::length);
+    const std::string status = is_incomplete ? "incomplete" : "completed";
+    const json incomplete_details = is_incomplete ? json{{"reason", "max_output_tokens"}} : json(nullptr);
+    const json resp_usage = responses_usage_json(result);
+    json final_resp = build_response_object(
+        resp_id, created_at, model_id, prep, status, final_output_items, resp_usage, incomplete_details);
+    final_resp["output_text"] = acc_content;
+    const std::string resp_str = serialize(final_resp);
+
+    if (prep.store) {
+        ResponseRecord rec;
+        rec.id = resp_id;
+        rec.created_at = created_at;
+        rec.model = model_id;
+        rec.instructions = prep.instructions;
+        rec.tools = prep.tools;
+        rec.tool_choice = prep.tool_choice;
+        rec.reasoning_effort = prep.reasoning_effort;
+        rec.parallel_tool_calls = prep.parallel_tool_calls;
+        rec.messages = append_assistant_to_messages(prep.base_messages, acc_content, acc_reasoning, acc_tool_calls);
+        rec.response_json = final_resp;
+        resp_store.put(std::move(rec));
+    }
+
+    const auto & last = speed.averages.front();
+    trace_update(resp_id, [&](RequestTrace & t) {
+        t.state = "completed";
+        t.finish = fin;
+        t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
+        t.first_token_s = first_tok_s;
+        t.elapsed_ms = elapsed_ms;
+        t.prefill_tps = last.prefill;
+        t.decode_tps = last.decode;
+        t.prompt_tokens = result.prompt_tokens;
+        t.cached_tokens = result.cached_tokens;
+        t.completion_tokens = result.completion_tokens;
+        t.output = acc_content;
+        t.output_truncated = acc_content_trunc;
+        t.reasoning = acc_reasoning;
+        t.reasoning_truncated = acc_reasoning_trunc;
+        set_capped(t.response, t.response_truncated, resp_str);
+        const json ts = g_resources_ptr ? g_resources_ptr->finish_request_trace() : json::array();
+        const json hw = g_resources_ptr ? g_resources_ptr->snapshot() : json::object();
+        t.telemetry = build_request_telemetry(result, chat, queue_s, first_tok_s,
+                                              t.wallclock_s.value_or(0.0), session.get(), hw, ts);
+    });
+    persist_trace_by_id(resp_id);
+
+    emit({{"type", is_incomplete ? "response.incomplete" : "response.completed"}, {"response", final_resp}});
+    outcome.response_obj = std::move(final_resp);
+    outcome.http_status = 200;
+    return outcome;
+}
+
 struct ServerOptions {
     ServeOptions inference;
     std::string host = "127.0.0.1";
@@ -2206,6 +2957,316 @@ int main(int argc, char ** argv) {
             if (req.matches[1] == opts.model_id) reply(res, model_info());
             else reply(res, error_body(HttpError(404, "requested model is unavailable", "model_not_found")), 404);
         });
+        ResponseStore response_store(256);
+
+        server.Get(R"(/v1/responses/([^/]+))", [&](const auto & req, auto & res) {
+            const std::string rid = req.matches[1];
+            const auto rec = response_store.get(rid);
+            if (!rec) {
+                reply(res, error_body(HttpError(404, "response not found", "response_not_found")), 404);
+                return;
+            }
+            reply(res, rec->response_json);
+        });
+
+        server.Delete(R"(/v1/responses/([^/]+))", [&](const auto & req, auto & res) {
+            const std::string rid = req.matches[1];
+            if (!response_store.erase(rid)) {
+                reply(res, error_body(HttpError(404, "response not found", "response_not_found")), 404);
+                return;
+            }
+            reply(res, {{"id", rid}, {"object", "response"}, {"deleted", true}});
+        });
+
+        server.Post("/v1/responses", [&](const auto & req, auto & res) {
+            const auto now = std::time(nullptr);
+            const double req_start_mono = mono_now_s();
+            const auto id = "resp-" + std::to_string(started) + "-" + std::to_string(++request_id);
+            RequestTrace initial_trace;
+            initial_trace.id = id;
+            initial_trace.path = req.path;
+            initial_trace.state = "queued";
+            initial_trace.started_at = now;
+            initial_trace.started_mono_s = req_start_mono;
+            set_capped(initial_trace.input, initial_trace.input_truncated, req.body);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex);
+                initial_trace.model_name = active_model_name;
+            }
+            trace_create(std::move(initial_trace));
+
+            try {
+                if (switching.load()) {
+                    throw HttpError(503, "model is currently switching or loading", "model_switching");
+                }
+                auto session_lock = std::make_shared<std::shared_lock<std::shared_mutex>>(session_rw_mutex);
+                std::shared_ptr<ServeSession> session;
+                std::shared_ptr<const ChatMarkers> marker;
+                std::string cur_model_name;
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex);
+                    session = active_session;
+                    marker = active_markers;
+                    cur_model_name = active_model_name;
+                }
+                if (switching.load() || !session || !marker) {
+                    throw HttpError(503, "model is currently unloaded or switching", "model_unavailable");
+                }
+                const auto req_json = json::parse(req.body, nullptr, false);
+                if (!req_json.is_object()) invalid("request body must be a JSON object");
+                auto prep = prepare_responses_request(req_json, opts.model_id, response_store);
+
+                if (prep.stream) {
+                    res.set_header("Cache-Control", "no-cache");
+                    res.set_header("X-Accel-Buffering", "no");
+                    res.set_chunked_content_provider("text/event-stream", [
+                            session = std::move(session), marker = std::move(marker),
+                            session_lock = std::move(session_lock), &response_store,
+                            model_id = opts.model_id, cur_model_name, id, now, req_start_mono,
+                            max_ctx = opts.inference.max_ctx, prep = std::move(prep)
+                        ](size_t, httplib::DataSink & sink) mutable {
+                        try {
+                            auto last_event = std::chrono::steady_clock::now();
+                            auto outcome = execute_responses_request(
+                                session, marker, session_lock, response_store,
+                                model_id, cur_model_name, id, static_cast<int64_t>(now),
+                                req_start_mono, max_ctx, std::move(prep), true,
+                                [&](const json & ev) {
+                                    last_event = std::chrono::steady_clock::now();
+                                    const std::string ev_type = string_field(ev, "type", "message");
+                                    const std::string frame = "event: " + ev_type + "\ndata: " + serialize(ev) + "\n\n";
+                                    return sink.write(frame.data(), frame.size());
+                                },
+                                [&]() {
+                                    if (!sink.is_writable()) return false;
+                                    if (std::chrono::steady_clock::now() - last_event >= std::chrono::seconds(15)) {
+                                        constexpr std::string_view keepalive = ": keep-alive\n\n";
+                                        last_event = std::chrono::steady_clock::now();
+                                        return sink.write(keepalive.data(), keepalive.size());
+                                    }
+                                    return true;
+                                });
+                            if (!outcome.cancelled) {
+                                send_event(sink, "[DONE]");
+                            }
+                        } catch (const HttpError & e) {
+                            if (g_resources_ptr) (void)g_resources_ptr->finish_request_trace();
+                            trace_update(id, [&](RequestTrace & t) {
+                                t.state = "error";
+                                t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
+                                t.error_message = e.what();
+                            });
+                            persist_trace_by_id(id);
+                            json ev = {{"type", "response.failed"}, {"error", error_body(e)["error"]}};
+                            const std::string frame = "event: response.failed\ndata: " + serialize(ev) + "\n\n";
+                            sink.write(frame.data(), frame.size());
+                        } catch (const std::exception & e) {
+                            std::fprintf(stderr, "Responses SSE failed: %s\n", e.what());
+                            if (g_resources_ptr) (void)g_resources_ptr->finish_request_trace();
+                            trace_update(id, [&](RequestTrace & t) {
+                                t.state = "error";
+                                t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
+                                t.error_message = e.what();
+                            });
+                            persist_trace_by_id(id);
+                            json ev = {{"type", "response.failed"}, {"error", {{"message", e.what()}, {"type", "server_error"}, {"code", "inference_error"}}}};
+                            const std::string frame = "event: response.failed\ndata: " + serialize(ev) + "\n\n";
+                            sink.write(frame.data(), frame.size());
+                        }
+                        sink.done();
+                        return true;
+                    });
+                    return;
+                }
+
+                auto outcome = execute_responses_request(
+                    std::move(session), std::move(marker), std::move(session_lock), response_store,
+                    opts.model_id, cur_model_name, id, static_cast<int64_t>(now),
+                    req_start_mono, opts.inference.max_ctx, std::move(prep), false,
+                    {}, []() { return true; });
+                if (outcome.cancelled) {
+                    res.status = 499;
+                    return;
+                }
+                res.set_content(serialize(outcome.response_obj), "application/json; charset=utf-8");
+            } catch (const HttpError & e) {
+                if (g_resources_ptr) (void)g_resources_ptr->finish_request_trace();
+                trace_update(id, [&](RequestTrace & t) {
+                    t.state = "error";
+                    t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
+                    t.error_message = e.what();
+                });
+                persist_trace_by_id(id);
+                reply(res, error_body(e), e.status);
+            } catch (const std::exception & e) {
+                std::fprintf(stderr, "Responses inference failed: %s\n", e.what());
+                if (g_resources_ptr) (void)g_resources_ptr->finish_request_trace();
+                trace_update(id, [&](RequestTrace & t) {
+                    t.state = "error";
+                    t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
+                    t.error_message = e.what();
+                });
+                persist_trace_by_id(id);
+                reply(res, error_body(HttpError(500, "inference failed", "inference_error")), 500);
+            }
+        });
+
+        server.WebSocket("/v1/responses", [&](const httplib::Request & req, httplib::ws::WebSocket & ws) {
+            std::mutex ws_send_mu;
+            auto ws_send = [&](const json & ev) -> bool {
+                std::lock_guard<std::mutex> lk(ws_send_mu);
+                if (!ws.is_open()) return false;
+                return ws.send(serialize(ev));
+            };
+            auto ws_error = [&](int status, const std::string & msg, const char * code) {
+                ws_send({{"type", "error"}, {"status", status},
+                         {"error", {{"message", msg}, {"type", status >= 500 ? "server_error" : "invalid_request_error"}, {"code", code}}}});
+            };
+
+            std::deque<std::string> pending_msgs;
+            std::mutex pending_mu;
+            ws.set_read_timeout(0, 100000); // 100ms timeout to allow clean cancellation and loop exit
+
+            while (ws.is_open()) {
+                std::string raw_msg;
+                bool has_pending = false;
+                {
+                    std::lock_guard<std::mutex> lk(pending_mu);
+                    if (!pending_msgs.empty()) {
+                        raw_msg = std::move(pending_msgs.front());
+                        pending_msgs.pop_front();
+                        has_pending = true;
+                    }
+                }
+                if (!has_pending) {
+                    const auto rr = ws.read(raw_msg);
+                    if (rr == httplib::ws::ReadResult::Fail) break;
+                    if (rr == httplib::ws::ReadResult::Timeout) continue;
+                    if (rr == httplib::ws::ReadResult::Binary) {
+                        ws_error(400, "binary frames are not supported on /v1/responses", "invalid_frame");
+                        continue;
+                    }
+                }
+
+                const auto frame = json::parse(raw_msg, nullptr, false);
+                if (!frame.is_object()) {
+                    ws_error(400, "WebSocket message must be a JSON object", "invalid_json");
+                    continue;
+                }
+                const std::string ev_type = string_field(frame, "type", "response.create");
+                if (ev_type == "response.cancel") {
+                    continue; // No active response right now
+                }
+                if (ev_type == "ping") {
+                    ws_send({{"type", "pong"}});
+                    continue;
+                }
+                if (ev_type != "response.create") {
+                    ws_error(400, "unsupported event type: " + ev_type, "unsupported_event");
+                    continue;
+                }
+
+                const auto now = std::time(nullptr);
+                const double req_start_mono = mono_now_s();
+                const auto id = "resp-" + std::to_string(started) + "-" + std::to_string(++request_id);
+                RequestTrace initial_trace;
+                initial_trace.id = id;
+                initial_trace.path = req.path + " (ws)";
+                initial_trace.state = "queued";
+                initial_trace.started_at = now;
+                initial_trace.started_mono_s = req_start_mono;
+                set_capped(initial_trace.input, initial_trace.input_truncated, raw_msg);
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex);
+                    initial_trace.model_name = active_model_name;
+                }
+                trace_create(std::move(initial_trace));
+
+                std::atomic<bool> cancel_flag{false};
+                std::atomic<bool> stop_reader{false};
+                std::thread reader_thread([&]() {
+                    while (!stop_reader.load() && ws.is_open()) {
+                        std::string next_msg;
+                        const auto rr = ws.read(next_msg);
+                        if (rr == httplib::ws::ReadResult::Fail) {
+                            cancel_flag.store(true);
+                            break;
+                        }
+                        if (rr == httplib::ws::ReadResult::Timeout) continue;
+                        if (rr == httplib::ws::ReadResult::Text) {
+                            const auto ctrl = json::parse(next_msg, nullptr, false);
+                            if (ctrl.is_object() && string_field(ctrl, "type") == "response.cancel") {
+                                cancel_flag.store(true);
+                            } else if (ctrl.is_object() && string_field(ctrl, "type") == "ping") {
+                                ws_send({{"type", "pong"}});
+                            } else {
+                                bool dropped = false;
+                                {
+                                    std::lock_guard<std::mutex> lk(pending_mu);
+                                    if (pending_msgs.size() < 8) pending_msgs.push_back(std::move(next_msg));
+                                    else dropped = true;
+                                }
+                                if (dropped) ws_error(429, "too many pending messages", "backpressure");
+                            }
+                        }
+                    }
+                });
+
+                try {
+                    if (switching.load()) {
+                        throw HttpError(503, "model is currently switching or loading", "model_switching");
+                    }
+                    auto session_lock = std::make_shared<std::shared_lock<std::shared_mutex>>(session_rw_mutex);
+                    std::shared_ptr<ServeSession> session;
+                    std::shared_ptr<const ChatMarkers> marker;
+                    std::string cur_model_name;
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex);
+                        session = active_session;
+                        marker = active_markers;
+                        cur_model_name = active_model_name;
+                    }
+                    if (switching.load() || !session || !marker) {
+                        throw HttpError(503, "model is currently unloaded or switching", "model_unavailable");
+                    }
+                    // Support both flat {"type":"response.create", "input":...} and nested {"response":{...}}
+                    const json & payload = (frame.contains("response") && frame["response"].is_object())
+                        ? frame["response"] : frame;
+                    auto prep = prepare_responses_request(payload, opts.model_id, response_store);
+                    prep.stream = true;
+                    auto outcome = execute_responses_request(
+                        std::move(session), std::move(marker), std::move(session_lock), response_store,
+                        opts.model_id, cur_model_name, id, static_cast<int64_t>(now),
+                        req_start_mono, opts.inference.max_ctx, std::move(prep), true,
+                        ws_send, [&]() { return !cancel_flag.load() && ws.is_open(); });
+                    if (outcome.cancelled && ws.is_open()) {
+                        ws_send({{"type", "response.cancelled"}, {"response_id", id}});
+                    }
+                } catch (const HttpError & e) {
+                    if (g_resources_ptr) (void)g_resources_ptr->finish_request_trace();
+                    trace_update(id, [&](RequestTrace & t) {
+                        t.state = "error";
+                        t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
+                        t.error_message = e.what();
+                    });
+                    persist_trace_by_id(id);
+                    ws_error(e.status, e.what(), e.code);
+                } catch (const std::exception & e) {
+                    std::fprintf(stderr, "Responses WS inference failed: %s\n", e.what());
+                    if (g_resources_ptr) (void)g_resources_ptr->finish_request_trace();
+                    trace_update(id, [&](RequestTrace & t) {
+                        t.state = "error";
+                        t.wallclock_s = std::max(0.0, mono_now_s() - req_start_mono);
+                        t.error_message = e.what();
+                    });
+                    persist_trace_by_id(id);
+                    ws_error(500, e.what(), "inference_error");
+                }
+                stop_reader.store(true);
+                if (reader_thread.joinable()) reader_thread.join();
+            }
+        });
+
         server.Post("/v1/chat/completions", [&](const auto & req, auto & res) {
             const auto now = std::time(nullptr);
             const double req_start_mono = mono_now_s();
