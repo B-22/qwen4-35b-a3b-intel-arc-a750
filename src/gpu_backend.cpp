@@ -14,6 +14,7 @@
 #include "gemv_t2.hpp"
 #include "q8_soa.hpp"
 #include "q45k_soa.hpp"
+#include "q6k_soa.hpp"
 #include "q5k_soa_fused.hpp"
 #include "qsa_dec_i8.hpp"
 #include "moe_hit_soa.hpp"
@@ -2758,6 +2759,7 @@ struct Qwen4GpuEngine::Impl {
     size_t d_output_alloc_bytes = 0;
     bool lm_head_q4 = false;
     bool q4k_soa_on = false;
+    bool q6k_soa_on = false;
     bool q5k_soa_on = false;
     bool q8_soa_on = false;
     bool hc_soa_on = false;
@@ -4362,6 +4364,28 @@ struct Qwen4GpuEngine::Impl {
                     batch_d_start = my_off + d_output_alloc_bytes;
                     d_output = d_dense + my_off;
                 }
+            } else if (w.output.type == GGMLType::Q6_K && !std::getenv("QWEN4_NO_Q6K_SOA")) {
+                q6k_soa_on = true;
+                const size_t soa_bytes = gpu::q6ksoa::total_bytes(D_MODEL, VOCAB_SIZE);
+                off = align_up(off, 64);
+                const size_t my_off = off;
+                d_output_bytes = soa_bytes;
+                d_output_alloc_bytes = soa_bytes;
+                off += soa_bytes;
+                if (do_upload) {
+                    flush_batch();
+                    std::vector<uint8_t> tmp_soa(soa_bytes, 0);
+                    gpu::q6ksoa::repack_q6k_aos_to_soa(w.output.data, D_MODEL, VOCAB_SIZE, tmp_soa.data());
+                    size_t done = 0;
+                    while (done < soa_bytes) {
+                        const size_t cnt = std::min(h_io_bytes, soa_bytes - done);
+                        std::memcpy(h_io_stage, tmp_soa.data() + done, cnt);
+                        q_compute.memcpy(d_dense + my_off + done, h_io_stage, cnt).wait_and_throw();
+                        done += cnt;
+                    }
+                    batch_d_start = my_off + soa_bytes;
+                    d_output = d_dense + my_off;
+                }
             } else {
                 d_output             = place(w.output);
                 d_output_bytes       = gpu::gpu_dense_tensor_bytes(w.output);
@@ -4655,7 +4679,9 @@ struct Qwen4GpuEngine::Impl {
         if (head_alias_on && !lm_head_q4) {
             // Keep a packed Q6_K copy of w.output in host RAM for fast ~18 ms reload after prefill.
             h_output_packed.resize(d_output_bytes);
-            if (w.output.type == GGMLType::Q6_K) {
+            if (q6k_soa_on) {
+                gpu::q6ksoa::repack_q6k_aos_to_soa(w.output.data, D_MODEL, VOCAB_SIZE, h_output_packed.data());
+            } else if (w.output.type == GGMLType::Q6_K) {
                 const size_t n_blks = (static_cast<size_t>(w.output.ne[0]) / 256) * w.output.ne[1] * w.output.ne[2];
                 gpu::pack_q6_k_padded(w.output.data, h_output_packed.data(), n_blks);
             } else {
@@ -5798,6 +5824,8 @@ struct Qwen4GpuEngine::Impl {
         if (lm_head_q4) {
             if (q4k_soa_on) gpu::q45ksoa::launch_q4k_soa_t1<D_MODEL, 256, 1>(q_compute, d_output, VOCAB_SIZE, x_q8, y);
             else            mm_t1<GGMLType::Q4_K>(d_output, D_MODEL, VOCAB_SIZE, x_q8, y);
+        } else if (q6k_soa_on) {
+            gpu::q6ksoa::launch_q6k_soa_gemv<D_MODEL, 1, 1, 256>(q_compute, d_output, VOCAB_SIZE, x_q8, y);
         } else {
             mm_t1<GGMLType::Q6_K>(d_output, D_MODEL, VOCAB_SIZE, x_q8, y);
         }
@@ -5806,6 +5834,8 @@ struct Qwen4GpuEngine::Impl {
         if (lm_head_q4) {
             if (q4k_soa_on) gpu::q45ksoa::launch_q4k_soa_t2<D_MODEL, 256, 1>(q_compute, d_output, VOCAB_SIZE, x_q8, y);
             else            mm_t2<GGMLType::Q4_K>(d_output, D_MODEL, VOCAB_SIZE, x_q8, y);
+        } else if (q6k_soa_on) {
+            gpu::q6ksoa::launch_q6k_soa_gemv<D_MODEL, 2, 1, 256>(q_compute, d_output, VOCAB_SIZE, x_q8, y);
         } else {
             mm_t2<GGMLType::Q6_K>(d_output, D_MODEL, VOCAB_SIZE, x_q8, y);
         }
@@ -8696,7 +8726,7 @@ struct Qwen4GpuEngine::Impl {
                 dump_gpu_f32_tensor(q_compute, h_io_stage, h_io_bytes, dbg, "result_norm",
                                     d_hc_mixed, D_MODEL, n_tokens, 1);
             }
-            if (lm_head_q4 && q4k_soa_on) {
+            if ((lm_head_q4 && q4k_soa_on) || (!lm_head_q4 && q6k_soa_on)) {
                 for (int32_t t = 0; t < n_tokens; ++t) {
                     mm_lm_head_t1(d_hc_mixed_q8 + static_cast<size_t>(t) * (D_MODEL / 32), d_logits + static_cast<size_t>(t) * VOCAB_SIZE);
                 }

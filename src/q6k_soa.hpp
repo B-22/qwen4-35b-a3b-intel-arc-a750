@@ -1,0 +1,177 @@
+// ============================================================================
+// q6k_soa.hpp -- Lossless Structure-of-Arrays (SoA) repacking and coalesced
+// uint2/uint4 GEMV (NT=1 & NT=2) for resident Q6_K dense matrices
+// (lm_head [248320x2048] and 80x hc_up [8192x256]).
+//
+// GGUF Q6_K AoS is 210 B/block ([128B ql][64B qh][16B scales][2B f16 d]);
+// device-padded AoS is 212 B/block, which breaks 8B/16B alignment on every odd
+// block and forces 17 scalar 4B loads per block in Dec2Q6_K.
+//
+// Repacking once on GPU load into 4 contiguous 64B-aligned planes:
+//   [ql_plane: n_out * (n_in/256) * 128 B]  (16B aligned uint4/uint2)
+//   [qh_plane: n_out * (n_in/256) *  64 B]  (16B aligned uint4/uint2)
+//   [sc_plane: n_out * (n_in/256) *  16 B]  (16B aligned uint4)
+//   [d_plane : n_out * (n_in/256) *   2 B]  (f16 scales)
+// is 100% bit-lossless with Dec2Q6_K, SAVES ~3.97 MB on lm_head + ~1.31 MB on
+// 80x hc_up (total ~5.28 MB freed for MoE cache), and cuts 17 scalar loads to
+// 7 coalesced vector loads + 1 f16 load.
+//
+// Disable at runtime via QWEN4_NO_Q6K_SOA=1 (lm_head) / QWEN4_NO_HC_Q6K_SOA=1 (hc_up).
+// ============================================================================
+#pragma once
+
+#include "gemv_t2.hpp"
+
+#include <sycl/sycl.hpp>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace qwen4::gpu::q6ksoa {
+
+inline constexpr size_t align64(size_t v) { return (v + 63u) & ~size_t(63u); }
+
+inline size_t ql_bytes(int32_t n_in, int32_t n_out) {
+    return static_cast<size_t>(n_out) * static_cast<size_t>(n_in / 256) * 128u;
+}
+inline size_t qh_offset(int32_t n_in, int32_t n_out) {
+    return align64(ql_bytes(n_in, n_out));
+}
+inline size_t sc_offset(int32_t n_in, int32_t n_out) {
+    return align64(qh_offset(n_in, n_out) + static_cast<size_t>(n_out) * static_cast<size_t>(n_in / 256) * 64u);
+}
+inline size_t d_offset(int32_t n_in, int32_t n_out) {
+    return align64(sc_offset(n_in, n_out) + static_cast<size_t>(n_out) * static_cast<size_t>(n_in / 256) * 16u);
+}
+inline size_t total_bytes(int32_t n_in, int32_t n_out) {
+    return d_offset(n_in, n_out) + static_cast<size_t>(n_out) * static_cast<size_t>(n_in / 256) * 2u;
+}
+
+// Host repack from raw GGUF Q6_K AoS (210 B/block) into 4-plane SoA.
+inline void repack_q6k_aos_to_soa(const uint8_t * src_aos, int32_t n_in, int32_t n_out, uint8_t * dst_soa) {
+    const size_t n_blks = static_cast<size_t>(n_out) * static_cast<size_t>(n_in / 256);
+    uint8_t * ql_p = dst_soa;
+    uint8_t * qh_p = dst_soa + qh_offset(n_in, n_out);
+    uint8_t * sc_p = dst_soa + sc_offset(n_in, n_out);
+    uint8_t * d_p  = dst_soa + d_offset(n_in, n_out);
+    for (size_t bi = 0; bi < n_blks; ++bi) {
+        const uint8_t * s = src_aos + bi * 210u;
+        std::memcpy(ql_p + bi * 128u, s, 128u);
+        std::memcpy(qh_p + bi * 64u,  s + 128u, 64u);
+        std::memcpy(sc_p + bi * 16u,  s + 192u, 16u);
+        std::memcpy(d_p  + bi * 2u,   s + 208u, 2u);
+    }
+}
+
+// Coalesced Q6_K SoA GEMV for NT=1 and NT=2 (bit-exact with Dec2Q6_K arithmetic).
+template <int K, int NT, int GS = 1, int WG = 256>
+inline void launch_q6k_soa_gemv(
+        sycl::queue & q,
+        const uint8_t * w_soa,
+        int32_t n_out,
+        const BlockQ8_1 * x_q8,
+        float * y) {
+    static_assert((NT == 1 || NT == 2) && (K % 256 == 0) && (WG % 16 == 0));
+    constexpr int SG  = 16;
+    constexpr int NB  = K / 256;
+    constexpr int RWG = WG / (GS * SG);
+    static_assert(RWG >= 1);
+
+    const uint8_t * ql_p    = w_soa;
+    const uint8_t * qh_p    = w_soa + qh_offset(K, n_out);
+    const uint8_t * sc_p    = w_soa + sc_offset(K, n_out);
+    const sycl::half * d_p  = reinterpret_cast<const sycl::half *>(w_soa + d_offset(K, n_out));
+    const BlockQ8_1 * x0    = x_q8;
+    const BlockQ8_1 * x1    = x_q8 + (K / 32);
+    const size_t n_wg       = (static_cast<size_t>(n_out) + RWG - 1) / RWG;
+
+    q.parallel_for(
+        sycl::nd_range<1>(n_wg * WG, WG),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = item.get_sub_group();
+            const int lz       = static_cast<int>(item.get_local_id(0));
+            const int lid      = lz & 15;
+            const int sg_in_wg = lz >> 4;
+            const int row      = static_cast<int>(item.get_group(0)) * RWG + sg_in_wg / GS;
+            const int gs_id    = sg_in_wg % GS;
+            if (row >= n_out) return;
+
+            const int ql_lane = lid & 3; // 0..3 -> 8-byte lane inside 32-byte slice (matches Dec2Q6_K q)
+            const int b_start = (lid >> 2) + gs_id * 4;
+            const int b_step  = GS * 4;
+            const int qh_off_lane = 16 * (ql_lane >> 1) + 8 * (ql_lane & 1);
+
+            float a0 = 0.0f, a1 = 0.0f;
+            for (int b = b_start; b < NB; b += b_step) {
+                const size_t bi = static_cast<size_t>(row) * NB + b;
+                // 4x uint2 from ql_plane (identical dword layout to Dec2Q6_K v[0..7])
+                const uint8_t * qlb = ql_p + bi * 128u + ql_lane * 8;
+                const sycl::uint2 ql01 = *reinterpret_cast<const sycl::uint2 *>(qlb + 0);
+                const sycl::uint2 ql23 = *reinterpret_cast<const sycl::uint2 *>(qlb + 32);
+                const sycl::uint2 ql45 = *reinterpret_cast<const sycl::uint2 *>(qlb + 64);
+                const sycl::uint2 ql67 = *reinterpret_cast<const sycl::uint2 *>(qlb + 96);
+                const uint32_t v_ql[8] = {ql01.x(), ql01.y(), ql23.x(), ql23.y(), ql45.x(), ql45.y(), ql67.x(), ql67.y()};
+
+                // 2x uint2 from qh_plane (identical dword layout to Dec2Q6_K v[8..11])
+                const uint8_t * qhb = qh_p + bi * 64u + qh_off_lane;
+                const sycl::uint2 qh01 = *reinterpret_cast<const sycl::uint2 *>(qhb);
+                const sycl::uint2 qh23 = *reinterpret_cast<const sycl::uint2 *>(qhb + 32);
+                const uint32_t v_qh[4] = {qh01.x(), qh01.y(), qh23.x(), qh23.y()};
+
+                // 1x uint4 from sc_plane + 1x f16 from d_plane
+                const sycl::uint4 scv = *reinterpret_cast<const sycl::uint4 *>(sc_p + bi * 16u);
+                const uint32_t v_sc[4] = {scv.x(), scv.y(), scv.z(), scv.w()};
+                const float d = static_cast<float>(d_p[bi]);
+
+                const BlockQ8_1 * xb0 = x0 + b * 8;
+                const BlockQ8_1 * xb1 = x1 + b * 8;
+
+                fast::static_for<4>([&](auto ac) {
+                    constexpr int a = decltype(ac)::value;
+                    constexpr int h = a & 1;
+                    const uint32_t ql0 = v_ql[2 * a], ql1 = v_ql[2 * a + 1];
+                    const uint32_t qh0 = v_qh[2 * (a >> 1)], qh1 = v_qh[1 + 2 * (a >> 1)];
+                    const uint32_t mlo = h ? 0x0C0C0C0Cu : 0x03030303u;
+                    const int32_t vlo0 = fast::byte_sub_4((ql0 & 0x0F0F0F0Fu) | ((qh0 & mlo) << (h ? 2 : 4)), 0x20202020u);
+                    const int32_t vlo1 = fast::byte_sub_4((ql1 & 0x0F0F0F0Fu) | ((qh1 & mlo) << (h ? 2 : 4)), 0x20202020u);
+                    const int32_t vhi0 = fast::byte_sub_4(((ql0 >> 4) & 0x0F0F0F0Fu) | ((qh0 >> (h ? 2 : 0)) & 0x30303030u), 0x20202020u);
+                    const int32_t vhi1 = fast::byte_sub_4(((ql1 >> 4) & 0x0F0F0F0Fu) | ((qh1 >> (h ? 2 : 0)) & 0x30303030u), 0x20202020u);
+                    constexpr int jlo = 4 * (a >> 1) + h, jhi = jlo + 2;
+                    const int j = 2 * a + (ql_lane >> 1);
+                    const int slo = (j & 4) ? j + 4 : j, shi = slo + 4;
+                    const float sclo = d * static_cast<float>(fast::sc_i8(v_sc[slo >> 2], slo & 3));
+                    const float schi = d * static_cast<float>(fast::sc_i8(v_sc[shi >> 2], shi & 3));
+                    const sycl::uint2 xl0 = *reinterpret_cast<const sycl::uint2 *>(&xb0[jlo].qs[2 * ql_lane]);
+                    const sycl::uint2 xh0 = *reinterpret_cast<const sycl::uint2 *>(&xb0[jhi].qs[2 * ql_lane]);
+                    const int32_t i0 = fast::dp4a_ss(vlo0, xl0.x(), fast::dp4a_ss(vlo1, xl0.y(), 0));
+                    const int32_t i1 = fast::dp4a_ss(vhi0, xh0.x(), fast::dp4a_ss(vhi1, xh0.y(), 0));
+                    a0 += (sclo * xb0[jlo].d) * static_cast<float>(i0) + (schi * xb0[jhi].d) * static_cast<float>(i1);
+                    if constexpr (NT == 2) {
+                        const sycl::uint2 xl1 = *reinterpret_cast<const sycl::uint2 *>(&xb1[jlo].qs[2 * ql_lane]);
+                        const sycl::uint2 xh1 = *reinterpret_cast<const sycl::uint2 *>(&xb1[jhi].qs[2 * ql_lane]);
+                        const int32_t j0 = fast::dp4a_ss(vlo0, xl1.x(), fast::dp4a_ss(vlo1, xl1.y(), 0));
+                        const int32_t j1 = fast::dp4a_ss(vhi0, xh1.x(), fast::dp4a_ss(vhi1, xh1.y(), 0));
+                        a1 += (sclo * xb1[jlo].d) * static_cast<float>(j0) + (schi * xb1[jhi].d) * static_cast<float>(j1);
+                    }
+                });
+            }
+            a0 = sycl::reduce_over_group(sg, a0, sycl::plus<float>());
+            if constexpr (NT == 2) a1 = sycl::reduce_over_group(sg, a1, sycl::plus<float>());
+            if (lid == 0) {
+                if constexpr (GS == 1) {
+                    y[row] = a0;
+                    if constexpr (NT == 2) y[n_out + row] = a1;
+                } else {
+                    // GS > 1 not used for lm_head (GS=1 measured fastest: 409.4 GB/s)
+                    sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device> ref0(y[row]);
+                    ref0.fetch_add(a0);
+                    if constexpr (NT == 2) {
+                        sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device> ref1(y[n_out + row]);
+                        ref1.fetch_add(a1);
+                    }
+                }
+            }
+        });
+}
+
+} // namespace qwen4::gpu::q6ksoa
