@@ -62,6 +62,10 @@ struct QsaKvSource {
     const uint16_t * cur_v0 = nullptr;
     const uint16_t * cur_k1 = nullptr;
     const uint16_t * cur_v1 = nullptr;
+    const uint16_t * cur_k2 = nullptr;
+    const uint16_t * cur_v2 = nullptr;
+    const uint16_t * cur_k3 = nullptr;
+    const uint16_t * cur_v3 = nullptr;
     // Optional VRAM copy of recently selected host-page blocks (launch_qsa_host_cache_fill):
     const uint16_t * cache_k = nullptr;
     const uint16_t * cache_v = nullptr;
@@ -174,6 +178,18 @@ struct QsaKvSource {
             const size_t off = static_cast<size_t>(kvh) * HEAD_DIM;
             kp = cur_k1 + off;
             vp = cur_v1 + off;
+            return;
+        }
+        if (cur_n >= 3 && cur_pos_dev && p == cur_pos_dev[2] && cur_k2) {
+            const size_t off = static_cast<size_t>(kvh) * HEAD_DIM;
+            kp = cur_k2 + off;
+            vp = cur_v2 + off;
+            return;
+        }
+        if (cur_n >= 4 && cur_pos_dev && p == cur_pos_dev[3] && cur_k3) {
+            const size_t off = static_cast<size_t>(kvh) * HEAD_DIM;
+            kp = cur_k3 + off;
+            vp = cur_v3 + off;
             return;
         }
         if (p < stage_rows) {

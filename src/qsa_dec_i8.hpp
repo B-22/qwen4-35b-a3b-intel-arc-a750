@@ -35,6 +35,8 @@ inline void resolve_qsa_kv_row(
         int32_t kvh,
         int32_t cp0,
         int32_t cp1,
+        int32_t cp2,
+        int32_t cp3,
         int32_t vr,
         const uint8_t *& kp_out,
         const uint8_t *& vp_out,
@@ -50,6 +52,20 @@ inline void resolve_qsa_kv_row(
         const size_t off = static_cast<size_t>(kvh) * HEAD_DIM;
         kp_out = reinterpret_cast<const uint8_t *>(kv.cur_k1 + off);
         vp_out = reinterpret_cast<const uint8_t *>(kv.cur_v1 + off);
+        is_fp16_out = 1u;
+        return;
+    }
+    if (p == cp2) {
+        const size_t off = static_cast<size_t>(kvh) * HEAD_DIM;
+        kp_out = reinterpret_cast<const uint8_t *>(kv.cur_k2 + off);
+        vp_out = reinterpret_cast<const uint8_t *>(kv.cur_v2 + off);
+        is_fp16_out = 1u;
+        return;
+    }
+    if (p == cp3) {
+        const size_t off = static_cast<size_t>(kvh) * HEAD_DIM;
+        kp_out = reinterpret_cast<const uint8_t *>(kv.cur_k3 + off);
+        vp_out = reinterpret_cast<const uint8_t *>(kv.cur_v3 + off);
         is_fp16_out = 1u;
         return;
     }
@@ -207,6 +223,8 @@ inline void launch_qsa_attn_sel_dec_i8_impl(
                 // Hoist device metadata reads once before the tile loop.
                 const int32_t cp0 = (kv.cur_n >= 1 && kv.cur_pos_dev) ? kv.cur_pos_dev[0] : -1;
                 const int32_t cp1 = (kv.cur_n >= 2 && kv.cur_pos_dev) ? kv.cur_pos_dev[1] : -1;
+                const int32_t cp2 = (kv.cur_n >= 3 && kv.cur_pos_dev && kv.cur_k2) ? kv.cur_pos_dev[2] : -1;
+                const int32_t cp3 = (kv.cur_n >= 4 && kv.cur_pos_dev && kv.cur_k3) ? kv.cur_pos_dev[3] : -1;
                 const int32_t vr  = kv.vram_rows_dev ? *kv.vram_rows_dev : kv.stage_rows;
 
                 // Resolve one tile's row pointers/types using only subgroup 0 (1 lane/row).
@@ -216,7 +234,7 @@ inline void launch_qsa_attn_sel_dec_i8_impl(
                         if (lid < cnt) {
                             const uint8_t * kp = nullptr;
                             const uint8_t * vp = nullptr;
-                            resolve_qsa_kv_row(kv, sp_tok[base_j + lid], kvh, cp0, cp1, vr, kp, vp, row_fp16);
+                            resolve_qsa_kv_row(kv, sp_tok[base_j + lid], kvh, cp0, cp1, cp2, cp3, vr, kp, vp, row_fp16);
                             kp_m[buf * KV_TILE + lid] = reinterpret_cast<uintptr_t>(kp);
                             vp_m[buf * KV_TILE + lid] = reinterpret_cast<uintptr_t>(vp);
                             fp_m[buf * KV_TILE + lid] = row_fp16;

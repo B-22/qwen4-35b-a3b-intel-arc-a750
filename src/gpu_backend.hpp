@@ -180,7 +180,19 @@ public:
         float * out_logits,
         const DebugDumpOpts * dbg = nullptr,
         ForwardCapture & capture = no_capture);
+    struct MtpWindow {
+        std::array<int32_t, 4> tokens{};
+        int32_t width = 2;
+        int32_t kept = 1;
+        int32_t next = -1;
+        float draft_ms = 0.0f;
+        float verify_ms = 0.0f;
+    };
+    bool adaptive_mtp() const;
+    MtpWindow mtp_verify_window(Qwen4State & host_state, const int32_t * pending, int32_t count,
+                                const float * residuals, int32_t remaining, const PleState * ple = nullptr);
     void reject_second_token(Qwen4State & host_state);
+    void reject_after(Qwen4State & host_state, int32_t kept);
     void mtp_logits(const float * mixed, float * out_logits);
     // Hands the draft layer's attention history built by the host draft over the prompt to the
     // GPU draft. K/V rows live in VRAM or pinned host pages. The pooled indexer keys and raw

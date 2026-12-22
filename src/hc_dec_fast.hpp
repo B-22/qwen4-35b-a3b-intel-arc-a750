@@ -339,6 +339,87 @@ inline void launch_hc_down_q8_soa_t2(
     });
 }
 
+// NT = 4 Q8_0 SoA + dp4a_ss hc_down (1x weight load for verify4)
+template <int WG = 256, int TPR = 8>
+inline void launch_hc_down_q8_soa_t4(
+        sycl::queue & q,
+        const uint8_t * w_down_soa,
+        int32_t down_rows,
+        bool has_inject,
+        const BlockQ8_1 * xn_q8_base,
+        float * lo_silu_base,
+        float * inject_out_base) {
+    constexpr int SG    = 16;
+    constexpr int K     = HC_DIM;                    // 8192
+    constexpr int NB    = K / 32;                    // 256
+    constexpr int RWG   = WG / (TPR * SG);
+    constexpr int STEPS = (K / 16) / (TPR * SG);     // 32 / TPR
+    static_assert((K / 16) % (TPR * SG) == 0 && WG % (TPR * SG) == 0 && RWG >= 1);
+
+    const size_t n_wg = (static_cast<size_t>(down_rows) + RWG - 1) / RWG;
+    const uint8_t * qs_plane   = w_down_soa;
+    const sycl::half * d_plane = reinterpret_cast<const sycl::half *>(w_down_soa + q8soa::soa_d_offset(K, down_rows));
+
+    q.submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> slm(sycl::range<1>(RWG * TPR * 4), h);
+        h.parallel_for(
+            sycl::nd_range<1>(n_wg * WG, WG),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
+                auto sg = item.get_sub_group();
+                const int lz       = static_cast<int>(item.get_local_id(0));
+                const int lid      = lz & 15;
+                const int sg_in_wg = lz >> 4;
+                const int local_r  = sg_in_wg / TPR;
+                const int tpr      = sg_in_wg % TPR;
+                const int row      = static_cast<int>(item.get_group(0)) * RWG + local_r;
+
+                float a[4] = {0.f, 0.f, 0.f, 0.f};
+                if (row < down_rows) {
+                    const sycl::uint4 * row_qs = reinterpret_cast<const sycl::uint4 *>(
+                        qs_plane + static_cast<size_t>(row) * K);
+                    const sycl::half * row_d = d_plane + static_cast<size_t>(row) * NB;
+                    static_for<STEPS>([&](auto sc_i) {
+                        constexpr int s = decltype(sc_i)::value;
+                        const int v_idx  = (tpr * STEPS + s) * SG + lid;
+                        const int blk    = v_idx >> 1;
+                        const int half_b = v_idx & 1;
+                        const sycl::uint4 qw = row_qs[v_idx];
+                        const float sc = static_cast<float>(row_d[blk]);
+#pragma unroll
+                        for (int t = 0; t < 4; ++t) {
+                            const BlockQ8_1 & xb = xn_q8_base[t * NB + blk];
+                            const sycl::int4 xv = *reinterpret_cast<const sycl::int4 *>(xb.qs + half_b * 4);
+                            int32_t d = dp4a_ss(static_cast<int32_t>(qw.x()), xv.x(), 0);
+                            d = dp4a_ss(static_cast<int32_t>(qw.y()), xv.y(), d);
+                            d = dp4a_ss(static_cast<int32_t>(qw.z()), xv.z(), d);
+                            d = dp4a_ss(static_cast<int32_t>(qw.w()), xv.w(), d);
+                            a[t] = sycl::fma(sc * xb.d, static_cast<float>(d), a[t]);
+                        }
+                    });
+#pragma unroll
+                    for (int t = 0; t < 4; ++t) a[t] = sycl::reduce_over_group(sg, a[t], sycl::plus<float>());
+                }
+                if (lid == 0) {
+#pragma unroll
+                    for (int t = 0; t < 4; ++t) slm[(local_r * TPR + tpr) * 4 + t] = a[t];
+                }
+                sycl::group_barrier(item.get_group());
+                if (tpr == 0 && lid == 0 && row < down_rows) {
+#pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        float sum = 0.0f;
+                        static_for<TPR>([&](auto tc) {
+                            sum += slm[(local_r * TPR + decltype(tc)::value) * 4 + t];
+                        });
+                        const float v = sum * (1.0f / static_cast<float>(HC_MULT));
+                        if (row < HC_LOW_RANK) lo_silu_base[t * HC_LOW_RANK + row] = silu_dev(v);
+                        else if (has_inject && inject_out_base) inject_out_base[t * HC_MULT + (row - HC_LOW_RANK)] = v;
+                    }
+                }
+            });
+    });
+}
+
 template <int WG = 256, int TPR = 8>
 inline void launch_hc_down_q8_soa_t1(
         sycl::queue & q,
@@ -540,6 +621,38 @@ inline void launch_ple_wait_copy_t2(
                     }
                     if (spins_out) host_flag_store(spins_out, i + 1);
                     if (tmo_out)   host_flag_store(tmo_out, (i == wait_bound) ? 1u : 0u);
+                }
+                sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+                sycl::group_barrier(item.get_group());
+                const auto * src = reinterpret_cast<const sycl::float4 *>(h_v_ple_pin);
+                auto * dst       = reinterpret_cast<sycl::float4 *>(d_ple_emb);
+                static_for<F4_PER_T>([&](auto kc) {
+                    constexpr int k = decltype(kc)::value;
+                    dst[k * WG + tid] = src[k * WG + tid];
+                });
+            });
+    });
+}
+
+inline void launch_ple_wait_copy_t4(
+        sycl::queue & q,
+        float * d_ple_emb,
+        const float * h_v_ple_pin,
+        const uint32_t * h_v_ple_flag,
+        uint32_t wait_bound) {
+    constexpr int WG = 256;
+    constexpr int TOTAL_F4 = (4 * PLE_EMB_DIM) / 4; // 2048 float4
+    constexpr int F4_PER_T = TOTAL_F4 / WG;         // 8
+    static_assert(TOTAL_F4 % WG == 0);
+    q.submit([&](sycl::handler & h) {
+        h.parallel_for(
+            sycl::nd_range<1>(WG, WG),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+                const int tid = static_cast<int>(item.get_local_id(0));
+                if (tid == 0 && h_v_ple_flag) {
+                    for (uint32_t i = 0; i < wait_bound; ++i) {
+                        if (host_flag_load(h_v_ple_flag) != 0u) break;
+                    }
                 }
                 sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
                 sycl::group_barrier(item.get_group());

@@ -200,6 +200,58 @@ inline void launch_q8_soa_t1_impl(sycl::queue & q, const uint8_t * w_soa, int32_
     });
 }
 
+template <int K, int WG = 256>
+inline void launch_q8_soa_t4_impl(sycl::queue & q, const uint8_t * w_soa, int32_t n_out,
+                                  const BlockQ8_1 * xq, float * y) {
+    static_assert(K % 256 == 0 && (WG % 16 == 0));
+    constexpr int SG = 16, NB = K / 32, NV = NB * 2, RWG = WG / SG;
+    const size_t d_off = soa_d_offset(K, n_out);
+    const sycl::half * d_p = reinterpret_cast<const sycl::half *>(w_soa + d_off);
+    const size_t n_wg = (static_cast<size_t>(n_out) + RWG - 1) / RWG;
+    q.parallel_for(sycl::nd_range<1>(n_wg * WG, WG),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = item.get_sub_group();
+            const int lid = static_cast<int>(sg.get_local_id()[0]);
+            const int row = static_cast<int>(item.get_group(0)) * RWG + static_cast<int>(item.get_local_id(0)) / SG;
+            if (row >= n_out) return;
+            const sycl::uint4 * row_qs = reinterpret_cast<const sycl::uint4 *>(w_soa + static_cast<size_t>(row) * K);
+            const sycl::half * row_d = d_p + static_cast<size_t>(row) * NB;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (int v = lid; v < NV; v += SG) {
+                const sycl::uint4 qw = row_qs[v];
+                const int blk = v >> 1, hb = v & 1;
+                const float sc = static_cast<float>(row_d[blk]);
+                auto dot_tok = [&](int tok, float & acc) {
+                    const BlockQ8_1 & xb = xq[tok * NB + blk];
+                    const sycl::int4 xv = *reinterpret_cast<const sycl::int4 *>(xb.qs + hb * 4);
+                    int32_t d = fast::dp4a_ss(static_cast<int32_t>(qw.x()), xv.x(), 0);
+                    d = fast::dp4a_ss(static_cast<int32_t>(qw.y()), xv.y(), d);
+                    d = fast::dp4a_ss(static_cast<int32_t>(qw.z()), xv.z(), d);
+                    d = fast::dp4a_ss(static_cast<int32_t>(qw.w()), xv.w(), d);
+                    acc = sycl::fma(sc * xb.d, static_cast<float>(d), acc);
+                };
+                dot_tok(0, a0); dot_tok(1, a1); dot_tok(2, a2); dot_tok(3, a3);
+            }
+            a0 = sycl::reduce_over_group(sg, a0, sycl::plus<float>());
+            a1 = sycl::reduce_over_group(sg, a1, sycl::plus<float>());
+            a2 = sycl::reduce_over_group(sg, a2, sycl::plus<float>());
+            a3 = sycl::reduce_over_group(sg, a3, sycl::plus<float>());
+            if (lid == 0) {
+                y[row] = a0;
+                y[static_cast<size_t>(n_out) + row] = a1;
+                y[2 * static_cast<size_t>(n_out) + row] = a2;
+                y[3 * static_cast<size_t>(n_out) + row] = a3;
+            }
+        });
+}
+
+inline void launch_q8_soa_t4(sycl::queue & q, const uint8_t * w_soa, int32_t n_in, int32_t n_out,
+                             const BlockQ8_1 * xq, float * y) {
+    if (n_in == 8192) launch_q8_soa_t4_impl<8192, 256>(q, w_soa, n_out, xq, y);
+    else if (n_in == 4096) launch_q8_soa_t4_impl<4096, 256>(q, w_soa, n_out, xq, y);
+    else launch_q8_soa_t4_impl<2048, 256>(q, w_soa, n_out, xq, y);
+}
+
 inline void launch_q8_soa_t2(sycl::queue & q, const uint8_t * w_soa, int32_t n_in, int32_t n_out,
                              const BlockQ8_1 * xq, float * y) {
     if (n_in == 8192) {

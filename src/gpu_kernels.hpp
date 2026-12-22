@@ -5721,6 +5721,46 @@ inline void launch_host_wait_add2_f32(
     });
 }
 
+inline void launch_host_wait_add4_f32(
+        sycl::queue & q,
+        float * dst,
+        const float * host_rows,
+        const uint32_t * host_flag,
+        uint32_t bound,
+        uint32_t * spins_out,
+        uint32_t * tmo_out,
+        int32_t n) {
+    q.submit([&](sycl::handler & h) {
+        sycl::local_accessor<uint32_t, 1> slm_flag(sycl::range<1>(1), h);
+        h.parallel_for(sycl::nd_range<1>(WG_SIZE, WG_SIZE), [=](sycl::nd_item<1> item) {
+            const int32_t tid = static_cast<int32_t>(item.get_local_id(0));
+            if (tid == 0) {
+                uint32_t i = 0;
+                uint32_t fv = 0u;
+                for (; i < bound; ++i) {
+                    fv = host_flag_load(host_flag);
+                    if (fv != 0u) break;
+                }
+                slm_flag[0] = fv;
+                host_flag_store(spins_out, i + 1);
+                host_flag_store(tmo_out, (i == bound) ? 1u : 0u);
+            }
+            sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+            sycl::group_barrier(item.get_group());
+            const uint32_t fv = slm_flag[0];
+            for (int32_t t = 0; t < 4; ++t) {
+                if (fv == 1u || (fv & (2u << t)) != 0u) {
+                    float * dt = dst + static_cast<size_t>(t) * n;
+                    const float * rt = host_rows + static_cast<size_t>(t) * n;
+                    for (int32_t idx = tid; idx < n; idx += WG_SIZE) {
+                        dt[idx] += sys_load_mapped_f32(rt + idx);
+                    }
+                }
+            }
+        });
+    });
+}
+
 // The same bounded wait, but it first raises `ready`: the host may only start its work once
 // the package before this kernel has landed, and this kernel is next in the queue.
 inline void launch_host_flag_wait_ready(

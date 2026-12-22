@@ -201,6 +201,77 @@ inline void launch_q4k_soa_t2(sycl::queue & q, const uint8_t * soa, int32_t N,
         });
 }
 
+// NT = 4 coalesced Q4_K SoA GEMV (1x weight load for verify4 lm_head).
+template <int K, int WG = 256>
+inline void launch_q4k_soa_t4(sycl::queue & q, const uint8_t * soa, int32_t N,
+                              const BlockQ8_1 * xq, float * y) {
+    static_assert(K % 256 == 0 && (K / 256) % 4 == 0 && WG % 16 == 0);
+    constexpr int SG = 16, NB = K / 256, XNB = K / 32;
+    constexpr int RWG = WG / SG;
+    const size_t n_wg = (static_cast<size_t>(N) + RWG - 1) / RWG;
+    const sycl::uint4 * qs_p = reinterpret_cast<const sycl::uint4 *>(soa);
+    const sycl::uint4 * mt_p = reinterpret_cast<const sycl::uint4 *>(soa + q4k_soa_meta_off(K, N));
+
+    q.parallel_for(sycl::nd_range<1>(n_wg * WG, WG),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = item.get_sub_group();
+            const int lid = static_cast<int>(sg.get_local_id()[0]);
+            const int r = static_cast<int>(item.get_group(0)) * RWG + static_cast<int>(item.get_local_id(0)) / SG;
+            const int bi0 = lid >> 2;
+            const int qi  = lid & 3;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            float mn0 = 0.0f, mn1 = 0.0f, mn2 = 0.0f, mn3 = 0.0f;
+            if (r < N) {
+                for (int b0 = 0; b0 < NB; b0 += 4) {
+                    const int b = b0 + bi0;
+                    const size_t rb = static_cast<size_t>(r) * NB + b;
+                    const sycl::uint4 mt = mt_p[rb];
+                    const float d = fast::load_f16(mt.x(), 0), dmin = fast::load_f16(mt.x(), 16);
+                    const uint32_t ms0 = mt.y(), ms1 = mt.z(), ms2 = mt.w();
+                    float lm0 = 0.0f, lm1 = 0.0f, lm2 = 0.0f, lm3 = 0.0f;
+                    fast::static_for<4>([&](auto gc) {
+                        constexpr int g = decltype(gc)::value;
+                        constexpr int jl = 2 * g, jh = jl + 1;
+                        int scl, mnl, sch, mnh;
+                        fast::k4_scale_min<jl>(ms0, ms1, ms2, scl, mnl);
+                        fast::k4_scale_min<jh>(ms0, ms1, ms2, sch, mnh);
+                        const float cl = d * static_cast<float>(scl);
+                        const float ch = d * static_cast<float>(sch);
+                        const sycl::uint4 qv = qs_p[rb * 8 + qi * 2 + (g >> 1)];
+                        const uint32_t w0 = (g & 1) ? qv.z() : qv.x();
+                        const uint32_t w1 = (g & 1) ? qv.w() : qv.y();
+                        const int32_t qlo0 = static_cast<int32_t>(w0 & 0x0F0F0F0Fu);
+                        const int32_t qhi0 = static_cast<int32_t>((w0 >> 4) & 0x0F0F0F0Fu);
+                        const int32_t qlo1 = static_cast<int32_t>(w1 & 0x0F0F0F0Fu);
+                        const int32_t qhi1 = static_cast<int32_t>((w1 >> 4) & 0x0F0F0F0Fu);
+                        auto acc_tok = [&](int tok, float & st, float & mnt) {
+                            const BlockQ8_1 * xt = xq + tok * XNB + b * 8;
+                            const int32_t il = fast::dp4a_ss(qlo1, xt[jl].qs[4 + qi], fast::dp4a_ss(qlo0, xt[jl].qs[qi], 0));
+                            const int32_t ih = fast::dp4a_ss(qhi1, xt[jh].qs[4 + qi], fast::dp4a_ss(qhi0, xt[jh].qs[qi], 0));
+                            st += (cl * xt[jl].d) * static_cast<float>(il) + (ch * xt[jh].d) * static_cast<float>(ih);
+                            if (qi == 0) mnt += static_cast<float>(mnl) * xt[jl].s + static_cast<float>(mnh) * xt[jh].s;
+                        };
+                        acc_tok(0, s0, lm0); acc_tok(1, s1, lm1); acc_tok(2, s2, lm2); acc_tok(3, s3, lm3);
+                    });
+                    if (qi == 0) {
+                        mn0 += dmin * lm0; mn1 += dmin * lm1; mn2 += dmin * lm2; mn3 += dmin * lm3;
+                    }
+                }
+            }
+            if (qi == 0) { s0 -= mn0; s1 -= mn1; s2 -= mn2; s3 -= mn3; }
+            const float a0 = sycl::reduce_over_group(sg, s0, sycl::plus<float>());
+            const float a1 = sycl::reduce_over_group(sg, s1, sycl::plus<float>());
+            const float a2 = sycl::reduce_over_group(sg, s2, sycl::plus<float>());
+            const float a3 = sycl::reduce_over_group(sg, s3, sycl::plus<float>());
+            if (lid == 0 && r < N) {
+                y[r] = a0;
+                y[static_cast<size_t>(N) + r] = a1;
+                y[2 * static_cast<size_t>(N) + r] = a2;
+                y[3 * static_cast<size_t>(N) + r] = a3;
+            }
+        });
+}
+
 // NT = 1 coalesced Q4_K SoA GEMV (for single-token decode / prefill / MTP logits).
 template <int K, int WG = 256, int GS = 1>
 inline void launch_q4k_soa_t1(sycl::queue & q, const uint8_t * soa, int32_t N,
@@ -344,6 +415,59 @@ inline void launch_q5k_soa_t2(sycl::queue & q, const uint8_t * soa, int32_t N,
                     y[r] = a0;
                     y[static_cast<size_t>(N) + r] = a1;
                 }
+            }
+        });
+}
+
+// NT = 4 coalesced Q5_K SoA GEMV (1x weight load for verify4).
+template <int K, int WG = 256>
+inline void launch_q5k_soa_t4(sycl::queue & q, const uint8_t * soa, int32_t N,
+                              const BlockQ8_1 * xq, float * y) {
+    static_assert(K % 256 == 0 && (K / 256) % 4 == 0 && WG % 16 == 0);
+    constexpr int SG = 16, NB = K / 256, XNB = K / 32;
+    constexpr int RWG = WG / SG;
+    const size_t n_wg = (static_cast<size_t>(N) + RWG - 1) / RWG;
+    const sycl::uint4 * qs_p = reinterpret_cast<const sycl::uint4 *>(soa);
+    const sycl::uint2 * qh_p = reinterpret_cast<const sycl::uint2 *>(soa + q5k_soa_qh_off(K, N));
+    const sycl::uint4 * mt_p = reinterpret_cast<const sycl::uint4 *>(soa + q5k_soa_meta_off(K, N));
+    const BlockQ8_1 * x0 = xq;
+    const BlockQ8_1 * x1 = xq + XNB;
+    const BlockQ8_1 * x2 = xq + 2 * XNB;
+    const BlockQ8_1 * x3 = xq + 3 * XNB;
+
+    q.parallel_for(sycl::nd_range<1>(n_wg * WG, WG),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = item.get_sub_group();
+            const int lid = static_cast<int>(sg.get_local_id()[0]);
+            const int r = static_cast<int>(item.get_group(0)) * RWG + static_cast<int>(item.get_local_id(0)) / SG;
+            const int bi0 = lid >> 2;
+            const int qi  = lid & 3;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            if (r < N) {
+                for (int b0 = 0; b0 < NB; b0 += 4) {
+                    const int b = b0 + bi0;
+                    const size_t rb = static_cast<size_t>(r) * NB + b;
+                    const sycl::uint4 q0 = qs_p[rb * 8 + qi * 2 + 0];
+                    const sycl::uint4 q1 = qs_p[rb * 8 + qi * 2 + 1];
+                    const sycl::uint2 h  = qh_p[rb * 4 + qi];
+                    const sycl::uint4 mt = mt_p[rb];
+                    uint32_t v[14] = {q0.x(), q0.y(), q0.z(), q0.w(), q1.x(), q1.y(), q1.z(), q1.w(),
+                                      h.x(), h.y(), mt.x(), mt.y(), mt.z(), mt.w()};
+                    float o01[2], o23[2];
+                    fast::Dec2Q5_K::compute2(v, nullptr, qi, x0 + b * 8, x1 + b * 8, o01);
+                    fast::Dec2Q5_K::compute2(v, nullptr, qi, x2 + b * 8, x3 + b * 8, o23);
+                    s0 += o01[0]; s1 += o01[1]; s2 += o23[0]; s3 += o23[1];
+                }
+            }
+            const float a0 = sycl::reduce_over_group(sg, s0, sycl::plus<float>());
+            const float a1 = sycl::reduce_over_group(sg, s1, sycl::plus<float>());
+            const float a2 = sycl::reduce_over_group(sg, s2, sycl::plus<float>());
+            const float a3 = sycl::reduce_over_group(sg, s3, sycl::plus<float>());
+            if (lid == 0 && r < N) {
+                y[r] = a0;
+                y[static_cast<size_t>(N) + r] = a1;
+                y[2 * static_cast<size_t>(N) + r] = a2;
+                y[3 * static_cast<size_t>(N) + r] = a3;
             }
         });
 }

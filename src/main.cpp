@@ -531,6 +531,33 @@ int main(int argc, char ** argv) {
         std::array<float, D_MODEL> mixed;
         int32_t proposal = -1;
 #ifdef QWEN4_ENABLE_SYCL
+        if (mtp_gpu && gpu_engine.adaptive_mtp()) {
+            static int32_t v2_n = 0, v4_n = 0, v4_full = 0, v4_kept_sum = 0;
+            static double v2_d = 0, v2_v = 0, v4_d = 0, v4_v = 0;
+            const int32_t draft_input[2] = {pending_mtp_token >= 0 ? pending_mtp_token : next_tok, next_tok};
+            const int32_t draft_n = pending_mtp_token >= 0 ? 2 : 1;
+            const float * residuals = keep_host_residuals || drafted == 0 ? mtp_residuals.data() : nullptr;
+            const auto win = gpu_engine.mtp_verify_window(
+                state, draft_input, draft_n, residuals, n_predict - static_cast<int32_t>(gen_tokens.size()), &state.ple);
+            draft_s += win.draft_ms * 1e-3;
+            verify_s += win.verify_ms * 1e-3;
+            drafted += (win.width - 1);
+            accepted += (win.kept - 1);
+            if (win.width == 4) { ++v4_n; v4_d += win.draft_ms; v4_v += win.verify_ms; v4_kept_sum += win.kept; if (win.kept == 4) ++v4_full; }
+            else { ++v2_n; v2_d += win.draft_ms; v2_v += win.verify_ms; }
+            for (int32_t k = 1; k < win.kept && static_cast<int32_t>(gen_tokens.size()) < n_predict; ++k) {
+                gen_tokens.push_back(win.tokens[k]);
+            }
+            pending_mtp_token = (win.kept >= 2) ? win.tokens[win.kept - 1] : -1;
+            next_tok = win.next;
+            if (static_cast<int32_t>(gen_tokens.size()) >= n_predict || step + win.kept >= n_predict) {
+                std::fprintf(stderr, "VERIFY4: v2=%d (d=%.2f v=%.2f ms) v4=%d (d=%.2f v=%.2f ms avg_kept=%.2f full4=%d)\n",
+                             v2_n, v2_n ? v2_d / v2_n : 0.0, v2_n ? v2_v / v2_n : 0.0,
+                             v4_n, v4_n ? v4_d / v4_n : 0.0, v4_n ? v4_v / v4_n : 0.0,
+                             v4_n ? static_cast<double>(v4_kept_sum) / v4_n : 0.0, v4_full);
+            }
+            continue;
+        }
         if (mtp_gpu) {
             const int32_t draft_input[2] = {pending_mtp_token >= 0 ? pending_mtp_token : next_tok, next_tok};
             const int32_t draft_n = pending_mtp_token >= 0 ? 2 : 1;
