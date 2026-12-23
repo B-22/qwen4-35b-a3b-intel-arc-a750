@@ -3574,7 +3574,7 @@ struct Qwen4GpuEngine::Impl {
             return r;
         };
         const int32_t u_idx_chunk = for_decode ? decode_scratch_rows : idx_score_chunk;
-        const int32_t u_max_tiles = for_decode ? 16 : std::max<int32_t>(
+        const int32_t u_max_tiles = for_decode ? std::max<int32_t>(32, UB * N_EXPERTS_USED) : std::max<int32_t>(
             1024, (UB * N_EXPERTS_USED + gpu::MOE_PREFILL_TM - 1) / gpu::MOE_PREFILL_TM + N_EXPERTS);
 
         size_t u_hc = 0;
@@ -3653,8 +3653,12 @@ struct Qwen4GpuEngine::Impl {
         o.u_gpu_slot_msk = push_u(u_moe, static_cast<size_t>(UB) * sizeof(uint8_t));
         o.u_tok_list     = push_u(u_moe, static_cast<size_t>(UB) * N_EXPERTS_USED * sizeof(int32_t));
         o.u_slot_list    = push_u(u_moe, static_cast<size_t>(UB) * N_EXPERTS_USED * sizeof(int32_t));
+        const size_t pf_cpu_bytes = static_cast<size_t>(UB) * D_MODEL * sizeof(float);
         if (!for_decode) {
             for (auto & se : o.u_stage_exp) se = push_u(u_moe, EXP_TOTAL_BYTES);
+            if (u_moe - o.u_stage_exp[0] < pf_cpu_bytes) {
+                u_moe = o.u_stage_exp[0] + pf_cpu_bytes;
+            }
         }
         size_t u_moe_p1 = u_moe, u_moe_p2 = u_moe;
         o.u_pf_sh_gate   = push_u(u_moe_p1, static_cast<size_t>(UB) * D_FF_SHEXP * sizeof(float));
@@ -3662,7 +3666,7 @@ struct Qwen4GpuEngine::Impl {
         o.u_pf_sh_out    = push_u(u_moe_p1, static_cast<size_t>(UB) * D_MODEL * sizeof(float));
         o.u_pf_sh_hid_q8 = push_u(u_moe_p1, static_cast<size_t>(UB) * (D_FF_SHEXP / 32) * sizeof(gpu::BlockQ8_1));
         o.u_tok_exp      = push_u(u_moe_p2, static_cast<size_t>(UB) * N_EXPERTS_USED * D_MODEL * sizeof(sycl::half));
-        o.u_pf_cpu_out   = o.u_stage_exp[0];
+        o.u_pf_cpu_out   = for_decode ? o.u_cpu_out : o.u_stage_exp[0];
         u_moe = std::max(u_moe_p1, u_moe_p2);
 
         o.total_bytes = std::max({u_hc, u_ple, u_gdn, u_qsa, u_moe});
@@ -5372,7 +5376,7 @@ struct Qwen4GpuEngine::Impl {
                 return r;
             };
             const int32_t u_idx_chunk = for_decode ? decode_rows : idx_score_chunk;
-            const int32_t u_max_tiles = for_decode ? 16 : std::max<int32_t>(
+            const int32_t u_max_tiles = for_decode ? std::max<int32_t>(32, UB * N_EXPERTS_USED) : std::max<int32_t>(
                 1024, (UB * N_EXPERTS_USED + gpu::MOE_PREFILL_TM - 1) / gpu::MOE_PREFILL_TM + N_EXPERTS);
 
             size_t u_hc = 0;
@@ -5448,8 +5452,12 @@ struct Qwen4GpuEngine::Impl {
             o.u_gpu_slot_msk = push_u(u_moe, static_cast<size_t>(UB) * sizeof(uint8_t));
             o.u_tok_list     = push_u(u_moe, static_cast<size_t>(UB) * N_EXPERTS_USED * sizeof(int32_t));
             o.u_slot_list    = push_u(u_moe, static_cast<size_t>(UB) * N_EXPERTS_USED * sizeof(int32_t));
+            const size_t pf_cpu_bytes = static_cast<size_t>(UB) * D_MODEL * sizeof(float);
             if (!for_decode) {
                 for (auto & se : o.u_stage_exp) se = push_u(u_moe, EXP_TOTAL_BYTES);
+                if (u_moe - o.u_stage_exp[0] < pf_cpu_bytes) {
+                    u_moe = o.u_stage_exp[0] + pf_cpu_bytes;
+                }
             }
             size_t u_moe_p1 = u_moe, u_moe_p2 = u_moe;
             o.u_pf_sh_gate   = push_u(u_moe_p1, static_cast<size_t>(UB) * D_FF_SHEXP * sizeof(float));
@@ -5457,7 +5465,7 @@ struct Qwen4GpuEngine::Impl {
             o.u_pf_sh_out    = push_u(u_moe_p1, static_cast<size_t>(UB) * D_MODEL * sizeof(float));
             o.u_pf_sh_hid_q8 = push_u(u_moe_p1, static_cast<size_t>(UB) * (D_FF_SHEXP / 32) * sizeof(gpu::BlockQ8_1));
             o.u_tok_exp      = push_u(u_moe_p2, static_cast<size_t>(UB) * N_EXPERTS_USED * D_MODEL * sizeof(sycl::half));
-            o.u_pf_cpu_out   = o.u_stage_exp[0];
+            o.u_pf_cpu_out   = for_decode ? o.u_cpu_out : o.u_stage_exp[0];
             u_moe = std::max(u_moe_p1, u_moe_p2);
 
             o.total_bytes = std::max({u_hc, u_ple, u_gdn, u_qsa, u_moe});
