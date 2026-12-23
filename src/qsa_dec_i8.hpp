@@ -273,20 +273,24 @@ inline void launch_qsa_attn_sel_dec_i8_impl(
                     return (d0 + d1) * sc;
                 };
 
-                // 16-dim Q·K dot on FP16 packed in two uint4s (for mixed/FP16 fallback).
+                // 16-dim Q·K dot on FP16 packed in two uint4s (for mixed/FP16 fallback):
+                // load the 16 contiguous halfs as two 8-wide vectors and convert them
+                // with the vector half->float path instead of scalar shift/mask casts.
                 auto dot16_f16 = [&](const sycl::uint4 & u0, const sycl::uint4 & u1) -> float {
-                    const uint32_t w0[4] = {u0.x(), u0.y(), u0.z(), u0.w()};
-                    const uint32_t w1[4] = {u1.x(), u1.y(), u1.z(), u1.w()};
+                    const sycl::vec<sycl::half, 8> h0 = *reinterpret_cast<const sycl::vec<sycl::half, 8> *>(&u0);
+                    const sycl::vec<sycl::half, 8> h1 = *reinterpret_cast<const sycl::vec<sycl::half, 8> *>(&u1);
+                    const sycl::vec<float, 8> f0 = h0.template convert<float>();
+                    const sycl::vec<float, 8> f1 = h1.template convert<float>();
                     float d0 = 0.0f, d1 = 0.0f;
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        d0 = sycl::fma(q_reg[2 * i + 0], static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(w0[i] & 0xFFFFu))), d0);
-                        d1 = sycl::fma(q_reg[2 * i + 1], static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(w0[i] >> 16))),      d1);
+                        d0 = sycl::fma(q_reg[2 * i + 0], f0[2 * i + 0], d0);
+                        d1 = sycl::fma(q_reg[2 * i + 1], f0[2 * i + 1], d1);
                     }
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        d0 = sycl::fma(q_reg[8 + 2 * i + 0], static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(w1[i] & 0xFFFFu))), d0);
-                        d1 = sycl::fma(q_reg[8 + 2 * i + 1], static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(w1[i] >> 16))),      d1);
+                        d0 = sycl::fma(q_reg[8 + 2 * i + 0], f1[2 * i + 0], d0);
+                        d1 = sycl::fma(q_reg[8 + 2 * i + 1], f1[2 * i + 1], d1);
                     }
                     return d0 + d1;
                 };
@@ -453,16 +457,14 @@ inline void launch_qsa_attn_sel_dec_i8_impl(
                                 if (m < sub_cnt) {
                                     const float pk = sycl::exp(sr[m] - new_max);
                                     psum += pk;
-                                    const sycl::uint4 v0 = vt_u4[m * FP16_ROW_U4 + lid * 2 + 0];
-                                    const sycl::uint4 v1 = vt_u4[m * FP16_ROW_U4 + lid * 2 + 1];
-                                    const uint32_t w0[4] = {v0.x(), v0.y(), v0.z(), v0.w()};
-                                    const uint32_t w1[4] = {v1.x(), v1.y(), v1.z(), v1.w()};
+                                    const sycl::vec<sycl::half, 8> vh0 = *reinterpret_cast<const sycl::vec<sycl::half, 8> *>(vt_u4 + m * FP16_ROW_U4 + lid * 2);
+                                    const sycl::vec<sycl::half, 8> vh1 = *reinterpret_cast<const sycl::vec<sycl::half, 8> *>(vt_u4 + m * FP16_ROW_U4 + lid * 2 + 1);
+                                    const sycl::vec<float, 8> vf0 = vh0.template convert<float>();
+                                    const sycl::vec<float, 8> vf1 = vh1.template convert<float>();
                                     #pragma unroll
-                                    for (int i = 0; i < 4; ++i) {
-                                        o_reg[2 * i + 0]     = sycl::fma(pk, static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(w0[i] & 0xFFFFu))), o_reg[2 * i + 0]);
-                                        o_reg[2 * i + 1]     = sycl::fma(pk, static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(w0[i] >> 16))),      o_reg[2 * i + 1]);
-                                        o_reg[8 + 2 * i + 0] = sycl::fma(pk, static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(w1[i] & 0xFFFFu))), o_reg[8 + 2 * i + 0]);
-                                        o_reg[8 + 2 * i + 1] = sycl::fma(pk, static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(w1[i] >> 16))),      o_reg[8 + 2 * i + 1]);
+                                    for (int i = 0; i < 8; ++i) {
+                                        o_reg[i]     = sycl::fma(pk, vf0[i], o_reg[i]);
+                                        o_reg[8 + i] = sycl::fma(pk, vf1[i], o_reg[8 + i]);
                                     }
                                 }
                             }

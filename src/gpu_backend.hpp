@@ -193,6 +193,9 @@ public:
                                 const float * residuals, int32_t remaining, const PleState * ple = nullptr);
     void reject_second_token(Qwen4State & host_state);
     void reject_after(Qwen4State & host_state, int32_t kept);
+    // Truncate the last verified window from `from_kept` committed tokens down to `to_kept`
+    // (1 <= to_kept < from_kept <= 4), restoring the matching recurrent/PLE/QSA state.
+    void truncate_verified(Qwen4State & host_state, int32_t from_kept, int32_t to_kept);
     void mtp_logits(const float * mixed, float * out_logits);
     // Hands the draft layer's attention history built by the host draft over the prompt to the
     // GPU draft. K/V rows live in VRAM or pinned host pages. The pooled indexer keys and raw
@@ -200,6 +203,8 @@ public:
     // shared_prefix counts rows from the last successful sync that still belong to this
     // prompt. With the default of zero the caller can supply an unrelated draft state.
     bool mtp_draft_sync(const QsaLayerState & st, int32_t pos, int32_t shared_prefix = 0);
+    void mtp_draft_download(QsaLayerState & target, int32_t from, int32_t pos, float * last_residual);
+    int32_t mtp_draft_position() const;
     // Draft from one or two tokens and their trunk residual rows (HC_DIM floats per row).
     // Pass nullptr immediately after verification to reuse its residuals on the device.
     // Returns a proposal id, -1 on failure, or -2 if the step would exceed max_ctx.

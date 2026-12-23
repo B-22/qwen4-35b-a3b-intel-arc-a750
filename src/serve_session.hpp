@@ -198,6 +198,7 @@ private:
         int32_t last_prompt_size = 0;
         std::array<std::vector<uint16_t>, N_QSA_LAYERS> pooled_k;
         std::optional<Qwen4PrefixState> swapped_prefix;
+        bool live_prefix_valid = true;
         uint64_t last_used = 0;
     };
 

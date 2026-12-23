@@ -73,3 +73,20 @@ exact_dec12_256:
   final16: {prefill_tok_s: 1778.02, decode_tok_s: 72.65}
   final16b: {prefill_tok_s: 1785.48, decode_tok_s: 72.94}
   final32: {prefill_tok_s: 1811.1, decode_tok_s: 71.53}
+
+verify4_nopreload_dec23:
+  date: "2026-12-23"
+  toolchain: "Linux 7.3.10-1-cachyos, intel-compute-runtime 26.44, oneAPI 2026.3"
+  config: "QWEN4_MTP_PRELOAD=0, QWEN4_MTP_SHORTLIST=2, QWEN4_LM_HEAD_Q4=1, QWEN4_GDN_FP16=1, QWEN4_VRAM_RESERVE_MB=240, QWEN4_MTP_ADAPT_MARGIN=8, frozen expert profile"
+  ctx_32k:
+    n_tokens: 32768
+    n_predict: 128
+    prefill_wall_s: 16.964
+    prefill_wall_tok_s: 1931.61
+    decode_tok_s: 78.76
+    mtp_acceptance_pct: 80.9
+  quality_regression:
+    verify2: "6/6 ALL PASS"
+    verify4_m8: "6/6 ALL PASS"
+    nosoa_verify2: "6/6 ALL PASS"
+  notes: "adaptive verify4 integrated into serve_session; QSA dense verification microbench 353.2 -> 186.9 us (not on 4K sparse path); MTP_PRELOAD=0 increases trunk slots 3071 -> 3339 and 4K decode ~74.6 -> ~80.4 tok/s; 100+ tok/s not reached"

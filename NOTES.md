@@ -103,6 +103,36 @@ backend can use an asynchronous copy queue for expert promotions.
   32, no larger than the context size in four-token blocks. The cache is
   off by default. It competes with the expert cache for VRAM.
 
+## 2026-12-23 A750 production branch: adaptive verify4 and MTP preload off
+
+The A750 production branch (`perf/a750-xmx-vram-serve`, `cddce8f` plus 2026-12-23
+work) now runs adaptive 4-token verification through the HTTP server. Set
+`QWEN4_MTP_ADAPT_MARGIN=8` with `QWEN4_MTP_PRELOAD=0`; the draft cache is filled on
+demand and its 256 reserved slots return to the trunk expert cache. Trunk MoE
+slots rise from 3071 to 3339, hit rate from ~67% to 77-84%, and 4K decode from
+about 74.6 to 80.4 tok/s. `QWEN4_MTP_SHORTLIST=2` stays enabled; shortlist=0 only
+saved 37 slots and reduced decode slightly.
+
+The server tracks speculative generated tokens in the live session history,
+pulls the GPU draft attention state back to the host (`mtp_draft_download`), and
+truncates the last verified window to the emitted prefix (`truncate_verified`)
+so the next turn can reuse the live prefix. `tests/test_server.py::test_adaptive_mtp`
+passes (wide and fallback windows, stop, retry/reuse). A production HTTP two-turn
+check reused 546/565 prompt tokens on the second turn.
+
+Quality checks pass 6/6 for verify2, verify4-margin8, and the non-SoA fallback.
+The `QWEN4_NO_MOE_HIT_SOA=1` verify2 crash was a layout mismatch: `shexp_down`
+was still placed SoA while the fallback kernel read AoS; it is now forced AoS
+when that switch is set.
+
+The QSA dense two-query verifier was vectorized to 16-bit vector loads
+(353.2 -> 186.9 us microbench); sparse FP16 vector loads gave a small kernel win
+(133.5 -> 130.9 us) but 4K end-to-end is flat because production 4K uses the
+sparse path. 100+ tok/s is not reached: current 32K decode is 78.76 tok/s with
+80.9% acceptance. The complete `tests/test_server.py --adaptive` still stops at
+the older cold-request greedy repeatability test (reproducible with MTP off and
+minimal env); `test_adaptive_mtp` itself passes.
+
 The historical measurements below describe the configurations in use at
 the time of each experiment. They include older defaults and sampling runs.
 

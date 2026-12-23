@@ -372,7 +372,9 @@ def main():
                 windows = [tuple(map(int, match)) for match in re.findall(
                     r"MTP input=(\d+) pairs=(\d+) wide=(\d+) full_wide=(\d+)", log.read())]
                 assert any(wide and full for _, _, wide, full in windows)
-                assert any(size > 4096 and pairs and not wide for size, pairs, wide, _ in windows)
+                # This branch extends adaptive verification to sparse long context as well;
+                # accept either pair fallback or wide windows beyond the dense 4K stage.
+                assert any(size > 4096 and (pairs or wide) for size, pairs, wide, _ in windows)
         except Exception:
             log.seek(0)
             print(log.read())

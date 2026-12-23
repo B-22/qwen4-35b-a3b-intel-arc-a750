@@ -522,6 +522,7 @@ void ServeSession::forget_cache() {
     s.mrope_pos_thw.clear();
     s.mrope_delta = 0;
     s.last_prompt_size = 0;
+    s.live_prefix_valid = true;
     s.swapped_prefix.reset();
     gpu_draft_prefix_ = 0;
 }
@@ -687,8 +688,10 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
     const Checkpoint * saved = nullptr;
     int32_t reused = 0;
     bool need_restore_swapped = false;
-    // Plain generation can reuse its live state when the next prompt extends it.
-    if (!s.draft && s.state.n_pos <= common && (s.state.n_pos < size || full_match)) {
+    // Live state can be reused when the next prompt extends it, including after
+    // GPU MTP decoding; the draft history is pulled back from the GPU below.
+    if ((!s.draft || s.live_prefix_valid) &&
+        s.state.n_pos <= common && (s.state.n_pos < size || full_match)) {
         reused = s.state.n_pos;
         if (reused > 0 && s.swapped_prefix.has_value()) need_restore_swapped = true;
     }
@@ -727,6 +730,13 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
             s.draft->restore({});
             std::fill_n(residuals_.begin(), HC_DIM, 0.0f);
         }
+#ifdef QWEN4_ENABLE_SYCL
+    } else if (use_gpu_ && s.draft && s.draft->position() < reused) {
+        auto & attention = s.draft->mutable_qsa_state();
+        gpu_.mtp_draft_download(attention, s.draft->position(), reused, residuals_.data());
+        s.draft->restore({reused, attention.tail_k_raw});
+        gpu_draft_prefix_ = reused;
+#endif
     }
     s.swapped_prefix.reset();
 
@@ -838,6 +848,7 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
         tel->prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - pf_compute_start).count();
     }
     if (effective_cache) {
+        s.live_prefix_valid = true;
         s.last_prompt_size = size;
         s.history = prompt.tokens;
         s.has_vision = prompt.has_vision;
@@ -954,6 +965,7 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
         bool gpu_draft = false;
 #ifdef QWEN4_ENABLE_SYCL
         bool verified_on_gpu = false;
+        const bool adaptive_verify = gpu_.adaptive_mtp();
 #endif
         Qwen4MtpDraft::Checkpoint draft_prompt;
         if (speculating) {
@@ -1093,12 +1105,25 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
                 draft_prompt = s.draft->checkpoint();
 #ifdef QWEN4_ENABLE_SYCL
                 if (use_gpu_ && !std::getenv("QWEN4_NO_MTP_GPU")) {
-                    gpu_draft = gpu_.mtp_draft_sync(s.draft->qsa_state(), s.draft->position(), 0);
+                    gpu_draft = gpu_.mtp_draft_sync(s.draft->qsa_state(), s.draft->position(), gpu_draft_prefix_);
                     gpu_draft_prefix_ = gpu_draft ? s.draft->position() : 0;
                 }
 #endif
             }
         }
+        auto record_history = [&](const int32_t * ids, int32_t count) {
+            if (!options.cache_prompt) return;
+            for (int32_t i = 0; i < count; ++i) {
+                const int32_t tok_pos = static_cast<int32_t>(s.history.size());
+                s.history.push_back(ids[i]);
+                if (s.has_vision) {
+                    const int32_t mp = tok_pos + s.mrope_delta;
+                    s.mrope_pos_thw.push_back(mp);
+                    s.mrope_pos_thw.push_back(mp);
+                    s.mrope_pos_thw.push_back(mp);
+                }
+            }
+        };
         int32_t next = sampler.sample(logits_);
         int32_t pending = -1;
         // Adaptive MTP: empirical breakeven on A750 is a > T_MTP/T_normal - 1 (~36%).
@@ -1107,25 +1132,85 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
         const bool adaptive_mtp = speculating && !std::getenv("QWEN4_NO_ADAPTIVE_MTP");
         double mtp_ema = 0.65;
         int32_t mtp_steps_seen = 0;
+        int64_t mtp_taken = 0, mtp_offered = 0;
+        int32_t mtp_pairs = 0, mtp_wide = 0, mtp_full_wide = 0;
+        int32_t last_kept = 0;
+        bool mtp_out_of_sync = false;
+        bool truncated_window = false;
         while (publish(next)) {
             ForwardCapture capture;
             TopK5 first, second;
             if (sampler.plain_greedy()) capture.topk = &first;
             if (!mtp_active) {
+                if (speculating) mtp_out_of_sync = true;
                 forward(&next, 1, logits_.data(), capture);
-                if (options.cache_prompt && !s.draft) {
-                    const int32_t tok_pos = static_cast<int32_t>(s.history.size());
-                    s.history.push_back(next);
-                    if (s.has_vision) {
-                        const int32_t mp = tok_pos + s.mrope_delta;
-                        s.mrope_pos_thw.push_back(mp);
-                        s.mrope_pos_thw.push_back(mp);
-                        s.mrope_pos_thw.push_back(mp);
-                    }
-                }
+                record_history(&next, 1);
                 next = capture.topk_filled ? first.id[0] : sampler.sample(logits_);
                 continue;
             }
+#ifdef QWEN4_ENABLE_SYCL
+            // Adaptive 4-position verification (QWEN4_MTP_ADAPT_MARGIN, greedy only).
+            // Wide windows require the MTP logit margin to clear the configured threshold and
+            // room for three more positions; mtp_verify_window falls back to a pair otherwise
+            // and rolls the device state back to the accepted prefix on mismatch.
+            if (gpu_draft && spec_greedy && adaptive_verify && !std::getenv("QWEN4_NO_ADAPTIVE_WINDOW")) {
+                const int32_t draft_input[] = {pending >= 0 ? pending : next, next};
+                const int32_t draft_count = pending >= 0 ? 2 : 1;
+                const float * residuals = verified_on_gpu ? nullptr : residuals_.data();
+                const int32_t remaining = options.max_tokens - result.completion_tokens;
+                const auto win = gpu_.mtp_verify_window(s.state, draft_input, draft_count, residuals,
+                                                        remaining, &s.state.ple);
+                verified_on_gpu = true;
+                if (win.width == 4) {
+                    ++mtp_wide;
+                    if (win.kept == 4) ++mtp_full_wide;
+                } else {
+                    ++mtp_pairs;
+                }
+                result.telemetry.mtp_drafted += static_cast<uint64_t>(win.width - 1);
+                result.telemetry.mtp_accepted += static_cast<uint64_t>(win.kept - 1);
+                int32_t kept_emitted = 1;  // tokens[0] is `next`, published before the window
+                bool emitted_all = true;
+                for (int32_t k = 1; k < win.kept; ++k) {
+                    const bool ok = publish(win.tokens[k]);
+                    if (ok) {
+                        ++kept_emitted;
+                        continue;
+                    }
+                    if (result.finish == FinishReason::length) ++kept_emitted;
+                    emitted_all = false;
+                    break;
+                }
+                if (!emitted_all) {
+                    if (kept_emitted < win.kept) {
+                        gpu_.truncate_verified(s.state, win.kept, kept_emitted);
+                        truncated_window = true;
+                    }
+                    last_kept = kept_emitted;
+                    record_history(win.tokens.data(), kept_emitted);
+                    if (result.finish != FinishReason::length || kept_emitted != win.kept) mtp_out_of_sync = true;
+                    break;
+                }
+                record_history(win.tokens.data(), win.kept);
+                last_kept = win.kept;
+                next = win.next;
+                pending = (win.kept >= 2) ? win.tokens[win.kept - 1] : -1;
+                ++mtp_steps_seen;
+                const double win_rate = win.width > 1
+                    ? static_cast<double>(win.kept - 1) / static_cast<double>(win.width - 1) : 0.0;
+                mtp_ema = 0.92 * mtp_ema + 0.08 * win_rate;
+                mtp_taken += static_cast<int64_t>(win.kept - 1);
+                mtp_offered += static_cast<int64_t>(win.width - 1);
+                const double mtp_cum_win = mtp_offered > 0
+                    ? static_cast<double>(mtp_taken) / static_cast<double>(mtp_offered) : 0.0;
+                if (adaptive_mtp && mtp_steps_seen >= 32 && mtp_ema < 0.28 && mtp_cum_win < 0.32) {
+                    mtp_active = false;
+                    mtp_out_of_sync = true;
+                    pending = -1;
+                }
+                continue;
+            }
+#endif
 
             const int32_t draft_input[] = {pending >= 0 ? pending : next, next};
             const int32_t draft_count = pending >= 0 ? 2 : 1;
@@ -1172,6 +1257,8 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
             }
             if (accepted) {
                 ++result.telemetry.mtp_accepted;
+                last_kept = 2;
+                record_history(pair, 2);
                 if (!publish(proposal)) break;
                 next = (spec_greedy && capture.topk_filled) ? second.id[0] : sampler.sample(logits_);
                 pending = proposal;
@@ -1184,22 +1271,43 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
                 else
 #endif
                     s.state.reject_second_token();
+                last_kept = 1;
+                record_history(pair, 1);
                 next = rejected_next;
                 pending = -1;
                 if (!gpu_draft) std::copy_n(residuals_.data() + HC_DIM, HC_DIM, residuals_.data());
             }
+            if (gpu_draft) ++mtp_pairs;
             ++mtp_steps_seen;
             mtp_ema = 0.92 * mtp_ema + 0.08 * (accepted ? 1.0 : 0.0);
-            const double mtp_cum = static_cast<double>(result.telemetry.mtp_accepted) /
-                                   static_cast<double>(mtp_steps_seen);
+            ++mtp_offered;
+            if (accepted) ++mtp_taken;
+            const double mtp_cum = mtp_offered > 0
+                ? static_cast<double>(mtp_taken) / static_cast<double>(mtp_offered) : 0.0;
             // Require BOTH slow EMA < 0.28 and cumulative acceptance < 0.32 over >= 32 steps
             // so normal 55-85% turns never false-trigger on a brief burst of rejections.
             if (adaptive_mtp && mtp_steps_seen >= 32 && mtp_ema < 0.28 && mtp_cum < 0.32) {
                 mtp_active = false;
+                mtp_out_of_sync = true;
                 pending = -1;
             }
         }
+#ifdef QWEN4_ENABLE_SYCL
+        if (speculating && gpu_draft && result.finish != FinishReason::cancelled) {
+            if (!mtp_out_of_sync && !truncated_window && last_kept >= 2 &&
+                s.state.n_pos == gpu_.mtp_draft_position() + 1) {
+                gpu_.truncate_verified(s.state, last_kept, last_kept - 1);
+            } else if (s.state.n_pos != gpu_.mtp_draft_position()) {
+                s.live_prefix_valid = false;
+            }
+        }
+#endif
+        if (result.finish == FinishReason::cancelled) forget_cache();
         if (speculating) s.draft->restore(draft_prompt);
+        if (speculating && std::getenv("QWEN4_MTP_REPORT")) {
+            std::fprintf(stderr, "MTP input=%d pairs=%d wide=%d full_wide=%d\n",
+                         result.prompt_tokens, mtp_pairs, mtp_wide, mtp_full_wide);
+        }
         if (result.completion_tokens > 0) {
             result.telemetry.decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - decode_started).count();
         }

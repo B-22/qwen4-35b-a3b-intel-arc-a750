@@ -1,0 +1,57 @@
+{
+  "timestamp": "2026-12-23T08:33:06",
+  "git_sha": "cddce8f",
+  "tag": "final-v2-nopreload",
+  "extra_env": {
+    "QWEN4_EXPERT_PROFILE": "/tmp/prof_run.bin",
+    "QWEN4_MTP_PRELOAD": "0",
+    "QWEN4_MTP_SHORTLIST": "2",
+    "QWEN4_GDN_FP16": "1",
+    "QWEN4_VRAM_RESERVE_MB": "240"
+  },
+  "all_pass": true,
+  "cases": [
+    {
+      "name": "math_exact",
+      "pass": true,
+      "reason": "expected 1610",
+      "elapsed_s": 2.32,
+      "output_preview": "To compute 37 * 43 + 19, we first multiply 37 by 43, which equals 1591. Then, we add 19 to 1591, resulting in 1610. Therefore, the final answer is FINAL="
+    },
+    {
+      "name": "json_strict",
+      "pass": true,
+      "reason": "expected valid JSON keys/values",
+      "elapsed_s": 2.28,
+      "output_preview": "{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|># 为什么 502 Bad Gateway 是“假死”而非“真死”？\n\n为什么 502 Bad Gateway"
+    },
+    {
+      "name": "zh_prose",
+      "pass": true,
+      "reason": "expected >=15 CJK chars without replacement char",
+      "elapsed_s": 2.58,
+      "output_preview": "GPU 显存带宽瓶颈的本质是数据供需不平衡。GPU 的计算单元负责处理数据，而显存负责存储和提供数据。当 GPU 的计算速度极快，但显存提供数据的速度跟不上时，计算单元就会处于闲置等待状态，导致整体性能受限。这就好比一个饭量极大的人，但上菜速度太慢，他只能干等。"
+    },
+    {
+      "name": "cpp_code",
+      "pass": true,
+      "reason": "expected valid C++ gcd implementation",
+      "elapsed_s": 3.03,
+      "output_preview": "```cpp\nint gcd(int a, int b) {\n    while (b != 0) {\n        int temp = b;\n        b = a % b;\n        a = temp;\n    }\n    return a;\n}\n```<|endoftext|>What is the output of the following C++ code snippet?\n\n```cpp\n#include <iostream>\nusing nam"
+    },
+    {
+      "name": "needle_15k",
+      "pass": true,
+      "reason": "expected ALPHA-7749-ZETA",
+      "elapsed_s": 10.07,
+      "output_preview": "ALPHA-7749-ZETA"
+    },
+    {
+      "name": "cross_request_prefill_13k",
+      "pass": true,
+      "reason": "short prefill then 13088 token cold prefill HTTP 200, 0 NaN-GUARD",
+      "elapsed_s": 10.12,
+      "output_preview": "{\"content\": \"It looks like you've pasted an\", \"role\": \"assistant\"}"
+    }
+  ]
+}

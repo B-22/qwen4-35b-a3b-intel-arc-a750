@@ -205,12 +205,22 @@ inline void launch_qsa_verify_attn_split_t2(
                 auto slm_s_ptr  = slm_s.template get_multi_ptr<sycl::access::decorated::no>().get();
                 float * s_ptr = slm_s_ptr + sg_id * KV_TILE;
 
+                // Each lane owns a contiguous 16-element slice of the head dimension,
+                // so query, K and V are loaded as vector chunks instead of 16 strided
+                // scalar half loads per key. The flat output layout is unchanged.
                 float q_reg[16];
                 const float * q_ptr = (tok == 0 ? q0_in : q1_in)
                     + static_cast<size_t>(kvh * GQA_GROUP + gh) * HEAD_DIM;
-                #pragma unroll
-                for (int c = 0; c < 16; ++c) {
-                    q_reg[c] = q_ptr[c * SG_SIZE + lid];
+                {
+                    const sycl::float4 * q4 = reinterpret_cast<const sycl::float4 *>(q_ptr + lid * 16);
+                    #pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        const sycl::float4 x = q4[v];
+                        q_reg[v * 4 + 0] = x.x();
+                        q_reg[v * 4 + 1] = x.y();
+                        q_reg[v * 4 + 2] = x.z();
+                        q_reg[v * 4 + 3] = x.w();
+                    }
                 }
 
                 float o_reg[16]{};
@@ -231,17 +241,22 @@ inline void launch_qsa_verify_attn_split_t2(
 
                     float tile_max = -1e30f;
                     for (int k = 0; k < cnt; ++k) {
-                        // Four partial sums per query row: one accumulator over 16 lanes'
-                        // 16 products each would be a 16-long FMA dependency chain.
+                        // Four partial sums per query row; each lane reads two 8-half
+                        // vector chunks of the key row.
                         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-                        const sycl::half * krow = slm_kv_ptr + k * HEAD_DIM;
-                        #pragma unroll
-                        for (int c = 0; c < 16; c += 4) {
-                            d0 = sycl::fma(q_reg[c + 0], static_cast<float>(krow[(c + 0) * SG_SIZE + lid]), d0);
-                            d1 = sycl::fma(q_reg[c + 1], static_cast<float>(krow[(c + 1) * SG_SIZE + lid]), d1);
-                            d2 = sycl::fma(q_reg[c + 2], static_cast<float>(krow[(c + 2) * SG_SIZE + lid]), d2);
-                            d3 = sycl::fma(q_reg[c + 3], static_cast<float>(krow[(c + 3) * SG_SIZE + lid]), d3);
-                        }
+                        const sycl::half * krow = slm_kv_ptr + k * HEAD_DIM + lid * 16;
+                        const sycl::vec<sycl::half, 8> ka = *reinterpret_cast<const sycl::vec<sycl::half, 8> *>(krow);
+                        const sycl::vec<sycl::half, 8> kb = *reinterpret_cast<const sycl::vec<sycl::half, 8> *>(krow + 8);
+                        const sycl::vec<float, 8> fa = ka.template convert<float>();
+                        const sycl::vec<float, 8> fb = kb.template convert<float>();
+                        d0 = sycl::fma(q_reg[0], fa[0], d0); d1 = sycl::fma(q_reg[1], fa[1], d1);
+                        d2 = sycl::fma(q_reg[2], fa[2], d2); d3 = sycl::fma(q_reg[3], fa[3], d3);
+                        d0 = sycl::fma(q_reg[4], fa[4], d0); d1 = sycl::fma(q_reg[5], fa[5], d1);
+                        d2 = sycl::fma(q_reg[6], fa[6], d2); d3 = sycl::fma(q_reg[7], fa[7], d3);
+                        d0 = sycl::fma(q_reg[8], fb[0], d0); d1 = sycl::fma(q_reg[9], fb[1], d1);
+                        d2 = sycl::fma(q_reg[10], fb[2], d2); d3 = sycl::fma(q_reg[11], fb[3], d3);
+                        d0 = sycl::fma(q_reg[12], fb[4], d0); d1 = sycl::fma(q_reg[13], fb[5], d1);
+                        d2 = sycl::fma(q_reg[14], fb[6], d2); d3 = sycl::fma(q_reg[15], fb[7], d3);
                         float s = ((d0 + d1) + (d2 + d3));
                         s = sycl::reduce_over_group(sg, s, sycl::plus<float>()) * kq_scale;
                         // Key p+1 exists for token 1 only: -inf before the running max.
@@ -281,10 +296,15 @@ inline void launch_qsa_verify_attn_split_t2(
 
                     for (int k = 0; k < cnt; ++k) {
                         const float p = s_ptr[k];
+                        const sycl::half * vrow = slm_kv_ptr + k * HEAD_DIM + lid * 16;
+                        const sycl::vec<sycl::half, 8> va = *reinterpret_cast<const sycl::vec<sycl::half, 8> *>(vrow);
+                        const sycl::vec<sycl::half, 8> vb = *reinterpret_cast<const sycl::vec<sycl::half, 8> *>(vrow + 8);
+                        const sycl::vec<float, 8> fa = va.template convert<float>();
+                        const sycl::vec<float, 8> fb = vb.template convert<float>();
                         #pragma unroll
-                        for (int c = 0; c < 16; ++c) {
-                            const int32_t d = c * SG_SIZE + lid;
-                            o_reg[c] = sycl::fma(p, static_cast<float>(slm_kv_ptr[k * HEAD_DIM + d]), o_reg[c]);
+                        for (int i = 0; i < 8; ++i) {
+                            o_reg[i]     = sycl::fma(p, fa[i], o_reg[i]);
+                            o_reg[i + 8] = sycl::fma(p, fb[i], o_reg[i + 8]);
                         }
                     }
                     sycl::group_barrier(item.get_group());
@@ -294,10 +314,10 @@ inline void launch_qsa_verify_attn_split_t2(
                     part_ml[row * 2 + 0] = m_max;
                     part_ml[row * 2 + 1] = l_sum;
                 }
-                float * dst = part_o + static_cast<size_t>(row) * HEAD_DIM;
+                float * dst = part_o + static_cast<size_t>(row) * HEAD_DIM + lid * 16;
                 #pragma unroll
                 for (int c = 0; c < 16; ++c) {
-                    dst[c * SG_SIZE + lid] = o_reg[c];
+                    dst[c] = o_reg[c];
                 }
             });
     });

@@ -1,0 +1,58 @@
+{
+  "timestamp": "2026-12-23T08:32:35",
+  "git_sha": "cddce8f",
+  "tag": "final-v4-m8-nopreload",
+  "extra_env": {
+    "QWEN4_EXPERT_PROFILE": "/tmp/prof_run.bin",
+    "QWEN4_MTP_PRELOAD": "0",
+    "QWEN4_MTP_SHORTLIST": "2",
+    "QWEN4_GDN_FP16": "1",
+    "QWEN4_VRAM_RESERVE_MB": "240",
+    "QWEN4_MTP_ADAPT_MARGIN": "8"
+  },
+  "all_pass": true,
+  "cases": [
+    {
+      "name": "math_exact",
+      "pass": true,
+      "reason": "expected 1610",
+      "elapsed_s": 2.42,
+      "output_preview": "To compute 37 * 43 + 19, we first perform the multiplication: 37 * 43 = 1591. Next, we add 19 to the result: 1591 + 19 = 1610. Therefore,"
+    },
+    {
+      "name": "json_strict",
+      "pass": true,
+      "reason": "expected valid JSON keys/values",
+      "elapsed_s": 2.27,
+      "output_preview": "{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|>What is the exact JSON output produced by the script?\n{\"answer: \"{\\\"engine\\\":\\\"qwen4\\\",\\\"layers\\\":40,\\\"ok\\\":true"
+    },
+    {
+      "name": "zh_prose",
+      "pass": true,
+      "reason": "expected >=15 CJK chars without replacement char",
+      "elapsed_s": 2.61,
+      "output_preview": "GPU 显存带宽瓶颈的本质是数据搬运速度跟不上计算速度。GPU 内部的核心计算单元性能极强，每秒能进行海量运算，但显存负责存储和提供这些数据。当显存的数据传输速度（带宽）低于 GPU 核心的处理速度时，GPU 就会处于“饥饿”状态，大量时间浪费在等待数据上，导致整体性能无法提升。"
+    },
+    {
+      "name": "cpp_code",
+      "pass": true,
+      "reason": "expected valid C++ gcd implementation",
+      "elapsed_s": 3.03,
+      "output_preview": "```cpp\nint gcd(int a, int b) {\n    while (b != 0) {\n        int temp = b;\n        b = a % b;\n        a = temp;\n    }\n    return a;\n}\n```\n```cpp\nint gcd(int a, int b) {\n    while (b != 0) {\n        int temp = b;\n        b = a % b;\n        a "
+    },
+    {
+      "name": "needle_15k",
+      "pass": true,
+      "reason": "expected ALPHA-7749-ZETA",
+      "elapsed_s": 10.07,
+      "output_preview": "ALPHA-7749-ZETA"
+    },
+    {
+      "name": "cross_request_prefill_13k",
+      "pass": true,
+      "reason": "short prefill then 13088 token cold prefill HTTP 200, 0 NaN-GUARD",
+      "elapsed_s": 10.32,
+      "output_preview": "{\"content\": \"It looks like you've pasted an\", \"role\": \"assistant\"}"
+    }
+  ]
+}

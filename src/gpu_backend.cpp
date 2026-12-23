@@ -2438,6 +2438,38 @@ struct Qwen4GpuEngine::Impl {
         }
     }
 
+    void truncate_verified(Qwen4State & host_state, int32_t from_kept, int32_t to_kept) {
+        if (to_kept >= from_kept) return;
+        if (from_kept == 2 && to_kept == 1) { reject_second_token(host_state); return; }
+        constexpr size_t NS_FLOATS = static_cast<size_t>(SSM_DT_RANK) * SSM_D_STATE * SSM_D_STATE;
+        constexpr size_t TAIL_F = static_cast<size_t>(IDX_KPOOL - 1) * IDX_DIM;
+        const size_t ssm_b = NS_FLOATS * ssm_elem_bytes();
+        const int32_t drop = from_kept - to_kept;
+        if (to_kept == 1) {
+            q_compute.memcpy(d_ple_conv_hist, d_first_ple_hist, PLE_CONV_HIST * HC_DIM * sizeof(float));
+            for (int32_t ri = 0; ri < N_RECR_LAYERS; ++ri) q_compute.memcpy(d_recr_ssm_state[ri], d_first_ssm[ri], ssm_b);
+            for (int32_t qi = 0; qi < N_QSA_LAYERS; ++qi) q_compute.memcpy(d_qsa_tail_k_raw[qi], d_first_tail[qi], TAIL_F * sizeof(float));
+            host_state.ple.prev_tokens = first_ple_tokens;
+        } else if (to_kept == 2) {
+            q_compute.memcpy(d_ple_conv_hist, d_later_ple_hist, PLE_CONV_HIST * HC_DIM * sizeof(float));
+            for (int32_t ri = 0; ri < N_RECR_LAYERS; ++ri) q_compute.memcpy(d_recr_ssm_state[ri], d_later_ssm[ri], ssm_b);
+            for (int32_t qi = 0; qi < N_QSA_LAYERS; ++qi) q_compute.memcpy(d_qsa_tail_k_raw[qi], d_middle_tail[qi], TAIL_F * sizeof(float));
+            host_state.ple.prev_tokens = later_ple_tokens;
+        } else if (to_kept == 3) {
+            q_compute.memcpy(d_ple_conv_hist, d_third_ple_hist, PLE_CONV_HIST * HC_DIM * sizeof(float));
+            for (int32_t ri = 0; ri < N_RECR_LAYERS; ++ri) q_compute.memcpy(d_recr_ssm_state[ri], d_third_ssm[ri], ssm_b);
+            for (int32_t qi = 0; qi < N_QSA_LAYERS; ++qi) q_compute.memcpy(d_qsa_tail_k_raw[qi], d_third_tail[qi], TAIL_F * sizeof(float));
+            host_state.ple.prev_tokens = third_ple_tokens;
+        }
+        q_compute.wait_and_throw();
+        for (int32_t & pos : recr_conv_ring_pos) pos = (pos + gpu::SSM_CONV_RING - drop) & gpu::SSM_CONV_RING_MASK;
+        host_state.n_pos -= drop;
+        for (int32_t qi = 0; qi < N_QSA_LAYERS; ++qi) {
+            if (stage_valid[qi] > host_state.n_pos) stage_valid[qi] = host_state.n_pos;
+            if (kv_host_valid[qi] > host_state.n_pos) kv_host_valid[qi] = host_state.n_pos;
+        }
+    }
+
     bool extend_draft(int32_t winner) const {
         if (draft_margin <= 0) return draft_margin == 0;
         float best = -INFINITY, other = -INFINITY;
@@ -4988,7 +5020,8 @@ struct Qwen4GpuEngine::Impl {
             packed_verify_on = (std::getenv("QWEN4_PACKED_VERIFY") != nullptr);
             hc_soa_on  = q8_soa_on && (std::getenv("QWEN4_NO_HC_SOA") == nullptr);
             hc_q6k_soa_on = (std::getenv("QWEN4_NO_HC_Q6K_SOA") == nullptr) && !fast_disabled("hc") && !fast_disabled("hcup") && !fast_disabled("hcup2");
-            shexp_down_soa_on = q8_soa_on && (std::getenv("QWEN4_NO_SHEXP_SOA") == nullptr);
+            shexp_down_soa_on = q8_soa_on && !gpu::moesoa::moe_hit_soa_disabled() &&
+                                (std::getenv("QWEN4_NO_SHEXP_SOA") == nullptr);
             auto place_q6k_soa = [&](const TensorRef & t) -> const uint8_t * {
                 if (!hc_q6k_soa_on || t.type != GGMLType::Q6_K) return place(t);
                 const int32_t n_in  = static_cast<int32_t>(t.ne[0]);
@@ -11017,6 +11050,49 @@ struct Qwen4GpuEngine::Impl {
         return true;
     }
 
+    // Pull the draft layer's attention history after GPU speculation back to the host draft.
+    void mtp_draft_download(QsaLayerState & target, int32_t from, int32_t pos, float * last_residual) {
+        if (from < 0 || from >= pos || pos > target.max_ctx || pos != mtp_pos_host || pos != mtp_stage_valid) {
+            throw std::logic_error("MTP draft does not cover the generated prefix (from=" + std::to_string(from) +
+                                   " pos=" + std::to_string(pos) + " draft_pos=" + std::to_string(mtp_pos_host) +
+                                   " valid=" + std::to_string(mtp_stage_valid) + ")");
+        }
+        const size_t first_key = static_cast<size_t>(from / IDX_KPOOL) * IDX_DIM;
+        const size_t end_key = static_cast<size_t>(pos / IDX_KPOOL) * IDX_DIM;
+        try {
+            while (from < pos) {
+                const int32_t within = from % KV_PAGE_TOKENS;
+                const int32_t end = from < mtp_stage_rows ? std::min(pos, mtp_stage_rows) : pos;
+                const int32_t count = std::min(end - from, KV_PAGE_TOKENS - within);
+                const size_t bytes = static_cast<size_t>(count) * QSA_KV_ROW * sizeof(uint16_t);
+                if (from < mtp_stage_rows) {
+                    const size_t offset = static_cast<size_t>(from) * QSA_KV_ROW;
+                    q_compute.memcpy(target.ensure_k_slot(from), d_mtp_k_stage + offset, bytes);
+                    q_compute.memcpy(target.ensure_v_slot(from), d_mtp_v_stage + offset, bytes);
+                } else {
+                    const int32_t page = from / KV_PAGE_TOKENS;
+                    const size_t offset = static_cast<size_t>(within) * QSA_KV_ROW;
+                    if (!h_mtp_k_pages[page] || !h_mtp_v_pages[page]) {
+                        throw std::runtime_error("MTP draft host page missing");
+                    }
+                    std::memcpy(target.ensure_k_slot(from), h_mtp_k_pages[page] + offset, bytes);
+                    std::memcpy(target.ensure_v_slot(from), h_mtp_v_pages[page] + offset, bytes);
+                }
+                from += count;
+            }
+            if (end_key > first_key) {
+                q_compute.memcpy(target.pooled_k.data() + first_key, d_mtp_pooled + first_key,
+                                 (end_key - first_key) * sizeof(uint16_t));
+            }
+            q_compute.memcpy(target.tail_k_raw.data(), d_mtp_tail_k, target.tail_k_raw.size() * sizeof(float));
+            q_compute.memcpy(last_residual, d_res_hc, HC_DIM * sizeof(float));
+            q_compute.wait_and_throw();
+        } catch (...) {
+            q_compute.wait();
+            throw;
+        }
+    }
+
     bool mtp_use_graph() const {
         static const bool off = std::getenv("QWEN4_MTP_NO_GRAPH") != nullptr;
         return opts.graph_decode && !off;
@@ -11431,6 +11507,10 @@ void Qwen4GpuEngine::reject_after(Qwen4State & host_state, int32_t kept) {
     impl_->reject_after(host_state, 4, kept);
 }
 
+void Qwen4GpuEngine::truncate_verified(Qwen4State & host_state, int32_t from_kept, int32_t to_kept) {
+    impl_->truncate_verified(host_state, from_kept, to_kept);
+}
+
 void Qwen4GpuEngine::mtp_logits(const float * mixed, float * out_logits) {
     impl_->mtp_logits(mixed, out_logits);
 }
@@ -11442,6 +11522,15 @@ int32_t Qwen4GpuEngine::mtp_draft_step(const int32_t * tokens, const float * res
 
 bool Qwen4GpuEngine::mtp_draft_sync(const QsaLayerState & st, int32_t pos, int32_t shared_prefix) {
     return impl_ && impl_->mtp_draft_sync(st, pos, shared_prefix);
+}
+
+void Qwen4GpuEngine::mtp_draft_download(QsaLayerState & target, int32_t from, int32_t pos, float * last_residual) {
+    if (!impl_) throw std::logic_error("GPU backend is not initialized");
+    impl_->mtp_draft_download(target, from, pos, last_residual);
+}
+
+int32_t Qwen4GpuEngine::mtp_draft_position() const {
+    return impl_ ? impl_->mtp_pos_host : 0;
 }
 
 GpuStats Qwen4GpuEngine::stats() const {

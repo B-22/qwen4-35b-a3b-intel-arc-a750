@@ -1,10 +1,10 @@
 schema_version: 1
 repo: qwen4-35b-a3b-intel-arc-a750
 hardware_target: "Intel Arc A750 8GB (DG2 acm-g10, 28 Xe-cores / 448 XVE, 2400 MHz, 512 GB/s theoretical / 422.9 GB/s measured GDDR6) + Ryzen 5 7500F (6C/12T AVX-512 VNNI, amd_lbr_v2) + 31 GiB DDR5-6400"
-toolchain: "Intel oneAPI 2026.0.0 (icpx -fsycl -fsycl-targets=spir64_gen -Xs '-device acm-g10'), oneMKL 2026.0, Level Zero / intel-compute-runtime 26.35, Linux xe driver"
-prod_branch: perf/strata-sycl-opt
-prod_head: perf/strata-sycl-opt (Phase A oneMKL dense prefill)
-last_updated: "2026-12-12"
+toolchain: "Intel oneAPI 2026.3 (icpx -fsycl -fsycl-targets=spir64_gen -Xs '-device acm-g10'), oneMKL 2026.3, Level Zero / intel-compute-runtime 26.44, Linux 7.3.10-1-cachyos xe driver"
+prod_branch: perf/a750-xmx-vram-serve
+prod_head: cddce8f (+ 2026-12-23 adaptive-service changes)
+last_updated: "2026-12-23"
 
 experiments:
   # ==================== HARDWARE CAPABILITIES & MICROBENCHMARKS ====================
@@ -705,3 +705,67 @@ experiments:
       quality_5domain: "5/5 ALL PASS"
       cross_request_prefill_13k: "short 385 tok -> cold 13088 tok HTTP 200, 0 NaN-GUARD"
     doc: src/gpu_kernels.hpp
+
+  - id: PROD-029
+    date: "2026-12-23"
+    category: runtime
+    title: "自适应 verify4 MTP 接入 serve_session：多轮前缀历史、GPU 草稿状态回收与窗口截断对齐"
+    status: verified_prod
+    evidence_level: end_to_end
+    commit_or_branch: perf/a750-xmx-vram-serve (cddce8f + 2026-12-23)
+    root_cause: "此前 verify4 仅 CLI 可用，服务端既无 verify4 分支也不记录投机生成 token 的历史；长对话第二轮只能复用提示末检查点。接入 mtp_verify_window（margin=8 贪心宽窗/回退 pair），新增记录已提交 token 的 history、深拷贝草稿 GPU 状态到主机（mtp_draft_download）并由 mtp_draft_position/truncate_verified 在轮末对齐状态；同时支持续轮 prefill 从活状态复用。"
+    fallback_env: "省略 QWEN4_MTP_ADAPT_MARGIN 或设置 QWEN4_NO_ADAPTIVE_WINDOW=1 回到 verify2 窗口"
+    retest_condition: "修改 mtp_verify_window/verify4 图、serve_session 前缀缓存或草稿 sync 后重跑 test_adaptive_mtp、verify2/verify4 quality_regression 与多轮 HTTP cached 检查"
+    metrics:
+      test_adaptive_mtp: "PASS (wide/full_wide, partial final window, stop, prompt reuse)"
+      production_http_multiturn: "turn2 cached 546/565 prompt tokens; stream PASS"
+      quality_regression: "verify4-m8 6/6 ALL PASS, verify2 6/6 ALL PASS"
+    doc: src/serve_session.cpp
+
+  - id: PROD-030
+    date: "2026-12-23"
+    category: runtime
+    title: "生产默认 QWEN4_MTP_PRELOAD=0 与 verify4 unit 配置固化"
+    status: verified_prod
+    evidence_level: end_to_end
+    commit_or_branch: perf/a750-xmx-vram-serve (cddce8f + 2026-12-23)
+    root_cause: "MTP 预加载为 256 个草稿专家预留约 453 MiB，挤占主干 MoE 缓存约 268 槽。改为按需加载后主干槽位 3071→3339，MoE 命中率约 67%→77–84%，4K 档解码约 74.6→80.4 tok/s（+7–9%）。服务配置固化到 unit/drop-in。"
+    fallback_env: "unit 的 QWEN4_MTP_PRELOAD=1；禁用 99-perf-verify4.conf"
+    retest_condition: "修改 MoE 槽位预算、MTP 预加载策略或服务 unit 后重跑 4K/32K A/B、quality_regression 与 HTTP /health+聊天"
+    metrics:
+      vram_slots: "3071 -> 3339 (+268)"
+      decode_4k_tok_s: "~74.6 -> ~80.4 (+7-9%)"
+      decode_32k_tok_s: "78.76 (prefill 1931.61 tok/s, 32K input, 128 output)"
+      quality_regression: "verify2 6/6, verify4-m8 6/6"
+    doc: NOTES.md
+
+  - id: PROD-031
+    date: "2026-12-23"
+    category: stability
+    title: "修复 QWEN4_NO_MOE_HIT_SOA=1 回退路径 verify2 用户态崩溃（shexp_down 布局错配）"
+    status: verified_prod
+    evidence_level: end_to_end
+    commit_or_branch: perf/a750-xmx-vram-serve (cddce8f + 2026-12-23)
+    root_cause: "禁用 MoE 命中 SoA 时专家槽改为 AoS 打包，旧回退核按 AoS 读取；但共享专家 down 权重仍启用 shexp_down_soa_on 按 SoA 重排，读取到错误 fp16 scale 产生 NaN/非法 token，最终在 dequantize_row 崩溃。修复为该开关下强制 shexp_down_soa_on=false。"
+    fallback_env: "默认不设置 QWEN4_NO_MOE_HIT_SOA（走 SoA）"
+    retest_condition: "修改 moe_hit_soa_disabled、共享专家放置或旧 MoE 命中核后，重跑 NO_MOE_HIT_SOA=1 引擎 4K 解码与 quality_regression"
+    metrics:
+      nosoa_engine_4k_16tok: "exit 0, 68.91 tok/s, MoE hit 84.9%"
+      quality_regression_nosoa_v2: "6/6 ALL PASS"
+    doc: src/gpu_backend.cpp
+
+  - id: PROD-032
+    date: "2026-12-23"
+    category: kernels
+    title: "QSA verify2 dense 向量化与 sparse FP16 向量载入/转换"
+    status: verified_wip
+    evidence_level: kernel_ab
+    commit_or_branch: perf/a750-xmx-vram-serve (cddce8f + 2026-12-23)
+    root_cause: "dense QSA verify2 注意力原逐元素载入/转换 query/K/V；改为每 lane 连续 16 元素 sycl::vec<half,8> 加载转换，微基准 353.2→186.9 µs；sparse FP16 回退路径同步向量化（sp32 133.5→130.9 µs，生产 sp64 无明显端到端收益）。"
+    fallback_env: "git 回退 qsa_verify_t2.hpp / qsa_dec_i8.hpp 至 cddce8f"
+    retest_condition: "修改 QSA dense/sparse 验证核或 KV 量化布局后，重跑 QSA 微基准、verify2/verify4 quality_regression 与 4K/32K 解码 A/B"
+    metrics:
+      qsa_verify_split_t2_4k_us: "353.2 -> 186.9"
+      sparse_fp16_sp32_us: "133.5 -> 130.9"
+      quality_regression: "verify2 6/6, verify4-m8 6/6"
+    doc: src/qsa_verify_t2.hpp
