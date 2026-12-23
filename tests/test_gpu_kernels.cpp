@@ -1274,6 +1274,7 @@ int main(int argc, char ** argv) {
             auto * pair_pkg = sycl::malloc_device<uint8_t>(2 * pkg_bytes, q);
             float * pair_keys = sycl::malloc_device<float>(2 * IDX_DIM, q);
             int32_t * pair_pos = sycl::malloc_device<int32_t>(2, q);
+            float * d_first_tail_chk = sycl::malloc_device<float>(h_tail.size(), q);
             q.memset(pair_qkv, 0, 2 * qkv_count * sizeof(float));
             q.memcpy(pair_keys, h_ik.data(), IDX_DIM * sizeof(float));
             q.memcpy(pair_keys + IDX_DIM, h_tail.data(), IDX_DIM * sizeof(float));
@@ -1290,8 +1291,13 @@ int main(int argc, char ** argv) {
                 q.memset(d_pkr, 0, PK_BLOCKS * IDX_DIM * sizeof(uint16_t));
                 q.memset(d_pk2, 0, PK_BLOCKS * IDX_DIM * sizeof(uint16_t));
                 append_key(pos, d_tr, d_pkr);
+                std::vector<float> ref_first_tail(h_tail.size()), got_first_tail(h_tail.size());
+                q.memcpy(ref_first_tail.data(), d_tr, ref_first_tail.size() * sizeof(float));
+                q.memset(d_first_tail_chk, 0, h_tail.size() * sizeof(float));
                 gpu::launch_qsa_prep_pack_t2(q, pair_qkv, d_qn, d_kn, pair_pkg, nullptr,
-                                             pair_keys, d_iqn, d_ikn, d_t2, d_pk2, pair_pos);
+                                             pair_keys, d_iqn, d_ikn, d_t2, d_pk2, pair_pos,
+                                             nullptr, d_first_tail_chk);
+                q.memcpy(got_first_tail.data(), d_first_tail_chk, got_first_tail.size() * sizeof(float));
                 const int32_t block_end = ((pos + 1) / IDX_KPOOL + 1) * IDX_KPOOL;
                 for (int32_t p = pos + 1; p < block_end; ++p) {
                     append_key(p, d_tr, d_pkr);
@@ -1300,10 +1306,13 @@ int main(int argc, char ** argv) {
                 std::vector<uint16_t> ref_pool(PK_BLOCKS * IDX_DIM), got_pool(ref_pool.size());
                 q.memcpy(ref_pool.data(), d_pkr, ref_pool.size() * sizeof(uint16_t));
                 q.memcpy(got_pool.data(), d_pk2, got_pool.size() * sizeof(uint16_t)).wait_and_throw();
-                const bool exact = got_pool == ref_pool;
-                std::printf("  QSA rejected pair at offset %d: pooled keys %s\n", offset, exact ? "PASS" : "FAIL");
+                const bool tail_exact = got_first_tail == ref_first_tail;
+                const bool exact = (got_pool == ref_pool) && tail_exact;
+                std::printf("  QSA rejected pair at offset %d: pooled keys %s, first_tail %s\n",
+                            offset, (got_pool == ref_pool) ? "PASS" : "FAIL", tail_exact ? "PASS" : "FAIL");
                 all_ok &= exact;
             }
+            sycl::free(d_first_tail_chk, q);
             sycl::free(pair_qkv, q); sycl::free(pair_pkg, q); sycl::free(pair_keys, q); sycl::free(pair_pos, q);
             sycl::free(d_qf, q); sycl::free(d_kr, q); sycl::free(d_vr, q); sycl::free(d_qn, q); sycl::free(d_kn, q);
             sycl::free(d_iqn, q); sycl::free(d_ikn, q); sycl::free(d_qr, q); sycl::free(d_q2, q);

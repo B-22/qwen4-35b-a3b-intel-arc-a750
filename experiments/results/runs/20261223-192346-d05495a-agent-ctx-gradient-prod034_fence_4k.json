@@ -1,0 +1,78 @@
+{
+  "timestamp": "2026-12-23T19:23:46",
+  "git_sha": "d05495a",
+  "suite": "gradient",
+  "tag": "prod034_fence_4k",
+  "model": "/mnt/models/linux/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+  "mtp": true,
+  "max_ctx": 131072,
+  "n_batch": 24576,
+  "n_predict": 128,
+  "extra_env": {
+    "UR_L0_USE_IMMEDIATE_COMMANDLISTS": "0",
+    "UR_L0_USE_COPY_ENGINE": "1",
+    "UR_L0_BATCH_SIZE": "64",
+    "QWEN4_LM_HEAD_Q4": "1",
+    "QWEN4_KV_V4": "1",
+    "QWEN4_QSA_CHUNK": "256",
+    "QWEN4_KV_GROW_MAX_PAGES": "4",
+    "QWEN4_QSA_HCACHE_BLOCKS": "2048",
+    "QWEN4_PF_STREAM_THRESH": "0",
+    "QWEN4_PF_PACK_THREADS": "3",
+    "QWEN4_PLE_PATH": "/mnt/models/linux/models/engram/Qwen4-35B-A3B-engram-BF16.gguf_file",
+    "QWEN4_PLE_IO": "direct",
+    "QWEN4_MTP_PRELOAD": "0",
+    "QWEN4_MTP_SHORTLIST": "2",
+    "QWEN4_GDN_FP16": "1",
+    "QWEN4_VRAM_RESERVE_MB": "240",
+    "QWEN4_MTP_ADAPT_MARGIN": "8"
+  },
+  "results": [
+    {
+      "name": "ctx_4k",
+      "kind": "gradient",
+      "target_tokens": 4096,
+      "returncode": 0,
+      "wall_s": 5.878,
+      "metrics": {
+        "input_tokens": 4096,
+        "backend": "gpu",
+        "load_s": 0.009,
+        "gpu_init_s": 1.09,
+        "prefill_tokens": 4096,
+        "prefill_s": 2.804,
+        "prefill_tok_s": 1460.7,
+        "decode_tokens": 128,
+        "decode_s": 1.546,
+        "decode_tok_s": 82.82,
+        "rss_mb": 23394,
+        "hwm_mb": 23394,
+        "vram": {
+          "total_mb": 7801,
+          "dense_mb": 1939,
+          "state_mb": 437,
+          "cache_mb": 5425,
+          "slots": 3339
+        },
+        "moe": {
+          "hits": 35438,
+          "lookups": 43520,
+          "hit_pct": 81.4,
+          "promo": 1120,
+          "prefill_gpu": 9656,
+          "cpu": 0
+        },
+        "mtp": {
+          "drafted": 86,
+          "accepted": 78,
+          "rejected": 8,
+          "acceptance_pct": 90.7,
+          "draft_s": 0.131,
+          "verify_s": 1.415,
+          "draft_ms_step": 1.523,
+          "verify_ms_step": 16.453
+        }
+      }
+    }
+  ]
+}

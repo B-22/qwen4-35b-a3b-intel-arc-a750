@@ -775,16 +775,18 @@ experiments:
     title: "修复 decode_uoff 缓冲越界/重叠与 verify4 状态翻转/tail/res_hc 三处 bug（0 错误验收）"
     evidence_level: end_to_end
     status: verified_prod
-    commit_or_branch: "perf/a750-xmx-vram-serve (a561dd2 + verify4 fix commit)"
+    commit_or_branch: "perf/a750-xmx-vram-serve (a561dd2 + d05495a + fence/regression commit)"
     metrics:
+      prod034_regression_suite: "ALL PASS (5 synthetic rounds 15/15 + replay t1t2 20/20 + replay full 18/18 = 53/53 HTTP 200, 0 forbidden logs)"
       replay_t1t2_10x: "20/20 HTTP 200 (0 malformed tool call / 0 end-fail)"
       replay_3x_nan_guard: "0 NaN-GUARD / 0 OOM / 0 DEVICE_LOST / 0 MTP-GUARD across 3x6 turns (18 requests)"
       replay_3x_http: "18/18 HTTP 200"
+      test_gpu_kernels_first_tail: "4/4 PASS (offset 0..3; 2 pre-existing unrelated FAILs noted)"
       llama_cpp_crosscheck: "2/2 HTTP 200 clean tool_calls (CPU -ngl 0, -c 8192)"
-      quality_regression_strict: "6/6 ALL PASS (20261223-182319-a561dd2-quality-prod034_v4alt_fix.json)"
+      quality_regression_strict: "6/6 ALL PASS (20261223-192340-d05495a-quality-prod034_fence_final.json)"
       vram_slots: "3339 (cache_mb=5425, unchanged)"
-      decode_4k_tok_s: "82.36 (baseline 82.31, +0.06%; verify_ms=17.333, draft_ms=1.506, mtp_acc=91.4%, moe_hit=82.8%, rss_mb=23397)"
-      prefill_4k_tok_s: "1415.68 (20261223-182325-a561dd2-agent-ctx-gradient-prod034_v4alt_4k.json)"
+      decode_4k_tok_s: "82.82 (baseline 82.31, +0.62%; verify_ms=16.453, draft_ms=1.523, mtp_acc=90.7%, moe_hit=81.4%, rss_mb=23394)"
+      prefill_4k_tok_s: "1460.70 (20261223-192346-d05495a-agent-ctx-gradient-prod034_fence_4k.json)"
     root_cause: "阶段一（a561dd2，非有限 logits）：全行数值探针在 n_tokens=4 尾块（<= decode_scratch_rows=4，走 decode_uoff）的 moe_prefill_layer 抓出两处内存越界/重叠 bug：(1) for_decode=true 时 u_max_tiles 硬编码 16，4 token x 8 专家路由 17+ 缓存专家时第 17 个 PrefillBucketTile.exp_ptr 覆写紧邻的 d_gpu_slot_mask，导致 launch_moe_reduce_slots 从 row=2 起误读未初始化 bfloat16 d_tok_exp NaN 位模式；(2) for_decode=true 时未分配 u_stage_exp 却置 u_pf_cpu_out=0，使 d_pf_cpu_moe_out==d_moe_logits，上传 32 KiB h_cpu_acc 时覆写 d_moe_logits/d_top_idx/d_top_w/d_ctrl_pkg。修复：u_max_tiles=max(32, UB*N_EXPERTS_USED)，u_pf_cpu_out=for_decode?o.u_cpu_out:o.u_stage_exp[0]，并在 !for_decode 下保证 u_stage_exp >= UB*D_MODEL*sizeof(float)。阶段二（verify4 混跑 malformed tool call，llama.cpp 对照 2/2 正常证明是引擎 bug）：在 margin=8 混用 verify2 与 verify4 时复现 20-60% HTTP 500，查出三处 verify4 状态 bug：(1) 主因 g4_exec/g4_exec_sparse 缺少 alt 图：verify2 reject_second_token() 会 swap(d_ple_conv_hist, d_first_ple_hist) 与 d_recr_ssm_state.swap(d_first_ssm)，g2/g_exec 都有 main/alt 双图，但 g4 只有单图，导致 verify2 拒绝后 verify4 读写错位、污染全部 GDN 与 PLE 卷积历史；(2) d_first_tail[qi] 在 token 0 之前保存、d_third_tail[qi] 在 token 3 之后保存，导致 reject_after/truncate_verified 时 d_qsa_tail_k_raw 错位；(3) win.kept==3 时 d_res_hc 的 2*HC_DIM 拷贝区间重叠（UB）。修复：新增 g4_exec_alt/g4_exec_sparse_alt/record_verify4_graph_pair 并按 d_ple_conv_hist 奇偶选图；在 launch_qsa_prep_pack_t2 的 sg_g==24 内于 t==0 后直接快照 d_first_tail/d_third_tail；win.kept==3 拆为两次不重叠的 HC_DIM 拷贝。"
     fallback_env: "git revert verify4 提交或 a561dd2（临时隔离也可设 QWEN4_NO_ADAPTIVE_WINDOW=1）"
     retest_condition: "修改 compute_union_for / init_device_buffers、verify2/verify4 图录制与状态 swap、QSA tail 快照或 mtp_verify_window d_res_hc 移位后，重跑 10x(t1,t2) + 3x(t1..t6) 回放（0 error/0 NaN-GUARD）、严格 quality_regression 6/6 与 4K 解码基准。"

@@ -5671,8 +5671,8 @@ inline void launch_host_wait_add_f32(
                 host_flag_store(spins_out, i + 1);
                 host_flag_store(tmo_out, (i == bound) ? 1u : 0u);
             }
-            sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
             sycl::group_barrier(item.get_group());
+            sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
             const uint32_t fv = slm_flag[0];
             if (fv == 1u || (fv & 2u) != 0u) {
                 for (int32_t idx = tid; idx < n; idx += WG_SIZE) {
@@ -5713,8 +5713,8 @@ inline void launch_host_wait_add2_f32(
                 host_flag_store(tmo_out0, (i == bound) ? 1u : 0u);
                 host_flag_store(tmo_out1, (i == bound) ? 1u : 0u);
             }
-            sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
             sycl::group_barrier(item.get_group());
+            sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
             const uint32_t fv = slm_flag[0];
             const bool add0 = (fv == 1u) || ((fv & 2u) != 0u);
             const bool add1 = (fv == 1u) || ((fv & 4u) != 0u);
@@ -5754,8 +5754,8 @@ inline void launch_host_wait_add4_f32(
                 host_flag_store(spins_out, i + 1);
                 host_flag_store(tmo_out, (i == bound) ? 1u : 0u);
             }
-            sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
             sycl::group_barrier(item.get_group());
+            sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
             const uint32_t fv = slm_flag[0];
             for (int32_t t = 0; t < 4; ++t) {
                 if (fv == 1u || (fv & (2u << t)) != 0u) {
