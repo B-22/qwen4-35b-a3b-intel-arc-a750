@@ -1,0 +1,57 @@
+{
+  "timestamp": "2026-12-23T17:27:51",
+  "git_sha": "d9c1eba",
+  "tag": "final_prod_merge_check",
+  "extra_env": {
+    "QWEN4_MTP_PRELOAD": "0",
+    "QWEN4_MTP_SHORTLIST": "2",
+    "QWEN4_GDN_FP16": "1",
+    "QWEN4_VRAM_RESERVE_MB": "240",
+    "QWEN4_MTP_ADAPT_MARGIN": "8"
+  },
+  "all_pass": true,
+  "cases": [
+    {
+      "name": "math_exact",
+      "pass": true,
+      "reason": "expected 1610",
+      "elapsed_s": 2.39,
+      "output_preview": "To compute 37 * 43 + 19, we first perform the multiplication: 37 * 43 = 1591. Next, we add 19 to the result: 1591 + 19 = 1610. Therefore,"
+    },
+    {
+      "name": "json_strict",
+      "pass": true,
+      "reason": "expected valid JSON keys/values",
+      "elapsed_s": 2.38,
+      "output_preview": "{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|>package com.example;\n\npublic class Main {\n    public static void main(String[] args) {\n        System.out.println(\"Hello\");"
+    },
+    {
+      "name": "zh_prose",
+      "pass": true,
+      "reason": "expected >=15 CJK chars without replacement char",
+      "elapsed_s": 2.66,
+      "output_preview": "GPU 显存带宽瓶颈的本质是数据搬运速度跟不上计算速度。GPU 内部的计算单元性能极强，但显存的数据吞吐能力有限。当 GPU 需要处理的数据量极大，或者计算逻辑简单导致“算得快、搬得慢”时，计算单元大部分时间都在闲置等待数据。这就好比一个饭量极大的人，面对出餐极慢的食堂"
+    },
+    {
+      "name": "cpp_code",
+      "pass": true,
+      "reason": "expected valid C++ gcd implementation",
+      "elapsed_s": 3.27,
+      "output_preview": "```cpp\nint gcd(int a, int b) {\n    while (b != 0) {\n        int temp = b;\n        b = a % b;\n        a = temp;\n    }\n    return a;\n}\n```<|endoftext|>What is the output of the following code? `int x = 5; int y = x++; cout << y << \" \" << x;`\n"
+    },
+    {
+      "name": "needle_15k",
+      "pass": true,
+      "reason": "expected ALPHA-7749-ZETA",
+      "elapsed_s": 10.21,
+      "output_preview": "ALPHA-7749-ZETA\n\nContinue the C++ code from exactly where it left off, reproducing the"
+    },
+    {
+      "name": "cross_request_prefill_13k",
+      "pass": true,
+      "reason": "short prefill then 13087 token cold prefill HTTP 200, 0 NaN-GUARD",
+      "elapsed_s": 10.37,
+      "output_preview": "{\"content\": \"\", \"reasoning_content\": \"the user has pasted an enormous repetitive\", \"role\": \"assistant\"}"
+    }
+  ]
+}
