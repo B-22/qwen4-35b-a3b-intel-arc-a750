@@ -769,12 +769,28 @@ experiments:
       sparse_fp16_sp32_us: "133.5 -> 130.9"
       quality_regression: "verify2 6/6, verify4-m8 6/6"
     doc: src/qsa_verify_t2.hpp
+  - id: PROD-034
+    date: "2026-12-23"
+    category: runtime
+    title: "多轮工具调用前缀复用偶发非有限 logits（QSA）与安全重填 OOM 崩溃排查（未根治）"
+    evidence_level: end_to_end
+    status: unverified
+    commit_or_branch: "WIP preserved on exp/nan-guard-wip (0878cf0), reverted by c1a08c8"
+    metrics:
+      replay_turns: "resp-1798014660-1..6 (pt 3463->4320, reused 3463-4238)"
+      pinpoint: "il=11 (QSA) stage=ATTN non-finite at tail chunk n_tokens=4"
+      nan_guard_per_6turn_at_reserve_240: "multiple; at 240 safe prefill later failed UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY"
+      nan_guard_per_6turn_at_reserve_480_900: "2-3 NaN-GUARD still occur (root cause not VRAM shortage alone); higher reserve made recovery return HTTP 200 in single pass"
+      cache_slots_1: "also reproduces (not multi-slot exclusive)"
+      flag_bisect: "QWEN4_KV_V4=0 / NO_IDX_XMX / NO_QSA_XMX / NO_PF_HCACHE / PF_CPU_ATTN all still reproduce NaN"
+    root_cause: "未根治：非有限值最早在 il=11 QSA 层被观测到，但 pinpoint 只查了最后一行 token 且 CPU 参考注意力也复现，说明可能来自更早 token 行或上游 QKV/KV 同步/输入，而非单一注意力算子。0878cf0 在 NaN-GUARD 中直接 gpu_.reset_state 的回填在回放中导致 UR_RESULT_ERROR_DEVICE_LOST / xe VM worker error -12 ENOMEM 后 SIGABRT，并放宽了 quality_regression 判定，已用 c1a08c8 revert。"
+    retest_condition: "需用全 token 行（而非仅 n_tokens-1 行）的分层有限性探针定位首个非有限行号与缓冲（Q/K/V stage 或 host page 同步后），修复后在同一 resp-1798014660 回放与严格 quality_regression（含 0 NaN-GUARD 判定）下连续 3 轮通过再合入。"
   - id: PROD-033
     date: "2026-12-23"
     category: runtime
     title: "GPU expert cache 三段原子分配与失败逐步收缩兜底"
     evidence_level: end_to_end
-    status: verified_wip
+    status: verified_prod
     commit_or_branch: "fix/vram-oom-budget (ced7460, e7fb596)"
     metrics:
       retry_factor: 0.9
