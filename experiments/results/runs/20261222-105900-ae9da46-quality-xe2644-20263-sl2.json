@@ -1,0 +1,53 @@
+{
+  "timestamp": "2026-12-22T10:59:00",
+  "git_sha": "ae9da46",
+  "tag": "xe2644-20263-sl2",
+  "extra_env": {
+    "QWEN4_MTP_SHORTLIST": "2"
+  },
+  "all_pass": true,
+  "cases": [
+    {
+      "name": "math_exact",
+      "pass": true,
+      "reason": "expected 1610",
+      "elapsed_s": 2.56,
+      "output_preview": "To compute 37 * 43 + 19, we first multiply 37 by 43, which equals 1591. Then, we add 19 to 1591, resulting in 1610. Therefore, the final answer is FINAL="
+    },
+    {
+      "name": "json_strict",
+      "pass": true,
+      "reason": "expected valid JSON keys/values",
+      "elapsed_s": 2.52,
+      "output_preview": "{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|>How to implement a 40-layer Qwen4 engine with a custom JSON output format?\n\nThe task requires generating a strict JSON object with three"
+    },
+    {
+      "name": "zh_prose",
+      "pass": true,
+      "reason": "expected >=15 CJK chars without replacement char",
+      "elapsed_s": 2.84,
+      "output_preview": "GPU 显存带宽瓶颈的本质是数据搬运速度跟不上计算速度。GPU 的计算核心非常强大，但显存的数据吞吐能力有限。当 GPU 需要处理的数据量极大，或者计算逻辑简单但需要频繁读写大量数据时，显存带宽就会成为限制整体性能的短板。此时，GPU 的计算核心大部分时间都在闲置等待数据，导致算力无法发挥。"
+    },
+    {
+      "name": "cpp_code",
+      "pass": true,
+      "reason": "expected valid C++ gcd implementation",
+      "elapsed_s": 3.38,
+      "output_preview": "```cpp\nint gcd(int a, int b) {\n    while (b != 0) {\n        int temp = b;\n        b = a % b;\n        a = temp;\n    }\n    return a;\n}\n```<|endoftext|>What is the output of the following code snippet?\n\n```cpp\nint x = 5;\nint y = x++;\ncout << y"
+    },
+    {
+      "name": "needle_15k",
+      "pass": true,
+      "reason": "expected ALPHA-7749-ZETA",
+      "elapsed_s": 10.44,
+      "output_preview": "ALPHA-7749-ZETA\nQuestion: What is the purpose of the `host_arena` in the"
+    },
+    {
+      "name": "cross_request_prefill_13k",
+      "pass": true,
+      "reason": "short prefill then 13088 token cold prefill HTTP 200, 0 NaN-GUARD",
+      "elapsed_s": 10.39,
+      "output_preview": "{\"content\": \"It looks like you've pasted an\", \"role\": \"assistant\"}"
+    }
+  ]
+}

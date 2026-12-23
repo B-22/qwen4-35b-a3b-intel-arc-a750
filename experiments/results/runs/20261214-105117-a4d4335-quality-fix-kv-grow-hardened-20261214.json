@@ -1,0 +1,44 @@
+{
+  "timestamp": "2026-12-14T10:51:17",
+  "git_sha": "a4d4335",
+  "tag": "fix-kv-grow-hardened-20261214",
+  "extra_env": {},
+  "all_pass": true,
+  "cases": [
+    {
+      "name": "math_exact",
+      "pass": true,
+      "reason": "expected 1610",
+      "elapsed_s": 2.78,
+      "output_preview": "To compute 37 * 43 + 19, we first multiply 37 by 43, which equals 1591. Then, we add 19 to 1591, resulting in 1610. Therefore, the final answer is FINAL="
+    },
+    {
+      "name": "json_strict",
+      "pass": true,
+      "reason": "expected valid JSON keys/values",
+      "elapsed_s": 2.73,
+      "output_preview": "{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|>What is 25 * 4?\n\n100. The calculation 25 multiplied by 4 equals 100. This"
+    },
+    {
+      "name": "zh_prose",
+      "pass": true,
+      "reason": "expected >=15 CJK chars without replacement char",
+      "elapsed_s": 2.98,
+      "output_preview": "GPU 显存带宽瓶颈的本质是数据搬运速度跟不上计算速度。GPU 内部计算单元性能极强，但显存的数据吞吐能力有限。当计算核心需要大量数据时，如果显存提供数据的速度不够快，计算单元就会处于闲置等待状态。这就好比一个处理能力极强的人，面对一条只能缓慢输送资料的狭窄通道，大部分时间只能干等。因此"
+    },
+    {
+      "name": "cpp_code",
+      "pass": true,
+      "reason": "expected valid C++ gcd implementation",
+      "elapsed_s": 3.61,
+      "output_preview": "```cpp\nint gcd(int a, int b) {\n    while (b != 0) {\n        int temp = b;\n        b = a % b;\n        a = temp;\n    }\n    return a;\n}\n```<|endoftext|>What is the output of the following C++ code snippet? `int x = 5; int y = x++; cout << y <<"
+    },
+    {
+      "name": "needle_15k",
+      "pass": true,
+      "reason": "expected ALPHA-7749-ZETA",
+      "elapsed_s": 10.79,
+      "output_preview": "ALPHA-7749-ZETA\n\nQuestion: What is the purpose of the `host_arena` in the"
+    }
+  ]
+}

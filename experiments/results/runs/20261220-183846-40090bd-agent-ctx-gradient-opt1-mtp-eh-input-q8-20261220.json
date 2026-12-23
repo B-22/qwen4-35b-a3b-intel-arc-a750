@@ -1,0 +1,152 @@
+{
+  "timestamp": "2026-12-20T18:38:46",
+  "git_sha": "40090bd",
+  "suite": "gradient",
+  "tag": "opt1-mtp-eh-input-q8-20261220",
+  "model": "/mnt/models/linux/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+  "mtp": true,
+  "max_ctx": 131072,
+  "n_batch": 24576,
+  "n_predict": 128,
+  "extra_env": {},
+  "results": [
+    {
+      "name": "ctx_4k",
+      "kind": "gradient",
+      "target_tokens": 4096,
+      "returncode": 0,
+      "wall_s": 6.77,
+      "metrics": {
+        "input_tokens": 4096,
+        "backend": "gpu",
+        "load_s": 0.01,
+        "gpu_init_s": 1.431,
+        "prefill_tokens": 4096,
+        "prefill_s": 2.723,
+        "prefill_tok_s": 1504.25,
+        "decode_tokens": 128,
+        "decode_s": 1.773,
+        "decode_tok_s": 72.18,
+        "rss_mb": 23565,
+        "hwm_mb": 23565,
+        "vram": {
+          "total_mb": 7580,
+          "dense_mb": 1942,
+          "state_mb": 862,
+          "cache_mb": 4775,
+          "slots": 2939
+        },
+        "moe": {
+          "hits": 33201,
+          "lookups": 44160,
+          "hit_pct": 75.2,
+          "promo": 1831,
+          "prefill_gpu": 9623,
+          "cpu": 0
+        },
+        "mtp": {
+          "drafted": 69,
+          "accepted": 59,
+          "rejected": 10,
+          "acceptance_pct": 85.5,
+          "draft_s": 0.124,
+          "verify_s": 1.649,
+          "draft_ms_step": 1.797,
+          "verify_ms_step": 23.899
+        }
+      }
+    },
+    {
+      "name": "ctx_16k",
+      "kind": "gradient",
+      "target_tokens": 16384,
+      "returncode": 0,
+      "wall_s": 13.305,
+      "metrics": {
+        "input_tokens": 16384,
+        "backend": "gpu",
+        "load_s": 0.01,
+        "gpu_init_s": 1.496,
+        "prefill_tokens": 16384,
+        "prefill_s": 9.189,
+        "prefill_tok_s": 1783.02,
+        "decode_tokens": 128,
+        "decode_s": 1.764,
+        "decode_tok_s": 72.55,
+        "rss_mb": 23931,
+        "hwm_mb": 23931,
+        "vram": {
+          "total_mb": 7580,
+          "dense_mb": 1942,
+          "state_mb": 862,
+          "cache_mb": 4775,
+          "slots": 2939
+        },
+        "moe": {
+          "hits": 31578,
+          "lookups": 42880,
+          "hit_pct": 73.6,
+          "promo": 1924,
+          "prefill_gpu": 38599,
+          "cpu": 0
+        },
+        "mtp": {
+          "drafted": 67,
+          "accepted": 61,
+          "rejected": 6,
+          "acceptance_pct": 91.0,
+          "draft_s": 0.126,
+          "verify_s": 1.637,
+          "draft_ms_step": 1.881,
+          "verify_ms_step": 24.433
+        }
+      }
+    },
+    {
+      "name": "ctx_32k",
+      "kind": "gradient",
+      "target_tokens": 32768,
+      "returncode": 0,
+      "wall_s": 22.952,
+      "metrics": {
+        "input_tokens": 32768,
+        "backend": "gpu",
+        "load_s": 0.01,
+        "gpu_init_s": 1.584,
+        "prefill_tokens": 32768,
+        "prefill_s": 18.704,
+        "prefill_tok_s": 1751.95,
+        "decode_tokens": 128,
+        "decode_s": 1.802,
+        "decode_tok_s": 71.02,
+        "rss_mb": 24350,
+        "hwm_mb": 24350,
+        "vram": {
+          "total_mb": 7580,
+          "dense_mb": 1942,
+          "state_mb": 862,
+          "cache_mb": 4775,
+          "slots": 2939
+        },
+        "moe": {
+          "hits": 31775,
+          "lookups": 43520,
+          "hit_pct": 73.0,
+          "promo": 2005,
+          "prefill_gpu": 76881,
+          "cpu": 0
+        },
+        "mtp": {
+          "drafted": 68,
+          "accepted": 60,
+          "rejected": 8,
+          "acceptance_pct": 88.2,
+          "draft_s": 0.127,
+          "verify_s": 1.675,
+          "draft_ms_step": 1.868,
+          "verify_ms_step": 24.632
+        }
+      }
+    }
+  ]
+}

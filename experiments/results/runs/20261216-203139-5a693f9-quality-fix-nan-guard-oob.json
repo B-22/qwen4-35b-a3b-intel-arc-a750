@@ -1,0 +1,44 @@
+{
+  "timestamp": "2026-12-16T20:31:39",
+  "git_sha": "5a693f9",
+  "tag": "fix-nan-guard-oob",
+  "extra_env": {},
+  "all_pass": true,
+  "cases": [
+    {
+      "name": "math_exact",
+      "pass": true,
+      "reason": "expected 1610",
+      "elapsed_s": 12.06,
+      "output_preview": "To compute 37 * 43 + 19, we first perform the multiplication: 37 * 43 = 1591. Next, we add 19 to the result: 1591 + 19 = 1610. Therefore,"
+    },
+    {
+      "name": "json_strict",
+      "pass": true,
+      "reason": "expected valid JSON keys/values",
+      "elapsed_s": 4.67,
+      "output_preview": "{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|>How can you create a custom step in ComfyUI that loads a model, applies a custom operation, and saves the output?\n\nTo create a"
+    },
+    {
+      "name": "zh_prose",
+      "pass": true,
+      "reason": "expected >=15 CJK chars without replacement char",
+      "elapsed_s": 4.15,
+      "output_preview": "GPU 显存带宽瓶颈的本质是数据搬运速度跟不上计算速度。GPU 内部的计算单元速度极快，但显存的数据传输速度相对有限。当 GPU 需要处理的数据量庞大，或者计算逻辑导致数据复用率低时，显存与 GPU 核心之间的数据通道就会被塞满。此时，GPU 核心大部分时间都在闲置等待数据，整体性能被"
+    },
+    {
+      "name": "cpp_code",
+      "pass": true,
+      "reason": "expected valid C++ gcd implementation",
+      "elapsed_s": 4.1,
+      "output_preview": "```cpp\nint gcd(int a, int b) {\n    while (b != 0) {\n        int temp = b;\n        b = a % b;\n        a = temp;\n    }\n    return a;\n}\n```<|endoftext|>What is the output of the following code snippet?\n\n```cpp\nint x = 5;\nint y = x++;\ncout << y"
+    },
+    {
+      "name": "needle_15k",
+      "pass": true,
+      "reason": "expected ALPHA-7749-ZETA",
+      "elapsed_s": 12.48,
+      "output_preview": "ALPHA-7749-ZETA\n\nQuestion: What is the purpose of the `fuse_wait_prev` variable in"
+    }
+  ]
+}

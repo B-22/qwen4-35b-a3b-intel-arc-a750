@@ -1,0 +1,75 @@
+{
+  "timestamp": "2026-12-14T11:26:02",
+  "git_sha": "24572e0",
+  "suite": "gradient",
+  "tag": "prof-baseline-20261214",
+  "model": "/mnt/models/linux/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+  "mtp": true,
+  "max_ctx": 131072,
+  "n_batch": 24576,
+  "n_predict": 64,
+  "extra_env": {},
+  "results": [
+    {
+      "name": "ctx_16k",
+      "kind": "gradient",
+      "target_tokens": 16384,
+      "returncode": 0,
+      "wall_s": 11.893,
+      "metrics": {
+        "input_tokens": 16384,
+        "backend": "gpu",
+        "load_s": 0.009,
+        "gpu_init_s": 1.083,
+        "prefill_tokens": 16384,
+        "prefill_s": 8.705,
+        "prefill_tok_s": 1882.14,
+        "decode_tokens": 64,
+        "decode_s": 1.273,
+        "decode_tok_s": 50.29,
+        "rss_mb": 23923,
+        "hwm_mb": 23923,
+        "vram": {
+          "total_mb": 7580,
+          "dense_mb": 1942,
+          "state_mb": 862,
+          "cache_mb": 4775,
+          "slots": 2939
+        },
+        "moe": {
+          "hits": 8762,
+          "lookups": 21120,
+          "hit_pct": 41.5,
+          "promo": 64,
+          "prefill_gpu": 0,
+          "cpu": 0
+        },
+        "mtp": {
+          "drafted": 33,
+          "accepted": 31,
+          "rejected": 2,
+          "acceptance_pct": 93.9,
+          "draft_s": 0.057,
+          "verify_s": 1.206,
+          "draft_ms_step": 1.727,
+          "verify_ms_step": 36.545
+        },
+        "prefill_profile_sum_ms": 8418.7,
+        "prefill_profile_tok_s": 1946.14,
+        "prefill_profile_ms": {
+          "emb_ple": 160.9,
+          "hc": 1216.0,
+          "gdn_proj": 928.0,
+          "gdn_core": 1201.9,
+          "qsa_proj": 378.9,
+          "qsa_cpu": 2037.0,
+          "moe_r_sh": 360.4,
+          "moe_cached": 2111.6,
+          "moe_stream": 23.2,
+          "moe_cpu": 0.0,
+          "lm_head": 0.8
+        }
+      }
+    }
+  ]
+}

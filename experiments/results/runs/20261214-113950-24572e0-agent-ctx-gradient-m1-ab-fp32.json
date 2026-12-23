@@ -1,0 +1,108 @@
+{
+  "timestamp": "2026-12-14T11:39:50",
+  "git_sha": "24572e0",
+  "suite": "gradient",
+  "tag": "m1-ab-fp32",
+  "model": "/mnt/models/linux/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+  "mtp": true,
+  "max_ctx": 131072,
+  "n_batch": 24576,
+  "n_predict": 128,
+  "extra_env": {
+    "QWEN4_NO_GDN_FP16": "1"
+  },
+  "results": [
+    {
+      "name": "ctx_16k",
+      "kind": "gradient",
+      "target_tokens": 16384,
+      "returncode": 0,
+      "wall_s": 12.458,
+      "metrics": {
+        "input_tokens": 16384,
+        "backend": "gpu",
+        "load_s": 0.009,
+        "gpu_init_s": 1.037,
+        "prefill_tokens": 16384,
+        "prefill_s": 8.684,
+        "prefill_tok_s": 1886.76,
+        "decode_tokens": 128,
+        "decode_s": 1.885,
+        "decode_tok_s": 67.89,
+        "rss_mb": 23929,
+        "hwm_mb": 23929,
+        "vram": {
+          "total_mb": 7580,
+          "dense_mb": 1942,
+          "state_mb": 862,
+          "cache_mb": 4775,
+          "slots": 2939
+        },
+        "moe": {
+          "hits": 33118,
+          "lookups": 45120,
+          "hit_pct": 73.4,
+          "promo": 2036,
+          "prefill_gpu": 0,
+          "cpu": 0
+        },
+        "mtp": {
+          "drafted": 70,
+          "accepted": 57,
+          "rejected": 13,
+          "acceptance_pct": 81.4,
+          "draft_s": 0.13,
+          "verify_s": 1.729,
+          "draft_ms_step": 1.857,
+          "verify_ms_step": 24.7
+        }
+      }
+    },
+    {
+      "name": "ctx_32k",
+      "kind": "gradient",
+      "target_tokens": 32768,
+      "returncode": 0,
+      "wall_s": 21.587,
+      "metrics": {
+        "input_tokens": 32768,
+        "backend": "gpu",
+        "load_s": 0.01,
+        "gpu_init_s": 1.131,
+        "prefill_tokens": 32768,
+        "prefill_s": 17.681,
+        "prefill_tok_s": 1853.25,
+        "decode_tokens": 128,
+        "decode_s": 1.922,
+        "decode_tok_s": 66.58,
+        "rss_mb": 24348,
+        "hwm_mb": 24348,
+        "vram": {
+          "total_mb": 7580,
+          "dense_mb": 1942,
+          "state_mb": 862,
+          "cache_mb": 4775,
+          "slots": 2939
+        },
+        "moe": {
+          "hits": 32620,
+          "lookups": 45120,
+          "hit_pct": 72.3,
+          "promo": 2202,
+          "prefill_gpu": 0,
+          "cpu": 0
+        },
+        "mtp": {
+          "drafted": 70,
+          "accepted": 57,
+          "rejected": 13,
+          "acceptance_pct": 81.4,
+          "draft_s": 0.131,
+          "verify_s": 1.767,
+          "draft_ms_step": 1.871,
+          "verify_ms_step": 25.243
+        }
+      }
+    }
+  ]
+}

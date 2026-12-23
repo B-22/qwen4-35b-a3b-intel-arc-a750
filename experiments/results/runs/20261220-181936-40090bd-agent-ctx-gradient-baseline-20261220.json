@@ -1,0 +1,197 @@
+{
+  "timestamp": "2026-12-20T18:19:36",
+  "git_sha": "40090bd",
+  "suite": "gradient",
+  "tag": "baseline-20261220",
+  "model": "/mnt/models/linux/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+  "mtp": true,
+  "max_ctx": 131072,
+  "n_batch": 24576,
+  "n_predict": 128,
+  "extra_env": {},
+  "results": [
+    {
+      "name": "ctx_4k",
+      "kind": "gradient",
+      "target_tokens": 4096,
+      "returncode": 0,
+      "wall_s": 7.915,
+      "metrics": {
+        "input_tokens": 4096,
+        "backend": "gpu",
+        "load_s": 0.01,
+        "gpu_init_s": 1.11,
+        "prefill_tokens": 4096,
+        "prefill_s": 3.505,
+        "prefill_tok_s": 1168.7,
+        "decode_tokens": 128,
+        "decode_s": 2.331,
+        "decode_tok_s": 54.92,
+        "rss_mb": 23563,
+        "hwm_mb": 23563,
+        "vram": {
+          "total_mb": 7580,
+          "dense_mb": 1942,
+          "state_mb": 862,
+          "cache_mb": 4775,
+          "slots": 2939
+        },
+        "moe": {
+          "hits": 21885,
+          "lookups": 41920,
+          "hit_pct": 52.2,
+          "promo": 64,
+          "prefill_gpu": 9623,
+          "cpu": 0
+        },
+        "mtp": {
+          "drafted": 65,
+          "accepted": 62,
+          "rejected": 3,
+          "acceptance_pct": 95.4,
+          "draft_s": 0.106,
+          "verify_s": 2.179,
+          "draft_ms_step": 1.631,
+          "verify_ms_step": 33.523
+        },
+        "prefill_profile_sum_ms": 2944.0,
+        "prefill_profile_tok_s": 1391.28,
+        "prefill_profile_ms": {
+          "emb_ple": 342.4,
+          "hc": 426.7,
+          "gdn_proj": 278.4,
+          "gdn_core": 404.2,
+          "qsa_proj": 93.9,
+          "qsa_cpu": 422.8,
+          "moe_r_sh": 99.1,
+          "moe_cached": 711.7,
+          "moe_stream": 163.9,
+          "moe_cpu": 0.0,
+          "lm_head": 0.8
+        }
+      }
+    },
+    {
+      "name": "ctx_16k",
+      "kind": "gradient",
+      "target_tokens": 16384,
+      "returncode": 0,
+      "wall_s": 14.233,
+      "metrics": {
+        "input_tokens": 16384,
+        "backend": "gpu",
+        "load_s": 0.01,
+        "gpu_init_s": 1.341,
+        "prefill_tokens": 16384,
+        "prefill_s": 9.474,
+        "prefill_tok_s": 1729.36,
+        "decode_tokens": 128,
+        "decode_s": 2.54,
+        "decode_tok_s": 50.39,
+        "rss_mb": 23921,
+        "hwm_mb": 23921,
+        "vram": {
+          "total_mb": 7580,
+          "dense_mb": 1942,
+          "state_mb": 862,
+          "cache_mb": 4775,
+          "slots": 2939
+        },
+        "moe": {
+          "hits": 19428,
+          "lookups": 43200,
+          "hit_pct": 45.0,
+          "promo": 64,
+          "prefill_gpu": 38599,
+          "cpu": 0
+        },
+        "mtp": {
+          "drafted": 67,
+          "accepted": 60,
+          "rejected": 7,
+          "acceptance_pct": 89.6,
+          "draft_s": 0.113,
+          "verify_s": 2.379,
+          "draft_ms_step": 1.687,
+          "verify_ms_step": 35.507
+        },
+        "prefill_profile_sum_ms": 9071.4,
+        "prefill_profile_tok_s": 1806.12,
+        "prefill_profile_ms": {
+          "emb_ple": 187.2,
+          "hc": 1313.4,
+          "gdn_proj": 832.2,
+          "gdn_core": 1116.3,
+          "qsa_proj": 344.6,
+          "qsa_cpu": 2067.9,
+          "moe_r_sh": 362.9,
+          "moe_cached": 2715.2,
+          "moe_stream": 130.9,
+          "moe_cpu": 0.0,
+          "lm_head": 0.8
+        }
+      }
+    },
+    {
+      "name": "ctx_32k",
+      "kind": "gradient",
+      "target_tokens": 32768,
+      "returncode": 0,
+      "wall_s": 23.599,
+      "metrics": {
+        "input_tokens": 32768,
+        "backend": "gpu",
+        "load_s": 0.01,
+        "gpu_init_s": 1.299,
+        "prefill_tokens": 32768,
+        "prefill_s": 18.843,
+        "prefill_tok_s": 1738.98,
+        "decode_tokens": 128,
+        "decode_s": 2.57,
+        "decode_tok_s": 49.8,
+        "rss_mb": 24351,
+        "hwm_mb": 24351,
+        "vram": {
+          "total_mb": 7580,
+          "dense_mb": 1942,
+          "state_mb": 862,
+          "cache_mb": 4775,
+          "slots": 2939
+        },
+        "moe": {
+          "hits": 19343,
+          "lookups": 43200,
+          "hit_pct": 44.8,
+          "promo": 64,
+          "prefill_gpu": 76881,
+          "cpu": 0
+        },
+        "mtp": {
+          "drafted": 67,
+          "accepted": 60,
+          "rejected": 7,
+          "acceptance_pct": 89.6,
+          "draft_s": 0.118,
+          "verify_s": 2.406,
+          "draft_ms_step": 1.761,
+          "verify_ms_step": 35.91
+        },
+        "prefill_profile_sum_ms": 18272.9,
+        "prefill_profile_tok_s": 1793.26,
+        "prefill_profile_ms": {
+          "emb_ple": 319.7,
+          "hc": 2590.1,
+          "gdn_proj": 1829.7,
+          "gdn_core": 2172.8,
+          "qsa_proj": 740.4,
+          "qsa_cpu": 4547.6,
+          "moe_r_sh": 707.8,
+          "moe_cached": 5318.6,
+          "moe_stream": 45.4,
+          "moe_cpu": 0.0,
+          "lm_head": 0.8
+        }
+      }
+    }
+  ]
+}

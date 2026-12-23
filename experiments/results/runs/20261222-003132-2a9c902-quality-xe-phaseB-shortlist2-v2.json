@@ -1,0 +1,53 @@
+{
+  "timestamp": "2026-12-22T00:31:32",
+  "git_sha": "2a9c902",
+  "tag": "xe-phaseB-shortlist2-v2",
+  "extra_env": {
+    "QWEN4_MTP_SHORTLIST": "2"
+  },
+  "all_pass": true,
+  "cases": [
+    {
+      "name": "math_exact",
+      "pass": true,
+      "reason": "expected 1610",
+      "elapsed_s": 11.78,
+      "output_preview": "To compute 37 * 43 + 19, we first perform the multiplication: 37 * 43 = 1591. Next, we add 19 to the result: 1591 + 19 = 1610. Therefore,"
+    },
+    {
+      "name": "json_strict",
+      "pass": true,
+      "reason": "expected valid JSON keys/values",
+      "elapsed_s": 4.23,
+      "output_preview": "{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|>How to implement the JSON object described in the user instruction?\n<think>The user wants a JSON object with keys engine (string \"qwen4\"),"
+    },
+    {
+      "name": "zh_prose",
+      "pass": true,
+      "reason": "expected >=15 CJK chars without replacement char",
+      "elapsed_s": 4.02,
+      "output_preview": "GPU 显存带宽瓶颈是指 GPU 核心处理数据的速度远快于从显存中读取数据的速度，导致核心经常处于“等待数据”的空转状态。\n\n通俗来说，这就像是一个胃口极大的人（GPU 核心）面对一条狭窄的输水管道（显存带宽），因为水流速度跟不上他的进食速度，所以他大部分时间都在饿着肚子干"
+    },
+    {
+      "name": "cpp_code",
+      "pass": true,
+      "reason": "expected valid C++ gcd implementation",
+      "elapsed_s": 3.98,
+      "output_preview": "```cpp\nint gcd(int a, int b) {\n    while (b != 0) {\n        int temp = b;\n        b = a % b;\n        a = temp;\n    }\n    return a;\n}\n```\n```\n\n// Note: This implementation assumes non-negative integers. For negative inputs, take absolute val"
+    },
+    {
+      "name": "needle_15k",
+      "pass": true,
+      "reason": "expected ALPHA-7749-ZETA",
+      "elapsed_s": 11.14,
+      "output_preview": "ALPHA-7749-ZETA\n<|endoftext|>#include <sycl/sycl.hpp>\n#include <sycl/ext"
+    },
+    {
+      "name": "cross_request_prefill_13k",
+      "pass": true,
+      "reason": "short prefill then 13088 token cold prefill HTTP 200, 0 NaN-GUARD",
+      "elapsed_s": 10.84,
+      "output_preview": "{\"content\": \"The Greek alphabet has **24 letters\", \"role\": \"assistant\"}"
+    }
+  ]
+}

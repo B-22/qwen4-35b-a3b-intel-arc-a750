@@ -1,0 +1,51 @@
+{
+  "timestamp": "2026-12-22T00:16:26",
+  "git_sha": "2a9c902",
+  "tag": "xe-phaseA-u64uc-l1l3",
+  "extra_env": {},
+  "all_pass": true,
+  "cases": [
+    {
+      "name": "math_exact",
+      "pass": true,
+      "reason": "expected 1610",
+      "elapsed_s": 2.74,
+      "output_preview": "To compute 37 * 43 + 19, we first multiply 37 by 43, which equals 1591. Then, we add 19 to 1591, resulting in 1610. Therefore, the final answer is FINAL="
+    },
+    {
+      "name": "json_strict",
+      "pass": true,
+      "reason": "expected valid JSON keys/values",
+      "elapsed_s": 2.65,
+      "output_preview": "{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|>What is the exact JSON object that must be produced?\n\n{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|>#"
+    },
+    {
+      "name": "zh_prose",
+      "pass": true,
+      "reason": "expected >=15 CJK chars without replacement char",
+      "elapsed_s": 3.01,
+      "output_preview": "GPU 显存带宽瓶颈是指 GPU 核心处理数据的速度远快于显存提供数据的速度，导致核心经常处于“等待数据”的闲置状态。\n\n通俗来说，这就像“水管太细导致水龙头出水慢”：GPU 核心是需求极大的水龙头，显存带宽是输送数据的水管，当水管的输送速度赶不上核心的吞吐需求时，"
+    },
+    {
+      "name": "cpp_code",
+      "pass": true,
+      "reason": "expected valid C++ gcd implementation",
+      "elapsed_s": 3.59,
+      "output_preview": "```cpp\nint gcd(int a, int b) {\n    while (b != 0) {\n        int temp = b;\n        b = a % b;\n        a = temp;\n    }\n    return a;\n}\n```<|endoftext|>What is the result of calling `gcd(48, 18)`?\n\nThe result is 6. The function repeatedly repl"
+    },
+    {
+      "name": "needle_15k",
+      "pass": true,
+      "reason": "expected ALPHA-7749-ZETA",
+      "elapsed_s": 10.72,
+      "output_preview": "ALPHA-7749-ZETA\nQuestion: What is the purpose of the `host_arena` in the"
+    },
+    {
+      "name": "cross_request_prefill_13k",
+      "pass": true,
+      "reason": "short prefill then 13088 token cold prefill HTTP 200, 0 NaN-GUARD",
+      "elapsed_s": 10.79,
+      "output_preview": "{\"content\": \"The Greek alphabet repeated over and over again\", \"role\": \"assistant\"}"
+    }
+  ]
+}

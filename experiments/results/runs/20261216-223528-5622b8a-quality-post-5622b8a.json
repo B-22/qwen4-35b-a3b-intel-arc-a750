@@ -1,0 +1,44 @@
+{
+  "timestamp": "2026-12-16T22:35:28",
+  "git_sha": "5622b8a",
+  "tag": "post-5622b8a",
+  "extra_env": {},
+  "all_pass": true,
+  "cases": [
+    {
+      "name": "math_exact",
+      "pass": true,
+      "reason": "expected 1610",
+      "elapsed_s": 12.59,
+      "output_preview": "To compute 37 * 43 + 19, we first perform the multiplication: 37 * 43 = 1591. Next, we add 19 to the result: 1591 + 19 = 1610. Therefore,"
+    },
+    {
+      "name": "json_strict",
+      "pass": true,
+      "reason": "expected valid JSON keys/values",
+      "elapsed_s": 4.72,
+      "output_preview": "{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|>What is the minimum number of characters in a valid JSON object with keys 'engine', 'layers', and 'ok' as specified?\n\n{\"engine"
+    },
+    {
+      "name": "zh_prose",
+      "pass": true,
+      "reason": "expected >=15 CJK chars without replacement char",
+      "elapsed_s": 4.38,
+      "output_preview": "GPU 显存带宽瓶颈的本质是数据搬运速度跟不上计算速度。GPU 内部计算单元性能极强，但显存的数据吞吐能力有限。当计算核心需要大量数据时，如果显存带宽不够，核心就会处于闲置等待状态，导致整体性能无法提升。因此，通俗的解释需要围绕“计算快但数据运送慢”以及“核心等待导致性能浪费"
+    },
+    {
+      "name": "cpp_code",
+      "pass": true,
+      "reason": "expected valid C++ gcd implementation",
+      "elapsed_s": 4.59,
+      "output_preview": "```cpp\nint gcd(int a, int b) {\n    while (b != 0) {\n        int temp = b;\n        b = a % b;\n        a = temp;\n    }\n    return a;\n}\n```\n```\n\nThe provided C++ function implements Euclid's algorithm to compute the greatest common divisor (GC"
+    },
+    {
+      "name": "needle_15k",
+      "pass": true,
+      "reason": "expected ALPHA-7749-ZETA",
+      "elapsed_s": 12.19,
+      "output_preview": "ALPHA-7749-ZETA\n\nQuestion: What is the purpose of the `fuse_wait_prev` variable in"
+    }
+  ]
+}

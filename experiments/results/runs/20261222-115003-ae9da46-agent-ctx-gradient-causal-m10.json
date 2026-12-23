@@ -1,0 +1,116 @@
+{
+  "timestamp": "2026-12-22T11:50:03",
+  "git_sha": "ae9da46",
+  "suite": "gradient",
+  "tag": "causal-m10",
+  "model": "/mnt/models/linux/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+  "mtp": true,
+  "max_ctx": 131072,
+  "n_batch": 24576,
+  "n_predict": 256,
+  "extra_env": {
+    "QWEN4_MTP_SHORTLIST": "2",
+    "QWEN4_GDN_FP16": "1",
+    "QWEN4_LM_HEAD_Q4": "1",
+    "QWEN4_KV_V4": "1",
+    "QWEN4_QSA_CHUNK": "256",
+    "QWEN4_KV_GROW_MAX_PAGES": "4",
+    "QWEN4_QSA_HCACHE_BLOCKS": "2048",
+    "QWEN4_MTP_PRELOAD": "1",
+    "QWEN4_MTP_ADAPT_MARGIN": "10"
+  },
+  "results": [
+    {
+      "name": "ctx_32k",
+      "kind": "gradient",
+      "target_tokens": 32768,
+      "returncode": 0,
+      "wall_s": 22.155,
+      "metrics": {
+        "input_tokens": 32768,
+        "backend": "gpu",
+        "load_s": 0.008,
+        "gpu_init_s": 1.008,
+        "prefill_tokens": 32768,
+        "prefill_s": 17.012,
+        "prefill_tok_s": 1926.18,
+        "decode_tokens": 256,
+        "decode_s": 3.407,
+        "decode_tok_s": 75.14,
+        "rss_mb": 24368,
+        "hwm_mb": 24368,
+        "vram": {
+          "total_mb": 7619,
+          "dense_mb": 1939,
+          "state_mb": 869,
+          "cache_mb": 4811,
+          "slots": 2961
+        },
+        "moe": {
+          "hits": 79133,
+          "lookups": 96320,
+          "hit_pct": 82.2,
+          "promo": 1685,
+          "prefill_gpu": 0,
+          "cpu": 0
+        },
+        "mtp": {
+          "drafted": 173,
+          "accepted": 128,
+          "rejected": 45,
+          "acceptance_pct": 74.0,
+          "draft_s": 0.211,
+          "verify_s": 3.168,
+          "draft_ms_step": 1.22,
+          "verify_ms_step": 18.312
+        }
+      }
+    },
+    {
+      "name": "ctx_72939",
+      "kind": "gradient",
+      "target_tokens": 72939,
+      "returncode": 0,
+      "wall_s": 42.598,
+      "metrics": {
+        "input_tokens": 72939,
+        "backend": "gpu",
+        "load_s": 0.008,
+        "gpu_init_s": 0.998,
+        "prefill_tokens": 72939,
+        "prefill_s": 37.551,
+        "prefill_tok_s": 1942.38,
+        "decode_tokens": 256,
+        "decode_s": 3.31,
+        "decode_tok_s": 77.33,
+        "rss_mb": 25182,
+        "hwm_mb": 25182,
+        "vram": {
+          "total_mb": 7619,
+          "dense_mb": 1939,
+          "state_mb": 869,
+          "cache_mb": 4811,
+          "slots": 2961
+        },
+        "moe": {
+          "hits": 76227,
+          "lookups": 92800,
+          "hit_pct": 82.1,
+          "promo": 1296,
+          "prefill_gpu": 0,
+          "cpu": 0
+        },
+        "mtp": {
+          "drafted": 163,
+          "accepted": 129,
+          "rejected": 34,
+          "acceptance_pct": 79.1,
+          "draft_s": 0.204,
+          "verify_s": 3.106,
+          "draft_ms_step": 1.252,
+          "verify_ms_step": 19.055
+        }
+      }
+    }
+  ]
+}

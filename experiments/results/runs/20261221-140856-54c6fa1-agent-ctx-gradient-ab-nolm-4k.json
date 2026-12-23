@@ -1,0 +1,62 @@
+{
+  "timestamp": "2026-12-21T14:08:56",
+  "git_sha": "54c6fa1",
+  "suite": "gradient",
+  "tag": "ab-nolm-4k",
+  "model": "/mnt/models/linux/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+  "mtp": true,
+  "max_ctx": 131072,
+  "n_batch": 24576,
+  "n_predict": 256,
+  "extra_env": {
+    "QWEN4_LM_MIN_TOKENS": "24576"
+  },
+  "results": [
+    {
+      "name": "ctx_4k",
+      "kind": "gradient",
+      "target_tokens": 4096,
+      "returncode": 0,
+      "wall_s": 13.761,
+      "metrics": {
+        "input_tokens": 4096,
+        "backend": "gpu",
+        "load_s": 0.01,
+        "gpu_init_s": 1.533,
+        "prefill_tokens": 4096,
+        "prefill_s": 7.904,
+        "prefill_tok_s": 518.21,
+        "decode_tokens": 256,
+        "decode_s": 3.441,
+        "decode_tok_s": 74.41,
+        "rss_mb": 21087,
+        "hwm_mb": 21087,
+        "vram": {
+          "total_mb": 7580,
+          "dense_mb": 1942,
+          "state_mb": 862,
+          "cache_mb": 4775,
+          "slots": 2939
+        },
+        "moe": {
+          "hits": 74446,
+          "lookups": 90240,
+          "hit_pct": 82.5,
+          "promo": 3478,
+          "prefill_gpu": 6232,
+          "cpu": 3418
+        },
+        "mtp": {
+          "drafted": 141,
+          "accepted": 115,
+          "rejected": 26,
+          "acceptance_pct": 81.6,
+          "draft_s": 0.249,
+          "verify_s": 3.19,
+          "draft_ms_step": 1.766,
+          "verify_ms_step": 22.624
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,58 @@
+{
+  "timestamp": "2026-12-22T13:00:18",
+  "git_sha": "ae9da46",
+  "tag": "final-verify2",
+  "extra_env": {
+    "QWEN4_MTP_SHORTLIST": "2",
+    "QWEN4_GDN_FP16": "1",
+    "QWEN4_LM_HEAD_Q4": "1",
+    "QWEN4_KV_V4": "1",
+    "QWEN4_MTP_PRELOAD": "1",
+    "QWEN4_VRAM_RESERVE_MB": "240"
+  },
+  "all_pass": true,
+  "cases": [
+    {
+      "name": "math_exact",
+      "pass": true,
+      "reason": "expected 1610",
+      "elapsed_s": 2.67,
+      "output_preview": "To compute 37 * 43 + 19, we first multiply 37 by 43, which equals 1591. Then, we add 19 to 1591, resulting in 1610. Therefore, the final answer is FINAL="
+    },
+    {
+      "name": "json_strict",
+      "pass": true,
+      "reason": "expected valid JSON keys/values",
+      "elapsed_s": 2.57,
+      "output_preview": "{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|>How many layers does the Qwen4 model have?\n\nThe Qwen4 model has 40 layers. This is a standard architectural parameter for"
+    },
+    {
+      "name": "zh_prose",
+      "pass": true,
+      "reason": "expected >=15 CJK chars without replacement char",
+      "elapsed_s": 2.93,
+      "output_preview": "GPU 显存带宽瓶颈的本质是数据搬运速度跟不上计算速度。GPU 内部的核心计算单元性能极强，每秒能完成海量运算，但数据需要从显存中读取并送入核心。显存带宽决定了单位时间内能搬运的数据总量。当计算单元处理数据的速度远大于显存搬运数据的速度时，计算单元大部分时间都在闲置等待数据，导致整体性能"
+    },
+    {
+      "name": "cpp_code",
+      "pass": true,
+      "reason": "expected valid C++ gcd implementation",
+      "elapsed_s": 3.38,
+      "output_preview": "```cpp\nint gcd(int a, int b) {\n    while (b != 0) {\n        int temp = b;\n        b = a % b;\n        a = temp;\n    }\n    return a;\n}\n```\n```\n\nThis function implements Euclid's algorithm iteratively. It repeatedly replaces `a` with `b` and `"
+    },
+    {
+      "name": "needle_15k",
+      "pass": true,
+      "reason": "expected ALPHA-7749-ZETA",
+      "elapsed_s": 10.31,
+      "output_preview": "ALPHA-7749-ZETA\n\nQuestion: What is the exact SECRET_AUDIT_CODE mentioned in the comment above"
+    },
+    {
+      "name": "cross_request_prefill_13k",
+      "pass": true,
+      "reason": "short prefill then 13088 token cold prefill HTTP 200, 0 NaN-GUARD",
+      "elapsed_s": 10.44,
+      "output_preview": "{\"content\": \"It looks like you've pasted an\", \"role\": \"assistant\"}"
+    }
+  ]
+}
