@@ -779,6 +779,11 @@ experiments:
     metrics:
       retry_factor: 0.9
       minimum_slots: 32
-      build: "qwen4_engine and qwen4_server passed"
-    root_cause: "SYCL free_memory 高估可分配余量，且三段 expert cache 只做一次局部 85% 回退，失败时可能留下部分分配。"
-    retest_condition: "独占 GPU 下完成 6000 MiB 自动收缩、默认长上下文及 quality_regression.py 6/6 验收。"
+      quality_regression: "6/6 ALL PASS (prod033_verify4_r3)"
+      decode_4k_tok_s: 82.31
+      prefill_4k_tok_s: 1461.81
+      effective_cache_mib: 5052
+      moe_slots: 3109
+      shrink_log: "req_cache=5487 MiB -> effective_cache=5052 MiB; prior server log records allocation failure/retry"
+    root_cause: "SYCL free_memory 的 free_now=5727 MiB 是驱动报告值，不等于 malloc_device 可分配上限；QWEN4_VRAM_RESERVE_MB=240 已生效（5727-5487），而日志 reserve_mb=211 是静态窗口保留字段。分段 expert cache 首次申请失败后按 0.9 递减并释放后重试，最终 5052 MiB/3109 槽启动。"
+    retest_condition: "需要一次可控超量申请日志直接证明本次独占测试触发逐步重试；本轮 7000 MiB 参数被预算上限钳到 5596 MiB，未触发重试。"
