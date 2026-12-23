@@ -1080,6 +1080,7 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
             for (float x : v) if (std::isfinite(x)) return true;
             return false;
         };
+        bool recovery_no_mtp = false;
         if (!has_finite_logits(logits_)) {
             std::fprintf(stderr,
                 "[NaN-GUARD] non-finite logits after prefill (pt=%zu reused=%d slot=%zu n_pos=%d); resetting and retrying with safe prefill\n",
@@ -1104,10 +1105,11 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
             if (speculating) {
                 draft_prompt = s.draft->checkpoint();
 #ifdef QWEN4_ENABLE_SYCL
-                if (use_gpu_ && !std::getenv("QWEN4_NO_MTP_GPU")) {
-                    gpu_draft = gpu_.mtp_draft_sync(s.draft->qsa_state(), s.draft->position(), gpu_draft_prefix_);
-                    gpu_draft_prefix_ = gpu_draft ? s.draft->position() : 0;
-                }
+                // The failed prefill may have left the GPU draft caches in an
+                // inconsistent state; recovery uses plain decode for this turn.
+                recovery_no_mtp = true;
+                gpu_draft = false;
+                s.live_prefix_valid = false;
 #endif
             }
         }
@@ -1126,9 +1128,17 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
         };
         int32_t next = sampler.sample(logits_);
         int32_t pending = -1;
+        auto plain_decode_one = [&]() {
+            ForwardCapture c;
+            TopK5 t;
+            if (sampler.plain_greedy()) c.topk = &t;
+            forward(&next, 1, logits_.data(), c);
+            record_history(&next, 1);
+            next = c.topk_filled ? t.id[0] : sampler.sample(logits_);
+        };
         // Adaptive MTP: empirical breakeven on A750 is a > T_MTP/T_normal - 1 (~36%).
         // Pause MTP for the remainder of the turn if EMA acceptance drops below 32% after >=20 steps.
-        bool mtp_active = speculating;
+        bool mtp_active = speculating && !recovery_no_mtp;
         const bool adaptive_mtp = speculating && !std::getenv("QWEN4_NO_ADAPTIVE_MTP");
         double mtp_ema = 0.65;
         int32_t mtp_steps_seen = 0;
@@ -1137,15 +1147,23 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
         int32_t last_kept = 0;
         bool mtp_out_of_sync = false;
         bool truncated_window = false;
+        auto disable_mtp_and_plain = [&](const char * reason) {
+            std::fprintf(stderr, "[MTP-GUARD] %s; continuing with plain decode\n", reason);
+            mtp_active = false;
+            gpu_draft = false;
+            mtp_out_of_sync = true;
+            s.live_prefix_valid = false;
+            gpu_draft_prefix_ = 0;
+            pending = -1;
+            plain_decode_one();
+        };
         while (publish(next)) {
             ForwardCapture capture;
             TopK5 first, second;
             if (sampler.plain_greedy()) capture.topk = &first;
             if (!mtp_active) {
                 if (speculating) mtp_out_of_sync = true;
-                forward(&next, 1, logits_.data(), capture);
-                record_history(&next, 1);
-                next = capture.topk_filled ? first.id[0] : sampler.sample(logits_);
+                plain_decode_one();
                 continue;
             }
 #ifdef QWEN4_ENABLE_SYCL
@@ -1158,8 +1176,16 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
                 const int32_t draft_count = pending >= 0 ? 2 : 1;
                 const float * residuals = verified_on_gpu ? nullptr : residuals_.data();
                 const int32_t remaining = options.max_tokens - result.completion_tokens;
-                const auto win = gpu_.mtp_verify_window(s.state, draft_input, draft_count, residuals,
-                                                        remaining, &s.state.ple);
+                Qwen4GpuEngine::MtpWindow win;
+                try {
+                    win = gpu_.mtp_verify_window(s.state, draft_input, draft_count, residuals,
+                                                 remaining, &s.state.ple);
+                } catch (const std::exception &e) {
+                    const std::string msg = e.what();
+                    if (msg.find("draft failed") == std::string::npos) throw;
+                    disable_mtp_and_plain(msg.c_str());
+                    continue;
+                }
                 verified_on_gpu = true;
                 if (win.width == 4) {
                     ++mtp_wide;
@@ -1220,7 +1246,10 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
             if (gpu_draft) {
                 const float * residuals = verified_on_gpu ? nullptr : residuals_.data();
                 proposal = gpu_.mtp_draft_step(draft_input, residuals, draft_count, draft_logits_ptr, &s.state.ple);
-                if (proposal < 0) throw std::runtime_error("the GPU MTP draft failed");
+                if (proposal < 0) {
+                    disable_mtp_and_plain("the GPU MTP draft failed");
+                    continue;
+                }
                 verified_on_gpu = true;
             } else
 #endif
