@@ -772,18 +772,20 @@ experiments:
   - id: PROD-033
     date: "2026-12-23"
     category: runtime
-    title: "GPU expert cache 分段分配失败后的完整释放与逐步收缩重试"
+    title: "GPU expert cache 三段原子分配与失败逐步收缩兜底"
     evidence_level: end_to_end
     status: verified_wip
-    commit_or_branch: "fix/vram-oom-budget"
+    commit_or_branch: "fix/vram-oom-budget (ced7460, e7fb596)"
     metrics:
       retry_factor: 0.9
       minimum_slots: 32
-      quality_regression: "6/6 ALL PASS (prod033_verify4_r3)"
+      prod_default_slots: 3339
+      prod_default_effective_cache_mib: 5425
+      quality_regression: "6/6 ALL PASS (prod033_verify4_r3, QWEN4_MTP_PRELOAD=0)"
       decode_4k_tok_s: 82.31
       prefill_4k_tok_s: 1461.81
-      effective_cache_mib: 5052
-      moe_slots: 3109
-      shrink_log: "req_cache=5487 MiB -> effective_cache=5052 MiB; prior server log records allocation failure/retry"
-    root_cause: "SYCL free_memory 的 free_now=5727 MiB 是驱动报告值，不等于 malloc_device 可分配上限；QWEN4_VRAM_RESERVE_MB=240 已生效（5727-5487），而日志 reserve_mb=211 是静态窗口保留字段。分段 expert cache 首次申请失败后按 0.9 递减并释放后重试，最终 5052 MiB/3109 槽启动。"
-    retest_condition: "需要一次可控超量申请日志直接证明本次独占测试触发逐步重试；本轮 7000 MiB 参数被预算上限钳到 5596 MiB，未触发重试。"
+      decode_32k_tok_s: 81.85
+      oversize_7000_mib_clamped_mib: 5596
+      oversize_7000_mib_allocated_slots: 3443
+    root_cause: "原实现三段 expert cache 各自申请，单段 malloc_device 失败仅做一次 85% 回退，可能造成三段大小不一致与槽位表混乱。改为整组原子申请：失败释放全部已分配块并按 0.9 递减重试（最低 32 槽），并打印 effective_cache 与实际槽位。注意 req_cache 先被 min(vram_cache_mb, free_now - QWEN4_VRAM_RESERVE_MB) 钳位，因此生产默认 (reserve=240, PRELOAD=0) 正常落到 3339 槽；显式 7000 MiB 也被钳到 5596 MiB 且一次分配成功，逐步重试分支尚未被真实 malloc 失败触发（首轮回归中的 3109 槽系未关 MTP_PRELOAD 扣除草稿专家权重所致，非重试结果）。"
+    retest_condition: "需通过故障注入或并发显存压力让三段 malloc_device 首次返回空指针，直接验证 0.9 递减重试与部分释放路径；另需关注首轮 lazy 分配若超预留仍可能 OOM（重试仅覆盖启动 chunk 分配阶段）。"
