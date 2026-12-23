@@ -732,7 +732,7 @@ ChatPrompt make_prompt(const json & messages, const std::string & effort, const 
     if (effort == "off") {
         push_text_tok(marker.end_think);
         // Required tool calls in a non-thinking turn continue inside the native call tag.
-        // if (tools.required) push_text_tok(marker.tool);
+        if (tools.required) push_text_tok(marker.tool);
     }
     // Keep the first large tool result when an agent rewinds to its initial investigation,
     // plus the two most recent results. Each distinct checkpoint owns a recurrent state.
@@ -912,27 +912,9 @@ ChatRequest parse_request(const std::string & body, const std::string & model_id
     return parse_chat_data(data, model_id, max_ctx, tok, marker, session);
 }
 
-// Repeated device-memory exhaustion leaves the engine wedged: every later request keeps
-// failing until the process restarts. Exit once it happens twice in a row so systemd can
-// bring up a clean instance instead of leaving the service permanently broken.
-void watchdog_device_oom(std::string_view message) {
-    if (message.find("OUT_OF_DEVICE_MEMORY") == std::string_view::npos) return;
-    static std::atomic<int64_t> last_oom_ms{0};
-    static std::atomic<int> streak{0};
-    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (now_ms - last_oom_ms.load() > 120000) streak = 0;
-    last_oom_ms = now_ms;
-    if (++streak < 2) return;
-    std::fprintf(stderr, "[DEVICE-OOM] device memory exhausted twice in a row; restarting in 5 s for a clean state\n");
-    std::thread([] {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-        std::_Exit(75);
-    }).detach();
-}
-
 // Keep an incomplete UTF-8 character buffered until the next token.
-size_t complete_utf8_prefix(const std::string & bytes, size_t count) {    if (count == 0) return 0;
+size_t complete_utf8_prefix(const std::string & bytes, size_t count) {
+    if (count == 0) return 0;
     size_t lead = count - 1;
     while (lead > 0 && (static_cast<unsigned char>(bytes[lead]) & 0xC0u) == 0x80u) --lead;
     const auto byte = static_cast<unsigned char>(bytes[lead]);
@@ -952,7 +934,7 @@ public:
                std::string id, Send send = {}, SendCall send_call = {})
         : tok_(tok), marker_(marker), stops_(req.stops), tools_(req.tools), id_(std::move(id)),
           send_(std::move(send)), send_call_(std::move(send_call)), thinking_(req.thinking),
-          in_tool_(false) {}
+          in_tool_(req.tools.required && !req.thinking) {}
 
     bool token(int32_t id) {
         if (id == marker_.start || id == marker_.end) return false;
@@ -999,65 +981,10 @@ public:
     }
 
     bool finish(FinishReason reason) {
-        // Qwen4 occasionally stops right after the tool body at EOS without emitting
-        // </tool_call>, and older turns could still be open here. Close whatever we have
-        // instead of failing the whole request.
-        if (in_tool_ && reason != FinishReason::cancelled) {
-            in_tool_ = false;
-            const auto body = trim(tool_body_);
-            if (!body.empty()) {
-                bool ok = try_add_tool_call(body);
-                if (!ok) ok = try_add_tool_call(body + "\n</function>\n</tool_call>");
-                if (!ok) {
-                    if (const char * dbg = std::getenv("QWEN4_DEBUG_TOOL"); dbg && *dbg != '0') {
-                        std::fprintf(stderr, "[TOOL-DEBUG] unparsable tool body (%zu bytes): %.400s\n", body.size(), body.c_str());
-                    }
-                    if (tools_.required) throw std::runtime_error("the model produced a malformed tool call");
-                    // Auto mode: keep the raw body as visible text instead of a hard failure.
-                    content += body;
-                    if (send_) connected = send_(body, false);
-                }
-                tool_body_.clear();
-            }
-        }
-        flush(pending_.size());
-        size_t removed_start = std::string::npos;
-        if (reason != FinishReason::cancelled && tools_.enabled() && tool_calls.empty()) {
-            salvage_text_tool_call(&removed_start);
-        }
-        if (reason == FinishReason::stop && tools_.required && tool_calls.empty()) {
+        if (reason == FinishReason::stop && (in_tool_ || (tools_.required && tool_calls.empty()))) {
             throw std::runtime_error("the model ended without the expected tool call");
         }
-        if (!tool_calls.empty() && !content.empty()) {
-            // Drop a visible copy of the arguments the model also printed as text.
-            const auto strip_ws = [](std::string_view s) {
-                std::string out;
-                for (char c : s) if (!std::isspace(static_cast<unsigned char>(c))) out.push_back(c);
-                return out;
-            };
-            const auto visible = strip_ws(trim(content));
-            for (const auto & call : tool_calls) {
-                if (visible == strip_ws(call["function"]["arguments"].get<std::string>())) {
-                    content.clear();
-                    if (removed_start == std::string::npos) removed_start = 0;
-                    break;
-                }
-            }
-        }
-        // Release text we held back while it might still turn out to be a tool call.
-        if (!held_.empty()) {
-            const bool already_dropped = removed_start != std::string::npos && removed_start >= hold_offset_ &&
-                                         hold_offset_ != std::string::npos;
-            if (!already_dropped && send_ && connected) connected = send_(held_, false);
-            held_.clear();
-        }
-        holding_ = false;
-        hold_offset_ = std::string::npos;
-        if (const char * dbg = std::getenv("QWEN4_DEBUG_TOOL");
-            dbg && *dbg != '0' && tools_.enabled() && !tools_.required && tool_calls.empty()) {
-            std::fprintf(stderr, "[TOOL-DEBUG] finished without a tool call (content %zu bytes): %.200s\n",
-                         content.size(), content.c_str());
-        }
+        flush(pending_.size());
         return connected;
     }
 
@@ -1076,113 +1003,26 @@ private:
     SendCall send_call_;
     std::string pending_;
     std::string tool_body_;
-    std::string held_;                       // streamed text that may still be a tool call
-    size_t hold_offset_ = std::string::npos; // content offset where holding started
-    bool holding_ = false;
     bool thinking_;
     bool in_tool_ = false;
 
     void add_tool_call() {
-        if (!try_add_tool_call(tool_body_)) throw std::runtime_error("the model produced a malformed tool call");
+        const auto call = tools_.parse(tool_body_);
+        if (!call) throw std::runtime_error("the model produced a malformed tool call");
         tool_body_.clear();
-    }
-
-    bool try_add_tool_call(std::string_view body) {
-        const auto call = tools_.parse(body);
-        if (!call) return false;
         const size_t index = tool_calls.size();
         tool_calls.push_back({
             {"id", "call_" + id_ + "_" + std::to_string(index)}, {"type", "function"},
             {"function", {{"name", call->name}, {"arguments", serialize(call->arguments)}}}
         });
         if (send_call_) connected = send_call_(tool_calls.back(), index);
-        return true;
-    }
-
-    // The model sometimes prints the call as plain text (bare JSON or a ```json fence)
-    // instead of wrapping it in <tool_call>. Recover those turns so agents still see a
-    // tool call, and drop the duplicated JSON from the visible answer when possible.
-    bool salvage_text_tool_call(size_t * removed_start = nullptr) {
-        if (content.empty()) return false;
-        const auto npos = std::string::npos;
-        const size_t fence = content.find("```");
-        if (fence != npos) {
-            size_t body = content.find('\n', fence);
-            if (body != npos) {
-                ++body;
-                while (body < content.size() && (content[body] == ' ' || content[body] == '\t')) ++body;
-                const size_t close = content.find("```", body);
-                if (close != npos) {
-                    std::string cand = content.substr(body, close - body);
-                    if (try_parse_text_call(cand)) {
-                        if (removed_start) *removed_start = fence;
-                        content.erase(fence, close + 3 - fence);
-                        content = trim(content);
-                        return true;
-                    }
-                }
-            }
-        }
-        // Last-resort scan: try brace-delimited objects from the end of the text.
-        int attempts = 0;
-        for (size_t start = content.rfind('{'); start != npos && attempts < 24;
-             start = start == 0 ? npos : content.rfind('{', start - 1)) {
-            for (size_t end = content.rfind('}'); end != npos && end > start && attempts < 24;
-                 end = end == 0 ? npos : content.rfind('}', end - 1)) {
-                ++attempts;
-                std::string cand = content.substr(start, end - start + 1);
-                if (try_parse_text_call(cand)) {
-                    if (removed_start) *removed_start = start;
-                    content.erase(start, end - start + 1);
-                    content = trim(content);
-                    return true;
-                }
-            }
-            if (start == 0) break;
-        }
-        return false;
-    }
-
-    bool try_parse_text_call(std::string_view text) {
-        if (try_add_tool_call(text)) return true;
-        // A single declared function may be given as bare arguments.
-        if (tools_.definitions.size() != 1) return false;
-        const auto args = json::parse(trim(std::string(text)), nullptr, false);
-        if (!args.is_object()) return false;
-        const auto & fn = tools_.definitions[0]["function"];
-        if (!fn.is_object() || !fn.contains("name")) return false;
-        if (fn.contains("parameters") && fn["parameters"].is_object()) {
-            const auto & p = fn["parameters"];
-            if (p.contains("properties") && p["properties"].is_object()) {
-                for (auto it = args.begin(); it != args.end(); ++it) {
-                    if (!p["properties"].contains(it.key())) return false;
-                }
-            }
-        }
-        const size_t index = tool_calls.size();
-        tool_calls.push_back({
-            {"id", "call_" + id_ + "_" + std::to_string(index)}, {"type", "function"},
-            {"function", {{"name", fn["name"]}, {"arguments", serialize(args)}}}
-        });
-        if (send_call_) connected = send_call_(tool_calls.back(), index);
-        return true;
     }
 
     void flush(size_t size) {
         if (size == 0 || !connected) return;
         const auto part = pending_.substr(0, size);
-        if (thinking_) reasoning += part;
-        else content += part;
-        if (send_) {
-            if (!thinking_ && tools_.enabled() && !holding_ &&
-                (part.front() == '{' || part.starts_with("```"))) {
-                // Could be a tool call printed as text; hold it until finish decides.
-                holding_ = true;
-                hold_offset_ = content.size() - part.size();
-            }
-            if (holding_ && !thinking_) held_ += part;
-            else connected = send_(part, thinking_);
-        }
+        if (send_) connected = send_(part, thinking_);
+        else (thinking_ ? reasoning : content) += part;
         pending_.erase(0, size);
     }
 };
@@ -1852,7 +1692,6 @@ void stream_chat(std::shared_ptr<ServeSession> session, std::shared_ptr<const Ch
             }
         } catch (const std::exception & e) {
             std::fprintf(stderr, "Streaming inference failed: %s\n", e.what());
-            watchdog_device_oom(e.what());
             if (g_resources_ptr) (void)g_resources_ptr->finish_request_trace();
             trace_update(trace_id, [&](RequestTrace & t) {
                 t.state = "error";
@@ -3576,7 +3415,6 @@ int main(int argc, char ** argv) {
                 reply(res, error_body(e), e.status);
             } catch (const std::exception & e) {
                 std::fprintf(stderr, "Inference failed: %s\n", e.what());
-                watchdog_device_oom(e.what());
                 if (g_resources_ptr) (void)g_resources_ptr->finish_request_trace();
                 trace_update(id, [&](RequestTrace & t) {
                     t.state = "error";
