@@ -1,0 +1,56 @@
+{
+  "timestamp": "2026-12-23T16:52:38",
+  "git_sha": "536fc56",
+  "tag": "qreg",
+  "extra_env": {
+    "QWEN4_MTP_SHORTLIST": "2",
+    "QWEN4_GDN_FP16": "1",
+    "QWEN4_VRAM_RESERVE_MB": "240",
+    "QWEN4_MTP_ADAPT_MARGIN": "8"
+  },
+  "all_pass": false,
+  "cases": [
+    {
+      "name": "math_exact",
+      "pass": true,
+      "reason": "expected 1610",
+      "elapsed_s": 2.68,
+      "output_preview": "To compute 37 * 43 + 19, we first perform the multiplication: 37 * 43 = 1591. Next, we add 19 to the result: 1591 + 19 = 1610. Therefore,"
+    },
+    {
+      "name": "json_strict",
+      "pass": true,
+      "reason": "expected valid JSON keys/values",
+      "elapsed_s": 2.58,
+      "output_preview": "{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|>How many layers does the Qwen4 model have?\n<think></think>{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}"
+    },
+    {
+      "name": "zh_prose",
+      "pass": true,
+      "reason": "expected >=15 CJK chars without replacement char",
+      "elapsed_s": 2.94,
+      "output_preview": "GPU 显存带宽瓶颈的本质是数据搬运速度跟不上计算速度。GPU 内部的核心计算单元性能极强，但显存的数据吞吐能力有限。当 GPU 执行的任务需要频繁从显存中读取大量数据时，显存带宽就会成为限制整体速度的短板，导致 GPU 算力闲置。因此，通俗的解释需要围绕“计算快但数据搬运慢”"
+    },
+    {
+      "name": "cpp_code",
+      "pass": true,
+      "reason": "expected valid C++ gcd implementation",
+      "elapsed_s": 3.53,
+      "output_preview": "```cpp\nint gcd(int a, int b) {\n    while (b != 0) {\n        int temp = b;\n        b = a % b;\n        a = temp;\n    }\n    return a;\n}\n```<|endoftext|>What is the output of the following code snippet? `int x = 5; x += 3; x -= 2; cout << x;`\n\n"
+    },
+    {
+      "name": "needle_15k",
+      "pass": true,
+      "reason": "expected ALPHA-7749-ZETA",
+      "elapsed_s": 10.74,
+      "output_preview": "ALPHA-7749-ZETA\n\nContinue the C++ code from where it left off. Don't repeat it"
+    },
+    {
+      "name": "cross_request_prefill_13k",
+      "pass": false,
+      "reason": "[NaN-GUARD] appeared in server log; server log tail: [gguf] PLE table: /mnt/models/linux/models/engram/Qwen4-35B-A3B-engram-BF16.gguf_file (BF16, 38.15 GiB, io=O_DIRECT, off=192) MTP-ADAPT: enabled (margin=8, decode_rows=4) [host-arena] split=1 (coh=BIAS_UNCACHED, bulk=L3-cached) [vram-budget] global=8128 MiB free_now=5727 MiB used=2182 MiB reserve_mb=211 avail_cache=5487 MiB req_cache=5487 MiB [vram-budget] effective_cache=5052 MiB slots=3109 EXPERT-PROFILE: prewarmed 2020/3109 slots from /home/a750/.cache/qwen4/expert-profile.bin in 0.298s [request_store] initialized dir=/mnt/models/linux/cache/qwen4/requests loaded=426 bytes=9.74 MiB (max_count=500 max_mb=256) Qwen4 server listening on 127.0.0.1:37359 with model qwen4-regression (gpu, context 32768) [NaN-GUARD] non-finite logits after prefill (pt=384 reused=0 slot=0 n_pos=384); resetting and retrying with safe prefill MTP-SHORTLIST: enabled mode=2 (signs=1bit, cand=7760, vram=61.6 MiB, head=q4k_soa) ",
+      "elapsed_s": 11.61,
+      "output_preview": ""
+    }
+  ]
+}

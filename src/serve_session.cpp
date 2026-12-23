@@ -1087,8 +1087,15 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
                 prompt.tokens.size(), result.cached_tokens, active_slot_, s.state.n_pos);
             forget_cache();
 #ifdef QWEN4_ENABLE_SYCL
-            if (use_gpu_) gpu_.set_safe_prefill(true);
+            if (use_gpu_) {
+                gpu_.reset_state(s.state);
+                gpu_.set_safe_prefill(true);
+            } else
 #endif
+            {
+                s.state.reset();
+                if (s.draft) s.draft->restore({});
+            }
             struct SafePrefillReset {
                 ServeSession & self;
                 ~SafePrefillReset() {
@@ -1101,6 +1108,37 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
             if (result.cached_tokens < 0) {
                 result.finish = FinishReason::cancelled;
                 return result;
+            }
+            if (!has_finite_logits(logits_)) {
+                std::fprintf(stderr,
+                    "[NaN-GUARD] safe prefill remained non-finite (pt=%zu slot=%zu); cold reset retry without MTP\n",
+                    prompt.tokens.size(), active_slot_);
+                // Drop every prefix and device-side KV/QSA page before the final retry.
+                forget_cache();
+#ifdef QWEN4_ENABLE_SYCL
+                if (use_gpu_) {
+                    gpu_.set_safe_prefill(false);
+                    gpu_.reset_state(s.state);
+                } else
+#endif
+                {
+                    s.state.reset();
+                }
+                if (s.draft) s.draft->restore({});
+                recovery_no_mtp = true;
+                gpu_draft = false;
+                result.cached_tokens = prefill(prompt, false, alive, &result.telemetry);
+                if (result.cached_tokens < 0) {
+                    result.finish = FinishReason::cancelled;
+                    return result;
+                }
+                if (!has_finite_logits(logits_)) {
+                    std::fprintf(stderr, "[NaN-GUARD] cold reset retry remained non-finite (pt=%zu slot=%zu)\n",
+                                 prompt.tokens.size(), active_slot_);
+                    throw std::runtime_error("model produced non-finite token scores after cold recovery");
+                }
+                std::fprintf(stderr, "[NaN-GUARD] cold reset retry recovered (pt=%zu slot=%zu)\n",
+                             prompt.tokens.size(), active_slot_);
             }
             if (speculating) {
                 draft_prompt = s.draft->checkpoint();
