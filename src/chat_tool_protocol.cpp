@@ -75,10 +75,11 @@ std::string ChatTools::instructions() const {
         "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
         "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
     for (const auto & definition : definitions) text += definition.dump() + "\n";
-    text += "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
-            "<tool_call>\n<function={function-name}>\n"
-            "<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n"
-            "</function>\n</tool_call>";
+    text += "</tools>\n\nIf you choose to call a function, put the call between <tool_call> and </tool_call> "
+            "as JSON and nothing else:\n"
+            "<tool_call>\n{\"name\": \"<function-name>\", \"arguments\": {\"<parameter-name>\": \"<value>\"}}\n"
+            "</tool_call>\n"
+            "Never write a tool call as plain text, as a bare JSON object, or inside a markdown code fence.";
     if (required) text += "\nCall a function in your next response.";
     if (!parallel) text += "\nCall at most one function per response.";
     return text;
