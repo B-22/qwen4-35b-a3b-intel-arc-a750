@@ -5647,37 +5647,56 @@ struct Qwen4GpuEngine::Impl {
                 (req_cache * 23) / 100,
                 req_cache - 2 * ((req_cache * 23) / 100)
             };
-            for (int c = 0; c < 3; ++c) {
-                const size_t slots_in_chunk = chunk_targets[c] / EXP_TOTAL_BYTES;
-                if (slots_in_chunk == 0) continue;
-                const size_t cbytes = slots_in_chunk * EXP_TOTAL_BYTES;
-                d_moe_chunks[c] = sycl::malloc_device<uint8_t>(cbytes, q_compute);
-                if (!d_moe_chunks[c]) {
-                    // Try 85% if desktop/framebuffer tightened free VRAM slightly
-                    const size_t fallback_slots = (slots_in_chunk * 85) / 100;
-                    if (fallback_slots > 0) {
-                        const size_t fbytes = fallback_slots * EXP_TOTAL_BYTES;
-                        d_moe_chunks[c] = sycl::malloc_device<uint8_t>(fbytes, q_compute);
-                        if (d_moe_chunks[c]) {
-                            moe_chunk_bytes[c] = fbytes;
-                            cache_total_bytes += fbytes;
-                            for (size_t s = 0; s < fallback_slots; ++s) {
-                                SlotMeta sm;
-                                sm.ptr = d_moe_chunks[c] + s * EXP_TOTAL_BYTES;
-                                slots.push_back(sm);
-                            }
-                        }
+            // Retry the entire cache atomically at progressively smaller sizes.
+            const size_t min_cache_bytes = 32 * EXP_TOTAL_BYTES;
+            size_t attempt_bytes = req_cache;
+            bool allocated = false;
+            while (attempt_bytes >= min_cache_bytes) {
+                cache_total_bytes = 0;
+                slots.clear();
+                for (int c = 0; c < 3; ++c) {
+                    if (d_moe_chunks[c]) {
+                        sycl::free(d_moe_chunks[c], q_compute);
+                        d_moe_chunks[c] = nullptr;
                     }
-                    continue;
+                    moe_chunk_bytes[c] = 0;
                 }
-                moe_chunk_bytes[c] = cbytes;
-                cache_total_bytes += cbytes;
-                for (size_t s = 0; s < slots_in_chunk; ++s) {
-                    SlotMeta sm;
-                    sm.ptr = d_moe_chunks[c] + s * EXP_TOTAL_BYTES;
-                    slots.push_back(sm);
+                const size_t targets[3] = {
+                    (attempt_bytes * 23) / 100,
+                    (attempt_bytes * 23) / 100,
+                    attempt_bytes - 2 * ((attempt_bytes * 23) / 100)
+                };
+                bool ok = true;
+                for (int c = 0; c < 3; ++c) {
+                    const size_t count = targets[c] / EXP_TOTAL_BYTES;
+                    if (count == 0) continue;
+                    const size_t bytes = count * EXP_TOTAL_BYTES;
+                    d_moe_chunks[c] = sycl::malloc_device<uint8_t>(bytes, q_compute);
+                    if (!d_moe_chunks[c]) { ok = false; break; }
+                    moe_chunk_bytes[c] = bytes;
+                    cache_total_bytes += bytes;
+                    for (size_t slot = 0; slot < count; ++slot) {
+                        SlotMeta sm;
+                        sm.ptr = d_moe_chunks[c] + slot * EXP_TOTAL_BYTES;
+                        slots.push_back(sm);
+                    }
                 }
+                if (ok && !slots.empty()) { allocated = true; break; }
+                std::fprintf(stderr, "[vram-budget] allocation failed at %zu MiB; releasing partial chunks and retrying\n", attempt_bytes >> 20);
+                for (int c = 0; c < 3; ++c) {
+                    if (d_moe_chunks[c]) sycl::free(d_moe_chunks[c], q_compute);
+                    d_moe_chunks[c] = nullptr;
+                    moe_chunk_bytes[c] = 0;
+                }
+                slots.clear();
+                cache_total_bytes = 0;
+                attempt_bytes = (attempt_bytes * 9 / 10 / EXP_TOTAL_BYTES) * EXP_TOTAL_BYTES;
             }
+            if (!allocated && opts.vram_cache_mb > 0) {
+                err = "Unable to allocate GPU expert cache after progressive retries (minimum 32 slots); reduce --vram-cache-mb or close GPU applications";
+                return false;
+            }
+            if (allocated) std::fprintf(stderr, "[vram-budget] effective_cache=%zu MiB slots=%zu\n", cache_total_bytes >> 20, slots.size());
         }
         n_free_slots = static_cast<int32_t>(slots.size());
 
