@@ -794,7 +794,10 @@ ChatRequest parse_chat_data(const json & data, const std::string & model_id, int
         if (effort.empty()) effort = thinking ? "high" : "off";
         else if (thinking == (effort == "off")) invalid("thinking settings conflict", "reasoning_effort");
     }
-    if (effort.empty()) effort = "off";
+    // Match the GGUF chat template default ("high"). With thinking disabled this model
+    // rarely emits the <tool_call> control token, which breaks agent tool loops; clients can
+    // still force "off" explicitly.
+    if (effort.empty()) effort = "high";
     if (effort != "off" && effort != "low" && effort != "high" && effort != "xhigh") {
         invalid("reasoning_effort must be off, low, high or xhigh", "reasoning_effort");
     }
@@ -1721,7 +1724,7 @@ struct ResponseRecord {
     std::string instructions;
     json tools = json::array();
     json tool_choice = nullptr;
-    std::string reasoning_effort = "off";
+    std::string reasoning_effort = "high";
     bool parallel_tool_calls = true;
     json messages = json::array();       // full Chat conversation history including this response
     json response_json = json::object(); // canonical Response object returned by GET /v1/responses/<id>
@@ -1788,7 +1791,10 @@ private:
 };
 
 std::string map_responses_reasoning_effort(const std::string & e) {
-    if (e.empty() || e == "none" || e == "off") return "off";
+    // Empty means the client did not ask for a specific effort: follow the model's
+    // chat-template default ("high"), like the /v1/chat/completions endpoint.
+    if (e.empty()) return "high";
+    if (e == "none" || e == "off") return "off";
     if (e == "minimal" || e == "low") return "low";
     if (e == "medium" || e == "high") return "high";
     if (e == "xhigh" || e == "max") return "xhigh";
@@ -1883,7 +1889,7 @@ struct PreparedResponsesRequest {
     std::string instructions;
     json tools = json::array();
     json tool_choice = nullptr;
-    std::string reasoning_effort = "off";
+    std::string reasoning_effort = "high";
     bool parallel_tool_calls = true;
     std::string previous_response_id;
     bool stream = false;
