@@ -772,20 +772,22 @@ experiments:
   - id: PROD-034
     date: "2026-12-23"
     category: runtime
-    title: "修复 decode_uoff 两处缓冲越界/重叠导致的 n_tokens<=4 prefill 非有限 logits（已根治）"
+    title: "修复 decode_uoff 缓冲越界/重叠与 verify4 状态翻转/tail/res_hc 三处 bug（0 错误验收）"
     evidence_level: end_to_end
     status: verified_prod
-    commit_or_branch: "perf/a750-xmx-vram-serve (2026-12-23 fix)"
+    commit_or_branch: "perf/a750-xmx-vram-serve (a561dd2 + verify4 fix commit)"
     metrics:
+      replay_t1t2_10x: "20/20 HTTP 200 (0 malformed tool call / 0 end-fail)"
       replay_3x_nan_guard: "0 NaN-GUARD / 0 OOM / 0 DEVICE_LOST / 0 MTP-GUARD across 3x6 turns (18 requests)"
-      replay_3x_http: "16/18 HTTP 200 (turn 2 in pass 1/2 returned pre-existing 'malformed tool call', pass 3 HTTP 200)"
-      quality_regression_strict: "6/6 ALL PASS (20261223-175702-9262143-quality-prod034_fix_check.json)"
+      replay_3x_http: "18/18 HTTP 200"
+      llama_cpp_crosscheck: "2/2 HTTP 200 clean tool_calls (CPU -ngl 0, -c 8192)"
+      quality_regression_strict: "6/6 ALL PASS (20261223-182319-a561dd2-quality-prod034_v4alt_fix.json)"
       vram_slots: "3339 (cache_mb=5425, unchanged)"
-      decode_4k_tok_s: "79.28 / 79.73 / 81.07 (mean 80.03, peak 81.07 vs baseline 82.31; verify_ms 16.07-17.29 vs 16.92)"
-      prefill_4k_tok_s: "1433.00 / 1461.81 / 1466.11 (baseline 1461.81)"
-    root_cause: "全行数值探针在 n_tokens=4 尾块（<= decode_scratch_rows=4，走 decode_uoff）的 moe_prefill_layer 抓出两处独立内存越界/重叠 bug（compute_union_for 与 init_device_buffers 均存在）：(1) for_decode=true 时 u_max_tiles 硬编码为 16，而 4 token x 8 专家最多路由 32 个缓存专家；实测 cached=17 时第 17 个 PrefillBucketTile.exp_ptr（64 KiB 对齐，低 2 字节恒为 0x00,0x00）越界覆写紧邻的 d_gpu_slot_mask（如 0x9e,bf,f1,bf -> 0x00,0x00,ea,5d），导致 launch_moe_reduce_slots 从 row=2 起误读未初始化 bfloat16 d_tok_exp 里的 NaN 位模式（如 0xffec0000/0x7ffc0000）；(2) for_decode=true 时未分配 u_stage_exp，却无条件置 u_pf_cpu_out = u_stage_exp[0] = 0，使 d_pf_cpu_moe_out == d_moe_logits，上传 32 KiB h_cpu_acc 时直接覆写 d_moe_logits/d_top_idx/d_top_w/d_ctrl_pkg。修复：for_decode 下 u_max_tiles 改为 max(32, UB * N_EXPERTS_USED)，u_pf_cpu_out 改为 for_decode ? o.u_cpu_out : o.u_stage_exp[0]；并在 !for_decode 下确保 u_stage_exp 区间 >= UB * D_MODEL * sizeof(float)。"
-    fallback_env: "git revert 本提交"
-    retest_condition: "修改 compute_union_for / init_device_buffers union 布局、decode_scratch_rows 或 moe_prefill_layer 元数据后，重跑 resp-1798014660-1..6 三遍回放（0 NaN-GUARD）、严格 quality_regression 6/6 与 4K 解码基准。"
+      decode_4k_tok_s: "82.36 (baseline 82.31, +0.06%; verify_ms=17.333, draft_ms=1.506, mtp_acc=91.4%, moe_hit=82.8%, rss_mb=23397)"
+      prefill_4k_tok_s: "1415.68 (20261223-182325-a561dd2-agent-ctx-gradient-prod034_v4alt_4k.json)"
+    root_cause: "阶段一（a561dd2，非有限 logits）：全行数值探针在 n_tokens=4 尾块（<= decode_scratch_rows=4，走 decode_uoff）的 moe_prefill_layer 抓出两处内存越界/重叠 bug：(1) for_decode=true 时 u_max_tiles 硬编码 16，4 token x 8 专家路由 17+ 缓存专家时第 17 个 PrefillBucketTile.exp_ptr 覆写紧邻的 d_gpu_slot_mask，导致 launch_moe_reduce_slots 从 row=2 起误读未初始化 bfloat16 d_tok_exp NaN 位模式；(2) for_decode=true 时未分配 u_stage_exp 却置 u_pf_cpu_out=0，使 d_pf_cpu_moe_out==d_moe_logits，上传 32 KiB h_cpu_acc 时覆写 d_moe_logits/d_top_idx/d_top_w/d_ctrl_pkg。修复：u_max_tiles=max(32, UB*N_EXPERTS_USED)，u_pf_cpu_out=for_decode?o.u_cpu_out:o.u_stage_exp[0]，并在 !for_decode 下保证 u_stage_exp >= UB*D_MODEL*sizeof(float)。阶段二（verify4 混跑 malformed tool call，llama.cpp 对照 2/2 正常证明是引擎 bug）：在 margin=8 混用 verify2 与 verify4 时复现 20-60% HTTP 500，查出三处 verify4 状态 bug：(1) 主因 g4_exec/g4_exec_sparse 缺少 alt 图：verify2 reject_second_token() 会 swap(d_ple_conv_hist, d_first_ple_hist) 与 d_recr_ssm_state.swap(d_first_ssm)，g2/g_exec 都有 main/alt 双图，但 g4 只有单图，导致 verify2 拒绝后 verify4 读写错位、污染全部 GDN 与 PLE 卷积历史；(2) d_first_tail[qi] 在 token 0 之前保存、d_third_tail[qi] 在 token 3 之后保存，导致 reject_after/truncate_verified 时 d_qsa_tail_k_raw 错位；(3) win.kept==3 时 d_res_hc 的 2*HC_DIM 拷贝区间重叠（UB）。修复：新增 g4_exec_alt/g4_exec_sparse_alt/record_verify4_graph_pair 并按 d_ple_conv_hist 奇偶选图；在 launch_qsa_prep_pack_t2 的 sg_g==24 内于 t==0 后直接快照 d_first_tail/d_third_tail；win.kept==3 拆为两次不重叠的 HC_DIM 拷贝。"
+    fallback_env: "git revert verify4 提交或 a561dd2（临时隔离也可设 QWEN4_NO_ADAPTIVE_WINDOW=1）"
+    retest_condition: "修改 compute_union_for / init_device_buffers、verify2/verify4 图录制与状态 swap、QSA tail 快照或 mtp_verify_window d_res_hc 移位后，重跑 10x(t1,t2) + 3x(t1..t6) 回放（0 error/0 NaN-GUARD）、严格 quality_regression 6/6 与 4K 解码基准。"
   - id: PROD-033
     date: "2026-12-23"
     category: runtime

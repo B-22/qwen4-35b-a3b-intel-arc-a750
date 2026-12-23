@@ -501,7 +501,11 @@ struct Qwen4GpuEngine::Impl {
     bool g2_sparse_recorded = false;
     int32_t draft_margin = -1;
     std::unique_ptr<ExecGraph> g4_exec;
+    std::unique_ptr<ExecGraph> g4_exec_alt;
     std::unique_ptr<ExecGraph> g4_exec_sparse;
+    std::unique_ptr<ExecGraph> g4_exec_sparse_alt;
+    float * g4_ple_main = nullptr;
+    float * g4_ple_main_sparse = nullptr;
     bool g4_sparse_recorded = false;
     float * d_later_ple_hist = nullptr;
     float * d_third_ple_hist = nullptr;
@@ -1458,7 +1462,11 @@ struct Qwen4GpuEngine::Impl {
         g2_ple_main_sparse = nullptr;
         g2_sparse_recorded = false;
         g4_exec.reset();
+        g4_exec_alt.reset();
         g4_exec_sparse.reset();
+        g4_exec_sparse_alt.reset();
+        g4_ple_main = nullptr;
+        g4_ple_main_sparse = nullptr;
         g4_sparse_recorded = false;
         for (auto * v : {&h_v_ready, &h_v_flag, &h_v_spins, &h_v_tmo, &h_v_qready, &h_v_qflag, &h_v_qspins, &h_v_qtmo}) {
             for (uint32_t *& p : *v) {
@@ -2049,7 +2057,6 @@ struct Qwen4GpuEngine::Impl {
                     }
                     bf16_t2(dl.indexer_k_proj, D_MODEL, IDX_DIM, d_hc_mixed, d_idx_k_raw);
                     bf16_t2(dl.indexer_k_proj, D_MODEL, IDX_DIM, d_hc_mixed + 2 * D_MODEL, d_idx_k_raw + 2 * IDX_DIM);
-                    q_compute.memcpy(d_first_tail[qi], d_qsa_tail_k_raw[qi], TAIL_F * sizeof(float));
 
                     const uint16_t * cur_k0 = reinterpret_cast<const uint16_t *>(d_v_qsa_pkg + 0 * PKG_BYTES + 2 * Q1_BYTES);
                     const uint16_t * cur_v0 = reinterpret_cast<const uint16_t *>(d_v_qsa_pkg + 0 * PKG_BYTES + 2 * Q1_BYTES + KV1_BYTES);
@@ -2070,7 +2077,8 @@ struct Qwen4GpuEngine::Impl {
                             sparse ? (d_idx_q + static_cast<size_t>(off) * IDX_HEADS * IDX_DIM) : nullptr,
                             d_idx_k_raw + static_cast<size_t>(off) * IDX_DIM,
                             dl.indexer_q_norm, dl.indexer_k_norm,
-                            d_qsa_tail_k_raw[qi], d_qsa_pooled_k[qi], d_v_pos + off, d_mrope_delta);
+                            d_qsa_tail_k_raw[qi], d_qsa_pooled_k[qi], d_v_pos + off, d_mrope_delta,
+                            pair_idx == 0 ? d_first_tail[qi] : d_third_tail[qi]);
                         const uint16_t * ck0 = pair_idx == 0 ? cur_k0 : cur_k2;
                         const uint16_t * cv0 = pair_idx == 0 ? cur_v0 : cur_v2;
                         const uint16_t * ck1 = pair_idx == 0 ? cur_k1 : cur_k3;
@@ -2131,7 +2139,6 @@ struct Qwen4GpuEngine::Impl {
                     run_qsa_pair(0);
                     q_compute.memcpy(d_middle_tail[qi], d_qsa_tail_k_raw[qi], TAIL_F * sizeof(float));
                     run_qsa_pair(1);
-                    q_compute.memcpy(d_third_tail[qi], d_qsa_tail_k_raw[qi], TAIL_F * sizeof(float));
                     if (use_packed_output(sparse))
                         gpu::fast::PackedOutputQ8::project<4>(q_compute, dl.attn_output, d_qsa_kqv_q8, d_block_out);
                     else if (q8_soa_on && !is_packed_candidate(dl.attn_output))
@@ -2209,6 +2216,20 @@ struct Qwen4GpuEngine::Impl {
         }
     }
 
+    bool record_verify4_graph_pair(std::string & err, bool sparse = false) {
+        std::unique_ptr<ExecGraph> & main = sparse ? g4_exec_sparse : g4_exec;
+        std::unique_ptr<ExecGraph> & alt  = sparse ? g4_exec_sparse_alt : g4_exec_alt;
+        float *& ple_main = sparse ? g4_ple_main_sparse : g4_ple_main;
+        if (!record_verify4_graph(err, main, sparse)) return false;
+        ple_main = d_ple_conv_hist;
+        std::swap(d_ple_conv_hist, d_first_ple_hist);
+        d_recr_ssm_state.swap(d_first_ssm);
+        const bool ok = record_verify4_graph(err, alt, sparse);
+        std::swap(d_ple_conv_hist, d_first_ple_hist);
+        d_recr_ssm_state.swap(d_first_ssm);
+        return ok;
+    }
+
     void run_verify4_step(Qwen4State & host_state, const int32_t * tokens, std::array<TopK5, 4> & top) {
         constexpr int32_t NT = 4;
         constexpr size_t CTRL_BYTES = gpu::CTRL_PKG_HDR_BYTES + D_MODEL * sizeof(float);
@@ -2278,14 +2299,16 @@ struct Qwen4GpuEngine::Impl {
         if (want_sparse && !g4_sparse_recorded) {
             q_compute.wait_and_throw();
             std::string rerr;
-            if (!record_verify4_graph(rerr, g4_exec_sparse, true)) throw std::runtime_error(rerr);
+            if (!record_verify4_graph_pair(rerr, true)) throw std::runtime_error(rerr);
             g4_sparse_recorded = true;
         } else if (!want_sparse && !g4_exec) {
             q_compute.wait_and_throw();
             std::string rerr;
-            if (!record_verify4_graph(rerr, g4_exec, false)) throw std::runtime_error(rerr);
+            if (!record_verify4_graph_pair(rerr, false)) throw std::runtime_error(rerr);
         }
-        ExecGraph & graph = want_sparse ? *g4_exec_sparse : *g4_exec;
+        ExecGraph & graph = want_sparse
+            ? ((g4_exec_sparse_alt && d_ple_conv_hist != g4_ple_main_sparse) ? *g4_exec_sparse_alt : *g4_exec_sparse)
+            : ((g4_exec_alt && d_ple_conv_hist != g4_ple_main) ? *g4_exec_alt : *g4_exec);
         host_publish();
         const auto v4b = v4c::now();
         st.verify_pre_ms += std::chrono::duration<double, std::milli>(v4b - v4a).count();
@@ -2523,9 +2546,12 @@ struct Qwen4GpuEngine::Impl {
                 // kept == 4: s=2 wrote t1@pos, s=3 wrote t2@(pos+1), d_mtp_tail_k matches after t2
                 mtp_pos_host = mtp_stage_valid = position + 2;
             }
-            if (win.kept >= 3) {
-                q_compute.memcpy(d_res_hc, d_res_hc + static_cast<size_t>(win.kept - 2) * HC_DIM,
-                                 2 * HC_DIM * sizeof(float));
+            if (win.kept == 3) {
+                // Non-overlapping shift: rows [1,2] -> [0,1].
+                q_compute.memcpy(d_res_hc, d_res_hc + HC_DIM, HC_DIM * sizeof(float));
+                q_compute.memcpy(d_res_hc + HC_DIM, d_res_hc + 2 * HC_DIM, HC_DIM * sizeof(float));
+            } else if (win.kept == 4) {
+                q_compute.memcpy(d_res_hc, d_res_hc + 2 * HC_DIM, 2 * HC_DIM * sizeof(float));
             }
             win.next = top[win.kept - 1].id[0];
         } else {

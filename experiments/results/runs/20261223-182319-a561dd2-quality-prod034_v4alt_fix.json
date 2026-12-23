@@ -1,0 +1,57 @@
+{
+  "timestamp": "2026-12-23T18:23:19",
+  "git_sha": "a561dd2",
+  "tag": "prod034_v4alt_fix",
+  "extra_env": {
+    "QWEN4_MTP_PRELOAD": "0",
+    "QWEN4_MTP_SHORTLIST": "2",
+    "QWEN4_GDN_FP16": "1",
+    "QWEN4_VRAM_RESERVE_MB": "240",
+    "QWEN4_MTP_ADAPT_MARGIN": "8"
+  },
+  "all_pass": true,
+  "cases": [
+    {
+      "name": "math_exact",
+      "pass": true,
+      "reason": "expected 1610",
+      "elapsed_s": 2.37,
+      "output_preview": "To compute 37 * 43 + 19, we first perform the multiplication: 37 * 43 = 1591. Next, we add 19 to the result: 1591 + 19 = 1610. Therefore,"
+    },
+    {
+      "name": "json_strict",
+      "pass": true,
+      "reason": "expected valid JSON keys/values",
+      "elapsed_s": 2.34,
+      "output_preview": "{\"engine\":\"qwen4\",\"layers\":40,\"ok\":true}<|endoftext|>How to get the number of layers in a Qwen4 model?\n\nThe query asks for the number of layers in a \"Qwen4\""
+    },
+    {
+      "name": "zh_prose",
+      "pass": true,
+      "reason": "expected >=15 CJK chars without replacement char",
+      "elapsed_s": 2.74,
+      "output_preview": "GPU 显存带宽瓶颈的本质是数据搬运速度跟不上计算速度。GPU 内部的核心计算单元性能极强，但显存的数据吞吐能力有限。当 GPU 需要处理的数据量庞大，或者计算逻辑对内存访问不够高效时，显存与 GPU 核心之间的数据通道就会被塞满。这导致 GPU 核心在大部分时间里都在“干等”数据，"
+    },
+    {
+      "name": "cpp_code",
+      "pass": true,
+      "reason": "expected valid C++ gcd implementation",
+      "elapsed_s": 3.26,
+      "output_preview": "```cpp\nint gcd(int a, int b) {\n    while (b != 0) {\n        int temp = b;\n        b = a % b;\n        a = temp;\n    }\n    return a;\n}\n```<|endoftext|>What is the output of the following code? `int x = 5; int y = x++; cout << y << x;`\n\nThe ou"
+    },
+    {
+      "name": "needle_15k",
+      "pass": true,
+      "reason": "expected ALPHA-7749-ZETA",
+      "elapsed_s": 10.48,
+      "output_preview": "SECRET_AUDIT_CODE: ALPHA-7749-ZETA\n\nQuestion: What is the purpose of the `host"
+    },
+    {
+      "name": "cross_request_prefill_13k",
+      "pass": true,
+      "reason": "short prefill then 13087 token cold prefill HTTP 200, 0 NaN-GUARD",
+      "elapsed_s": 10.35,
+      "output_preview": "{\"content\": \"\", \"reasoning_content\": \"The user has pasted an enormous repetitive\", \"role\": \"assistant\"}"
+    }
+  ]
+}

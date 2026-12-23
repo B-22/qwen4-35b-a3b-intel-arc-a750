@@ -4346,7 +4346,8 @@ inline void launch_qsa_prep_pack_t2(
         float * tail_k_raw,
         uint16_t * pooled_k,
         const int32_t * pos_dev,
-        const int32_t * mrope_delta_dev = nullptr) {
+        const int32_t * mrope_delta_dev = nullptr,
+        float * first_tail_out = nullptr) {
     constexpr int32_t Q_RAW_ROWS    = N_Q_HEADS * HEAD_DIM * 2;
     constexpr int32_t KV_RAW_ROWS   = N_KV_HEADS * HEAD_DIM;
     constexpr int32_t TOTAL_QKV_ROW = Q_RAW_ROWS + 2 * KV_RAW_ROWS;
@@ -4408,6 +4409,14 @@ inline void launch_qsa_prep_pack_t2(
                         uint16_t * dst = pooled_k + static_cast<size_t>(b) * IDX_DIM;
                         for (int c = 0; c < 8; ++c) {
                             dst[c * SG_SIZE + lid] = float_to_f16_bits(v[c]);
+                        }
+                    }
+                    if (t == 0 && first_tail_out) {
+                        for (int m = 0; m < IDX_KPOOL - 1; ++m) {
+                            for (int c = 0; c < 8; ++c) {
+                                const int d = c * SG_SIZE + lid;
+                                first_tail_out[m * IDX_DIM + d] = tail_k_raw[m * IDX_DIM + d];
+                            }
                         }
                     }
                 }
